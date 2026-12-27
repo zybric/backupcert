@@ -296,6 +296,68 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       expect(rendered).not.toContain('SECRET_MULTI_RANGE_L2');
     }
   });
+
+  it('redacts multiline quoted error literals containing embedded double quotes and preserves following headers', () => {
+    const rawStderr = [
+      'DETAIL:  Token "{"email":"alice@corp.com"',
+      '"ssn":"123-45-6789"}" is invalid.',
+      'HINT:  Check JSON syntax.',
+      'ERROR:  value "Bob "The Boss"',
+      'SECRET_SSN_123" is out of range for type integer',
+      'ERROR:  invalid input syntax for type integer: "{"name":"alice@corp.com"',
+      '"ssn":"123-45-6789"}"',
+      'CONTEXT:  COPY public.users, line 7: "raw_copy_secret"',
+      'ERROR:  invalid input value for enum role: "He said "hi".',
+      'SECRET_SSN_999"',
+      'ERROR:  current transaction is aborted',
+    ].join('\n');
+
+    const sanitized = sanitizeStderr(rawStderr, []);
+
+    for (const forbidden of [
+      'alice@corp.com',
+      '123-45-6789',
+      'Bob',
+      'The Boss',
+      'SECRET_SSN_123',
+      'He said',
+      'SECRET_SSN_999',
+      'raw_copy_secret',
+    ]) {
+      expect(sanitized).not.toContain(forbidden);
+    }
+
+    expect(sanitized).toContain('DETAIL:  Token "[REDACTED]"');
+    expect(sanitized).toContain('HINT:  Check JSON syntax.');
+    expect(sanitized).toContain('ERROR:  value "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  invalid input syntax for type integer: "[REDACTED]"');
+    expect(sanitized).toContain('CONTEXT:  COPY public.users, line 7: [REDACTED]');
+    expect(sanitized).toContain('ERROR:  invalid input value for enum role: "[REDACTED]".');
+    expect(sanitized).toContain('ERROR:  current transaction is aborted');
+  });
+
+  it('maintains linear O(N) performance on 100 KB adversarial non-matching ReDoS payloads', () => {
+    const payloads = [
+      `ERROR: ${'trailing junk after a at or near "'.repeat(3000)}X`,
+      `ERROR: ${'trailing junk after '.repeat(5000)}X`,
+      `ERROR: ${'value "'.repeat(15000)}X`,
+      `ERROR: ${'time zone "'.repeat(10000)}X`,
+      `ERROR: ${'invalid input syntax for a '.repeat(4000)}`,
+      `ERROR: ${'invalid input value for enum e '.repeat(3500)}`,
+      `ERROR: ${'invalid value "'.repeat(7000)}X`,
+      `DETAIL: ${'Token "'.repeat(15000)}X`,
+      `DETAIL: ${'Key ('.repeat(20000)}`,
+      `psql:${':'.repeat(100000)}`,
+    ];
+
+    const startMs = performance.now();
+    for (const payload of payloads) {
+      sanitizeStderr(payload, []);
+    }
+    const elapsedMs = performance.now() - startMs;
+
+    expect(elapsedMs).toBeLessThan(50);
+  });
 });
 
 describe('hardened read-only psql execution args', () => {
