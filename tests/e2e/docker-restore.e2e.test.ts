@@ -408,7 +408,7 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     expect(await listManagedContainers()).toEqual([]);
   });
 
-  it('exits 1 on failing assertion, blocks write SQL in READ ONLY transaction, and still writes a valid signed failure report', async () => {
+  it('exits 1 on failing assertion, blocks READ ONLY bypass, COPY TO PROGRAM, and psql meta-commands while allowing trailing -- comments', async () => {
     const outDir = path.join(workDir, 'out-fail');
     const res = await runBin([
       'verify',
@@ -423,6 +423,16 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
       'users>=999999',
       '--assert-sql',
       'reject_write=DELETE FROM public.users',
+      '--assert-sql',
+      'reject_rw_bypass=ROLLBACK; BEGIN TRANSACTION READ WRITE; DELETE FROM public.users; COMMIT; SELECT 1',
+      '--assert-sql',
+      "reject_copy_program=COPY (SELECT 1) TO PROGRAM 'echo pwned'",
+      '--assert-sql',
+      'reject_meta_bang=\\! echo ok',
+      '--assert-sql',
+      'reject_meta_multiline=SELECT 1;\n\\! echo ok',
+      '--assert-sql',
+      'users_intact_with_comment=SELECT count(*) = 5 FROM public.users -- verify rows untouched',
       '--json',
     ]);
 
@@ -431,14 +441,92 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     const envelope = JSON.parse(await fsp.readFile(reportJsonPath, 'utf8')) as SignedReportEnvelope;
     expect(envelope.report.status).toBe('FAIL');
     expect(envelope.report.environment.containerDestroyed).toBe(true);
-    expect(envelope.report.assertions).toHaveLength(2);
-    expect(envelope.report.assertions[0]?.passed).toBe(false);
-    expect(envelope.report.assertions[1]?.passed).toBe(false);
-    expect(envelope.report.assertions[1]?.detail.toLowerCase()).toContain('read-only');
+    expect(envelope.report.assertions).toHaveLength(7);
+
+    const byName = new Map(envelope.report.assertions.map((a) => [a.name, a]));
+    expect(byName.get('public.users>=999999')?.passed).toBe(false);
+    expect(byName.get('reject_write')?.passed).toBe(false);
+    expect(byName.get('reject_rw_bypass')?.passed).toBe(false);
+    expect(byName.get('reject_copy_program')?.passed).toBe(false);
+    expect(byName.get('reject_meta_bang')?.passed).toBe(false);
+    expect(byName.get('reject_meta_multiline')?.passed).toBe(false);
+    // Proves both: (1) trailing -- single-line comment works, AND (2) write-bypass left public.users intact!
+    expect(byName.get('users_intact_with_comment')?.passed).toBe(true);
 
     // Signed failure report MUST still pass cryptographic verification
     const sigRes = await runBin(['verify-sig', reportJsonPath, '--pubkey', pubKeyPath]);
     expect(sigRes.code).toBe(0);
+    expect(await listManagedContainers()).toEqual([]);
+  });
+
+  it('follows symlinks when restoring a symlinked .dump backup', async () => {
+    const symlinkPath = path.join(workDir, 'latest.dump');
+    await fsp.symlink(dumpPath, symlinkPath);
+
+    const outDir = path.join(workDir, 'out-symlink');
+    const res = await runBin([
+      'verify',
+      symlinkPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      outDir,
+      '--assert-rows',
+      'users==5',
+      '--assert-sql',
+      'comment_pass=SELECT count(*) > 0 FROM public.orders -- trailing comment ok',
+      '--json',
+    ]);
+
+    expect(res.code).toBe(0);
+    const reportJsonPath = path.join(outDir, 'backupcert-report.json');
+    const envelope = JSON.parse(await fsp.readFile(reportJsonPath, 'utf8')) as SignedReportEnvelope;
+    expect(envelope.report.status).toBe('PASS');
+    expect(envelope.report.backup.fileName).toBe('latest.dump');
+    expect(envelope.report.backup.detectedFormat).toBe('custom');
+    expect(envelope.report.inventory.totalRows).toBe(10);
+    expect((await runBin(['verify-sig', reportJsonPath, '--pubkey', pubKeyPath])).code).toBe(0);
+    expect(await listManagedContainers()).toEqual([]);
+  });
+
+  it('redacts raw row PII from stderr when a plain SQL backup fails on constraint violation', async () => {
+    const failingSqlPath = path.join(workDir, 'pii-fail.sql');
+    await fsp.writeFile(
+      failingSqlPath,
+      [
+        'CREATE TABLE public.customers (id INT PRIMARY KEY, email TEXT UNIQUE NOT NULL);',
+        "INSERT INTO public.customers VALUES (1, 'sensitive-pii-alice@example.com');",
+        "INSERT INTO public.customers VALUES (2, 'sensitive-pii-alice@example.com');",
+      ].join('\n'),
+      'utf8',
+    );
+
+    const outDir = path.join(workDir, 'out-pii-fail');
+    const res = await runBin([
+      'verify',
+      failingSqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      outDir,
+      '--json',
+    ]);
+
+    expect(res.code).toBe(1);
+    const reportJson = await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8');
+    const reportMd = await fsp.readFile(path.join(outDir, 'backupcert-report.md'), 'utf8');
+    const reportHtml = await fsp.readFile(path.join(outDir, 'backupcert-report.html'), 'utf8');
+
+    for (const artifact of [reportJson, reportMd, reportHtml]) {
+      expect(artifact).not.toContain('sensitive-pii-alice@example.com');
+      expect(artifact).toContain('[REDACTED]');
+    }
+
+    expect((await runBin(['verify-sig', path.join(outDir, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code).toBe(0);
     expect(await listManagedContainers()).toEqual([]);
   });
 

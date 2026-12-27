@@ -135,7 +135,7 @@ backupcert verify <backup-file> \
 
 #### Custom SQL Assertion Contract (`--assert-sql`)
 
-Every `--assert-sql <name=sql>` query runs inside a strict PostgreSQL read-only session (`PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=..."`) wrapped in `BEGIN TRANSACTION READ ONLY; ... ROLLBACK;`. Any write statement (`INSERT`, `UPDATE`, `DELETE`, `DDL`) is rejected by PostgreSQL and fails the assertion.
+Every `--assert-sql <name=sql>` query runs inside a dedicated least-privilege non-superuser PostgreSQL role (`NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION`) with write, `CREATE`, and `TEMP` privileges revoked, `PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=..."`, and `psql -c` execution (preventing `psql` backslash meta-commands like `\!`). Any write statement (`INSERT`, `UPDATE`, `DELETE`, `DDL`), `COPY ... TO PROGRAM`, or read-only bypass attempt is rejected by PostgreSQL and fails the assertion.
 
 An assertion **passes** when:
 1. The query succeeds without SQL error or timeout.
@@ -247,7 +247,7 @@ To verify independently in any language:
 ## Security Model
 
 - **Zero Egress:** BackupCert has zero runtime npm dependencies and makes zero outbound network requests. Restored PostgreSQL containers run with `--network none`.
-- **No Raw Data Exposure:** Reports contain only structural metadata (schema names, table names, column counts, exact row counts), assertion pass/fail + scalar results, timing metrics, file SHA-256 digests, and cryptographic signatures. Raw table rows are never written to reports.
+- **No Raw Data Exposure:** Reports contain only structural metadata (schema names, table names, column counts, exact row counts), assertion pass/fail + scalar results, timing metrics, file SHA-256 digests, and cryptographic signatures. Raw table rows are never written to reports, and PostgreSQL diagnostic stderr lines (`DETAIL`, `CONTEXT: COPY`, `LINE`, `STATEMENT`, `Command was`) are automatically redacted before inclusion in error summaries.
 - **No Shell Interpolation:** All Docker and PostgreSQL invocations use `execFile` / `spawn` with explicit argument arrays (`shell: false`). Row assertion identifiers are validated against strict PostgreSQL identifier regexes.
 - **Guaranteed Teardown:** Ephemeral containers are always destroyed in `try / finally` blocks and `SIGINT` / `SIGTERM` handlers (unless `--keep-container` is explicitly passed for debugging), and `environment.containerDestroyed` is verified via `docker inspect` before signing the report.
 - **Self-Contained Printable HTML:** `backupcert-report.html` contains zero external URLs, scripts, fonts, or stylesheets and is styled with `@media print` for offline PDF archiving.

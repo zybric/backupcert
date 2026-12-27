@@ -15,10 +15,13 @@ import {
   destroyContainer,
   destroyContainerSync,
   EphemeralContainer,
+  generateContainerName,
   inspectRestoredInventory,
   queryPostgresVersion,
+  remainingTimeoutMs,
   restoreBackupIntoContainer,
   runReadOnlySqlAssertion,
+  setupReadOnlyAssertionRole,
   startEphemeralPostgres,
   waitForPostgresReady,
 } from './docker.js';
@@ -146,6 +149,73 @@ export function buildAndSignVerificationReport(input: ReportBuildInput): SignedR
   return signReport(report, input.signing.privateKey, input.signing.keyMode);
 }
 
+export interface ContainerLifecycleDeps {
+  generateName: () => string;
+  startContainer: (containerName: string) => Promise<EphemeralContainer>;
+  destroyAsync: (containerRef: string) => Promise<boolean>;
+  destroySync: (containerRef: string) => void;
+  onSignalExit?: (code: number) => void;
+}
+
+/**
+ * Manages an ephemeral container with pre-generated containerName so startup timeouts
+ * or SIGINT/SIGTERM during `docker run` always attempt cleanup and never report a
+ * false `containerDestroyed: true`.
+ */
+export async function withEphemeralContainer<T>(
+  keepContainer: boolean,
+  deps: ContainerLifecycleDeps,
+  work: (container: EphemeralContainer) => Promise<T>,
+): Promise<{ result: T; containerDestroyed: boolean }> {
+  const containerName = deps.generateName();
+  let container: EphemeralContainer | null = null;
+  let launchInitiated = false;
+  let containerDestroyed = false;
+
+  const handleTerminationSignal = (signal: NodeJS.Signals) => {
+    if (launchInitiated && !keepContainer) {
+      deps.destroySync(container?.containerId ?? containerName);
+    }
+    const exitCode = signal === 'SIGINT' ? 130 : 143;
+    if (deps.onSignalExit) {
+      deps.onSignalExit(exitCode);
+    } else {
+      process.exit(exitCode);
+    }
+  };
+
+  process.on('SIGINT', handleTerminationSignal);
+  process.on('SIGTERM', handleTerminationSignal);
+
+  let result!: T;
+  let workError: unknown = null;
+  let hasError = false;
+
+  try {
+    launchInitiated = true;
+    container = await deps.startContainer(containerName);
+    result = await work(container);
+  } catch (err) {
+    workError = err;
+    hasError = true;
+  } finally {
+    process.off('SIGINT', handleTerminationSignal);
+    process.off('SIGTERM', handleTerminationSignal);
+
+    if (launchInitiated && !keepContainer) {
+      containerDestroyed = await deps.destroyAsync(container?.containerId ?? containerName);
+    } else if (!launchInitiated) {
+      containerDestroyed = true;
+    }
+  }
+
+  if (hasError) {
+    throw workError;
+  }
+
+  return { result, containerDestroyed };
+}
+
 export interface VerifyWorkflowResult {
   envelope: SignedReportEnvelope;
   outputFiles: {
@@ -197,107 +267,97 @@ export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyW
   const rtoStart = performance.now();
   const deadlineMs = rtoStart + totalTimeoutMs;
 
-  let container: EphemeralContainer | null = null;
-  let containerDestroyed = false;
-  let bootDurationMs = 0;
-  let restoreDurationMs = 0;
-  let verificationDurationMs = 0;
-  let postgresVersion: string | null = null;
-  let restoreResult: { success: boolean; exitCode: number | null; errorSummary: string | null } = {
-    success: false,
-    exitCode: null,
-    errorSummary: null,
-  };
-  let tables: TableInventoryEntry[] = [];
-  const assertionResults: AssertionResult[] = [];
+  const { result: drillData, containerDestroyed } = await withEphemeralContainer(
+    options.keepContainer,
+    {
+      generateName: generateContainerName,
+      startContainer: (containerName) =>
+        startEphemeralPostgres(
+          options.pgImage,
+          options.keepContainer,
+          remainingTimeoutMs(deadlineMs),
+          containerName,
+        ),
+      destroyAsync: destroyContainer,
+      destroySync: destroyContainerSync,
+    },
+    async (container) => {
+      const bootStart = performance.now();
+      await waitForPostgresReady(container, deadlineMs);
+      const bootDurationMs = Math.max(1, Math.round(performance.now() - bootStart));
 
-  const handleTerminationSignal = (signal: NodeJS.Signals) => {
-    if (container && !options.keepContainer) {
-      destroyContainerSync(container.containerId);
-    }
-    process.exit(signal === 'SIGINT' ? 130 : 143);
-  };
-
-  process.on('SIGINT', handleTerminationSignal);
-  process.on('SIGTERM', handleTerminationSignal);
-
-  try {
-    const bootStart = performance.now();
-    container = await startEphemeralPostgres(
-      options.pgImage,
-      options.keepContainer,
-      Math.max(1000, Math.round(deadlineMs - performance.now())),
-    );
-    await waitForPostgresReady(container, deadlineMs);
-    bootDurationMs = Math.max(1, Math.round(performance.now() - bootStart));
-
-    const restoreStart = performance.now();
-    restoreResult = await restoreBackupIntoContainer(
-      container,
-      backupAbsPath,
-      formatUsed,
-      Math.max(1000, Math.round(deadlineMs - performance.now())),
-    );
-    restoreDurationMs = Math.max(1, Math.round(performance.now() - restoreStart));
-
-    const verifyStart = performance.now();
-    postgresVersion = await queryPostgresVersion(
-      container,
-      Math.max(1000, Math.round(deadlineMs - performance.now())),
-    );
-
-    if (restoreResult.success) {
-      tables = await inspectRestoredInventory(
+      const restoreStart = performance.now();
+      const restoreResult = await restoreBackupIntoContainer(
         container,
-        Math.max(1000, Math.round(deadlineMs - performance.now())),
+        backupAbsPath,
+        formatUsed,
+        remainingTimeoutMs(deadlineMs),
+      );
+      const restoreDurationMs = Math.max(1, Math.round(performance.now() - restoreStart));
+
+      const verifyStart = performance.now();
+      const postgresVersion = await queryPostgresVersion(
+        container,
+        remainingTimeoutMs(deadlineMs),
       );
 
-      for (const rowSpec of options.rowAssertions) {
-        assertionResults.push(evaluateRowAssertion(rowSpec, tables));
+      let tables: TableInventoryEntry[] = [];
+      const assertionResults: AssertionResult[] = [];
+
+      if (restoreResult.success) {
+        tables = await inspectRestoredInventory(container, deadlineMs);
+
+        for (const rowSpec of options.rowAssertions) {
+          assertionResults.push(evaluateRowAssertion(rowSpec, tables));
+        }
+
+        if (options.sqlAssertions.length > 0) {
+          await setupReadOnlyAssertionRole(container, remainingTimeoutMs(deadlineMs));
+          for (const sqlSpec of options.sqlAssertions) {
+            const sqlRes = await runReadOnlySqlAssertion(
+              container,
+              sqlSpec,
+              remainingTimeoutMs(deadlineMs),
+            );
+            assertionResults.push(sqlRes);
+          }
+        }
+      } else {
+        for (const rowSpec of options.rowAssertions) {
+          assertionResults.push({
+            type: 'rows',
+            name: `${rowSpec.schema}.${rowSpec.table}${rowSpec.operator}${rowSpec.expectedCount}`,
+            passed: false,
+            expected: `${rowSpec.operator} ${rowSpec.expectedCount}`,
+            actual: null,
+            detail: 'Skipped because database restore failed',
+          });
+        }
+        for (const sqlSpec of options.sqlAssertions) {
+          assertionResults.push({
+            type: 'sql',
+            name: sqlSpec.name,
+            passed: false,
+            expected: 'truthy or non-zero first column',
+            actual: null,
+            detail: 'Skipped because database restore failed',
+          });
+        }
       }
 
-      for (const sqlSpec of options.sqlAssertions) {
-        const sqlRes = await runReadOnlySqlAssertion(
-          container,
-          sqlSpec,
-          Math.max(1000, Math.round(deadlineMs - performance.now())),
-        );
-        assertionResults.push(sqlRes);
-      }
-    } else {
-      for (const rowSpec of options.rowAssertions) {
-        assertionResults.push({
-          type: 'rows',
-          name: `${rowSpec.schema}.${rowSpec.table}${rowSpec.operator}${rowSpec.expectedCount}`,
-          passed: false,
-          expected: `${rowSpec.operator} ${rowSpec.expectedCount}`,
-          actual: null,
-          detail: 'Skipped because database restore failed',
-        });
-      }
-      for (const sqlSpec of options.sqlAssertions) {
-        assertionResults.push({
-          type: 'sql',
-          name: sqlSpec.name,
-          passed: false,
-          expected: 'truthy or non-zero first column',
-          actual: null,
-          detail: 'Skipped because database restore failed',
-        });
-      }
-    }
+      const verificationDurationMs = Math.max(1, Math.round(performance.now() - verifyStart));
 
-    verificationDurationMs = Math.max(1, Math.round(performance.now() - verifyStart));
-  } finally {
-    process.off('SIGINT', handleTerminationSignal);
-    process.off('SIGTERM', handleTerminationSignal);
-
-    if (container && !options.keepContainer) {
-      containerDestroyed = await destroyContainer(container.containerId);
-    } else if (!container) {
-      containerDestroyed = true;
-    }
-  }
+      return {
+        bootDurationMs,
+        restoreDurationMs,
+        verificationDurationMs,
+        postgresVersion,
+        restoreResult,
+        tables,
+        assertionResults,
+      };
+    },
+  );
 
   const rtoMs = Math.max(1, Math.round(performance.now() - rtoStart));
 
@@ -313,20 +373,20 @@ export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyW
     },
     environment: {
       pgImage: options.pgImage,
-      postgresVersion,
+      postgresVersion: drillData.postgresVersion,
       containerDestroyed,
       keepContainer: options.keepContainer,
     },
     timing: {
-      bootDurationMs,
-      restoreDurationMs,
-      verificationDurationMs,
+      bootDurationMs: drillData.bootDurationMs,
+      restoreDurationMs: drillData.restoreDurationMs,
+      verificationDurationMs: drillData.verificationDurationMs,
       rtoMs,
       rtoTargetSeconds: options.rtoTargetSeconds,
     },
-    restore: restoreResult,
-    tables,
-    assertions: assertionResults,
+    restore: drillData.restoreResult,
+    tables: drillData.tables,
+    assertions: drillData.assertionResults,
     signing: {
       privateKey,
       keyMode,
