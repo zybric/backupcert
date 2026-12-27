@@ -75,7 +75,7 @@ const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
   /^invalid\s{1,4}(?:cidr|inet|mask length|macaddr8?|uuid|bytea|json|xml|money|bit|numeric|integer|boolean)\s{1,4}(?:value|syntax|literal|input):\s{0,8}"/i,
   /^invalid\s{1,4}(?:hexadecimal|octal|binary)\s{1,4}digit:\s{0,8}"/i,
   /^invalid value for parameter\s{1,4}"[^"\n]{1,128}":\s{0,8}"/i,
-  /^Expected\s{1,4}(?:[^,\n]{1,128}|","),\s{0,4}but found\s{1,4}"/i,
+  /^Expected\s{1,4}[^\n]{1,128}?,\s{0,4}but found\s{1,4}"/i,
   /^(?:syntax error|trailing junk after [^:\n]{1,128}|unterminated quoted (?:string|identifier))\s{1,4}at or near\s{1,4}"/i,
   /^(?:unrecognized|invalid)\s{1,4}unit\s{1,4}"/i,
 ];

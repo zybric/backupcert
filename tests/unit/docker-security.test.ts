@@ -184,6 +184,9 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'ERROR:  syntax error at or near "SECRET_SYNTAX_TOK"',
       'DETAIL:  Token "SECRET_JSON_TOKEN" is invalid.',
       'DETAIL:  Expected string or "}", but found "SECRET_JSON_FOUND".',
+      'DETAIL:  Expected "," or "}", but found "SECRET_JSON_PII".',
+      'DETAIL:  Expected "," or "]", but found "SECRET_JSON_ARR_PII".',
+      'DETAIL:  Expected ":", but found "SECRET_JSON_COLON_PII, but found "FAKE"".',
       'ERROR:  invalid input value for enum user_role: "SECRET_MULTI_ENUM_L1',
       'SECRET_MULTI_ENUM_L2"',
       'ERROR:  value "SECRET_MULTI_RANGE_L1',
@@ -212,6 +215,9 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'SECRET_SYNTAX_TOK',
       'SECRET_JSON_TOKEN',
       'SECRET_JSON_FOUND',
+      'SECRET_JSON_PII',
+      'SECRET_JSON_ARR_PII',
+      'SECRET_JSON_COLON_PII',
       'SECRET_MULTI_ENUM_L1',
       'SECRET_MULTI_ENUM_L2',
       'SECRET_MULTI_RANGE_L1',
@@ -241,6 +247,9 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     expect(sanitized).toContain('ERROR:  syntax error at or near "[REDACTED]"');
     expect(sanitized).toContain('DETAIL:  Token "[REDACTED]" is invalid.');
     expect(sanitized).toContain('DETAIL:  Expected string or "}", but found "[REDACTED]".');
+    expect(sanitized).toContain('DETAIL:  Expected "," or "}", but found "[REDACTED]".');
+    expect(sanitized).toContain('DETAIL:  Expected "," or "]", but found "[REDACTED]".');
+    expect(sanitized).toContain('DETAIL:  Expected ":", but found "[REDACTED]".');
     expect(sanitized).toContain(
       'ERROR:  null value in column "email" of relation "users" violates not-null constraint',
     );
@@ -346,6 +355,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       `ERROR: ${'invalid input value for enum e '.repeat(3500)}`,
       `ERROR: ${'invalid value "'.repeat(7000)}X`,
       `DETAIL: ${'Token "'.repeat(15000)}X`,
+      `DETAIL: Expected ${', but found '.repeat(10000)}X`,
       `DETAIL: ${'Key ('.repeat(20000)}`,
       `psql:${':'.repeat(100000)}`,
     ];
