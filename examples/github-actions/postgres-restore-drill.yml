@@ -46,7 +46,7 @@ jobs:
 
       - name: Run BackupCert restore verification drill
         run: |
-          npx --yes backupcert verify ./latest.dump \
+          npx --yes github:zybric/backupcert verify ./latest.dump \
             --pg-image postgres:16-alpine \
             --label prod-primary \
             --assert-rows "public.users>=100" \
@@ -60,7 +60,7 @@ jobs:
       - name: Verify cryptographic signature offline
         if: always()
         run: |
-          npx --yes backupcert verify-sig ./backupcert-evidence/backupcert-report.json \
+          npx --yes github:zybric/backupcert verify-sig ./backupcert-evidence/backupcert-report.json \
             --pubkey ./backupcert.pub
 
       - name: Remove private key from runner disk
