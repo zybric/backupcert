@@ -1,0 +1,216 @@
+import {
+  AssertionResult,
+  RowAssertionSpec,
+  RowOperator,
+  SqlAssertionSpec,
+  TableInventoryEntry,
+} from './types.js';
+
+const IDENTIFIER_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_$]*$/;
+const ROW_ASSERTION_REGEX =
+  /^([a-zA-Z_][a-zA-Z0-9_$]*\.)?([a-zA-Z_][a-zA-Z0-9_$]*)\s*(>=|<=|==|>|<)\s*(\d+)$/;
+const SQL_ASSERTION_NAME_REGEX = /^[a-zA-Z0-9_.-]{1,64}$/;
+const MAX_PG_IDENTIFIER_BYTES = 63;
+
+export class AssertionValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AssertionValidationError';
+  }
+}
+
+export function isValidPgIdentifier(identifier: string): boolean {
+  if (!IDENTIFIER_PATTERN.test(identifier)) {
+    return false;
+  }
+  return Buffer.byteLength(identifier, 'utf8') <= MAX_PG_IDENTIFIER_BYTES;
+}
+
+export function parseRowAssertion(raw: string): RowAssertionSpec {
+  const trimmed = raw.trim();
+  const match = ROW_ASSERTION_REGEX.exec(trimmed);
+  if (!match) {
+    throw new AssertionValidationError(
+      `Invalid --assert-rows specification "${raw}". Expected syntax: [schema.]table(>=|==|>|<=|<)count (e.g. users>=100 or public.orders==50)`,
+    );
+  }
+
+  const rawSchema = match[1] ? match[1].slice(0, -1) : 'public';
+  const table = match[2] ?? '';
+  const operator = match[3] as RowOperator;
+  const countStr = match[4] ?? '';
+
+  if (!isValidPgIdentifier(rawSchema)) {
+    throw new AssertionValidationError(`Invalid PostgreSQL schema identifier "${rawSchema}" in "${raw}"`);
+  }
+  if (!isValidPgIdentifier(table)) {
+    throw new AssertionValidationError(`Invalid PostgreSQL table identifier "${table}" in "${raw}"`);
+  }
+
+  const expectedCount = Number(countStr);
+  if (!Number.isSafeInteger(expectedCount) || expectedCount < 0) {
+    throw new AssertionValidationError(`Invalid row count "${countStr}" in "${raw}"`);
+  }
+
+  return {
+    raw: trimmed,
+    schema: rawSchema,
+    table,
+    operator,
+    expectedCount,
+  };
+}
+
+export function parseSqlAssertion(raw: string): SqlAssertionSpec {
+  const trimmed = raw.trim();
+  const eqIndex = trimmed.indexOf('=');
+  if (eqIndex <= 0) {
+    throw new AssertionValidationError(
+      `Invalid --assert-sql specification "${raw}". Expected syntax: name=SQL (e.g. active_users=SELECT count(*) > 0 FROM users)`,
+    );
+  }
+
+  const name = trimmed.slice(0, eqIndex).trim();
+  const sql = trimmed.slice(eqIndex + 1).trim();
+
+  if (!SQL_ASSERTION_NAME_REGEX.test(name)) {
+    throw new AssertionValidationError(
+      `Invalid --assert-sql name "${name}". Use 1-64 characters matching [a-zA-Z0-9_.-]`,
+    );
+  }
+
+  if (sql.length === 0) {
+    throw new AssertionValidationError(`Empty SQL query in --assert-sql "${name}="`);
+  }
+
+  return {
+    raw: trimmed,
+    name,
+    sql,
+  };
+}
+
+export function evaluateRowAssertion(
+  spec: RowAssertionSpec,
+  tables: TableInventoryEntry[],
+): AssertionResult {
+  const fqName = `${spec.schema}.${spec.table}`;
+  const entry = tables.find((t) => t.schema === spec.schema && t.table === spec.table);
+  const expected = `${spec.operator} ${spec.expectedCount}`;
+
+  if (!entry) {
+    return {
+      type: 'rows',
+      name: `${fqName}${spec.operator}${spec.expectedCount}`,
+      passed: false,
+      expected,
+      actual: null,
+      detail: `Table "${spec.schema}"."${spec.table}" was not found in the restored database`,
+    };
+  }
+
+  const actual = entry.rowCount;
+  let passed = false;
+  switch (spec.operator) {
+    case '>=':
+      passed = actual >= spec.expectedCount;
+      break;
+    case '==':
+      passed = actual === spec.expectedCount;
+      break;
+    case '>':
+      passed = actual > spec.expectedCount;
+      break;
+    case '<=':
+      passed = actual <= spec.expectedCount;
+      break;
+    case '<':
+      passed = actual < spec.expectedCount;
+      break;
+  }
+
+  return {
+    type: 'rows',
+    name: `${fqName}${spec.operator}${spec.expectedCount}`,
+    passed,
+    expected,
+    actual,
+    detail: `${fqName} has ${actual} rows (expected ${expected})`,
+  };
+}
+
+const FALSY_SQL_VALUES = new Set(['', 'f', 'false', '0', 'no', 'off', 'null']);
+
+export function sanitizeScalarValue(rawValue: string): string {
+  const singleLine = rawValue.replace(/[\r\n\t]+/g, ' ').trim();
+  if (singleLine.length <= 64) {
+    return singleLine;
+  }
+  return `${singleLine.slice(0, 61)}...`;
+}
+
+/**
+ * Evaluates raw psql --tuples-only --no-align -F '\t' stdout for an --assert-sql query.
+ * Passes when at least 1 row is returned and the first column of the first row is truthy/non-zero.
+ */
+export function evaluateSqlStdout(spec: SqlAssertionSpec, stdout: string): AssertionResult {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length > 0);
+
+  if (lines.length === 0) {
+    return {
+      type: 'sql',
+      name: spec.name,
+      passed: false,
+      expected: 'truthy or non-zero first column',
+      actual: null,
+      detail: 'Query returned 0 rows',
+    };
+  }
+
+  const firstRow = lines[0] ?? '';
+  const firstColRaw = firstRow.split('\t')[0] ?? '';
+  const trimmed = firstColRaw.trim();
+  const lowered = trimmed.toLowerCase();
+  const safeScalar = sanitizeScalarValue(trimmed);
+
+  let passed: boolean;
+  if (FALSY_SQL_VALUES.has(lowered)) {
+    passed = false;
+  } else if (/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(trimmed)) {
+    const numeric = Number(trimmed);
+    passed = Number.isFinite(numeric) && numeric !== 0;
+  } else {
+    passed = true;
+  }
+
+  return {
+    type: 'sql',
+    name: spec.name,
+    passed,
+    expected: 'truthy or non-zero first column',
+    actual: safeScalar,
+    detail: passed
+      ? `Query returned truthy value: ${safeScalar}`
+      : `Query returned falsy/zero value: ${safeScalar === '' ? '(empty/null)' : safeScalar}`,
+  };
+}
+
+export function evaluateRtoTarget(
+  rtoMs: number,
+  rtoTargetSeconds: number | null,
+): { rtoTargetMs: number | null; rtoWithinTarget: boolean | null } {
+  if (rtoTargetSeconds === null) {
+    return {
+      rtoTargetMs: null,
+      rtoWithinTarget: null,
+    };
+  }
+  const rtoTargetMs = Math.round(rtoTargetSeconds * 1000);
+  return {
+    rtoTargetMs,
+    rtoWithinTarget: rtoMs <= rtoTargetMs,
+  };
+}

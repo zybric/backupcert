@@ -1,0 +1,11 @@
+node_modules
+dist
+backupcert-evidence
+.git
+.github
+tests
+*.key
+*.pub
+*.dump
+*.sql.gz
+.DS_Store
