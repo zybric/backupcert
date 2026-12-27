@@ -46,14 +46,135 @@ export function generateContainerName(): string {
 }
 
 const PG_DIAGNOSTIC_HEADER_RE =
-  /^(?:(?:psql|pg_restore)(?::[^\n:]*)*:\s*)?(?:ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|DETAIL|HINT|CONTEXT|LINE\s+\d+|STATEMENT|QUERY|Command was):/i;
+  /^(?:(?:psql|pg_restore):|(?:(?:psql|pg_restore)(?::[^\n:]*)*:\s*)?(?:ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|DETAIL|HINT|CONTEXT|LINE\s+\d+|STATEMENT|QUERY|Command was):)/i;
+const PG_COPY_TAG_HEADER_RE = /^COPY\s+(?:\d+|["a-zA-Z_][\w."]*)/;
 const PG_REDACTED_STMT_LINE_RE =
   /^((?:(?:psql|pg_restore)(?::[^\n:]*)*:\s*)?(?:LINE\s+\d+|STATEMENT|QUERY|Command was):)\s*.*$/i;
 
+// PostgreSQL error/detail messages whose trailing double-quoted literal echoes user input
+const PG_TRAILING_QUOTED_LITERAL_PATTERNS: ReadonlyArray<{
+  closed: RegExp;
+  unclosed: RegExp;
+}> = [
+  /(\binvalid input syntax for(?:\s+type)?\s+[^:\n]+:\s*)/i,
+  /(\binvalid input value for enum\s+[^:\n]+:\s*)/i,
+  /(\b(?:date\/time(?:\s+field)?|timestamp|time|interval)\s+(?:value\s+)?out of range:\s*)/i,
+  /(\bmalformed\s+(?:array|record|range|multirange)\s+literal:\s*)/i,
+  /(\bvalue too long for type\s+[^:\n]+:\s*)/i,
+  /(\bsyntax error in\s+(?:tsquery|tsvector):\s*)/i,
+  /(\binvalid\s+(?:cidr|inet|mask length|macaddr8?|uuid|bytea|json|xml|money|bit|numeric|integer|boolean)\s+(?:value|syntax|literal|input):\s*)/i,
+  /(\binvalid\s+(?:hexadecimal|octal|binary)\s+digit:\s*)/i,
+  /(\binvalid value for parameter\s+"[^"]*":\s*)/i,
+  /(\bDETAIL:\s*Expected\s+[^:\n]+,\s*but found\s+)/i,
+  /(\b(?:syntax error|trailing junk after [^:\n]+|unterminated quoted (?:string|identifier))\s+at or near\s+)/i,
+  /(\b(?:unrecognized|invalid)\s+unit\s+)/i,
+].map((prefix) => ({
+  closed: new RegExp(`${prefix.source}"(.*)"(\\.?)\\s*$`, 'i'),
+  unclosed: new RegExp(`${prefix.source}"[^\\n]*$`, 'i'),
+}));
+
+// PostgreSQL error/detail messages where a double-quoted user literal precedes a fixed clause
+const PG_INLINE_QUOTED_LITERAL_PATTERNS: ReadonlyArray<{
+  closed: RegExp;
+  unclosed: RegExp;
+}> = [
+  {
+    closed: /(\binvalid value\s+)"(.*)"(\s+for\s+)/i,
+    unclosed: /(\binvalid value\s+)"[^"]*$/i,
+  },
+  {
+    closed: /((?<!invalid\s)\bvalue\s+)"(.*)"(\s+is (?:out of range|too long) for type\b)/i,
+    unclosed: /((?<!invalid\s)\bvalue\s+)"[^"]*$/i,
+  },
+  {
+    closed: /(\btime zone\s+)"(.*)"(\s+not recognized\b)/i,
+    unclosed: /(\btime zone\s+)"[^"]*$/i,
+  },
+  {
+    closed: /(\bDETAIL:\s*Token\s+)"(.*)"(\s+is invalid\.?)/i,
+    unclosed: /(\bDETAIL:\s*Token\s+)"[^"]*$/i,
+  },
+  {
+    closed: /(\bDETAIL:\s*Character\s+)"(.*)"(\s+must be escaped\.?)/i,
+    unclosed: /(\bDETAIL:\s*Character\s+)"[^"]*$/i,
+  },
+];
+
+function isPgDiagnosticHeader(trimmedStart: string): boolean {
+  return PG_DIAGNOSTIC_HEADER_RE.test(trimmedStart) || PG_COPY_TAG_HEADER_RE.test(trimmedStart);
+}
+
+function redactDiagnosticLine(originalLine: string): {
+  line: string;
+  enterRedactedBlock: boolean;
+} {
+  let line = originalLine;
+  let enterRedactedBlock = false;
+
+  // Redact DETAIL: [Partition key of the] Failing row contains (... (single-line or multiline)
+  if (/\bDETAIL:\s*(?:Partition key of the\s+)?Failing row contains\s*\(/i.test(line)) {
+    line = line.replace(
+      /(\bDETAIL:\s*(?:Partition key of the\s+)?Failing row contains\s*)\([\s\S]*$/i,
+      '$1([REDACTED]).',
+    );
+    enterRedactedBlock = true;
+  }
+
+  // Redact DETAIL: Key (col1, col2)=(raw_value... (single-line or multiline)
+  const detailKeyMatch = /^([\s\S]*?\bDETAIL:\s*Key\s*\(.+?\)=)\(([\s\S]*)$/i.exec(line);
+  if (detailKeyMatch) {
+    const prefix = detailKeyMatch[1] ?? '';
+    const rest = detailKeyMatch[2] ?? '';
+    const safeSuffixMatch =
+      /\)\s*((?:already exists\.?|is not present in table "(?:[^"]|"")*"\.?|is still referenced from table "(?:[^"]|"")*"\.?))\s*$/i.exec(
+        rest,
+      );
+    if (safeSuffixMatch) {
+      line = `${prefix}([REDACTED]) ${safeSuffixMatch[1]}`;
+    } else if (/\)\s*conflicts\b/i.test(rest)) {
+      line = `${prefix}([REDACTED]) conflicts with existing key ([REDACTED]).`;
+    } else {
+      line = `${prefix}([REDACTED])`;
+    }
+    enterRedactedBlock = true;
+  }
+
+  // Redact CONTEXT: COPY <table>, line N[, column <col>]: <raw row payload>
+  if (/\bCONTEXT:\s*COPY\b/i.test(line)) {
+    line = line.replace(
+      /(\bCONTEXT:\s*COPY\b[^:\n]*,\s*line\s+\d+(?:,\s*column\s+[^:\n]+)?:\s*).+$/i,
+      '$1[REDACTED]',
+    );
+    enterRedactedBlock = true;
+  }
+
+  // Redact PostgreSQL trailing double-quoted value literals (closed or multiline unclosed)
+  for (const pattern of PG_TRAILING_QUOTED_LITERAL_PATTERNS) {
+    if (pattern.closed.test(line)) {
+      line = line.replace(pattern.closed, '$1"[REDACTED]"$3');
+    } else if (pattern.unclosed.test(line)) {
+      line = line.replace(pattern.unclosed, '$1"[REDACTED]"');
+      enterRedactedBlock = true;
+    }
+  }
+
+  // Redact PostgreSQL mid-sentence double-quoted value literals (closed or multiline unclosed)
+  for (const pattern of PG_INLINE_QUOTED_LITERAL_PATTERNS) {
+    if (pattern.closed.test(line)) {
+      line = line.replace(pattern.closed, '$1"[REDACTED]"$3');
+    } else if (pattern.unclosed.test(line)) {
+      line = line.replace(pattern.unclosed, '$1"[REDACTED]"');
+      enterRedactedBlock = true;
+    }
+  }
+
+  return { line, enterRedactedBlock };
+}
+
 /**
  * Sanitizes PostgreSQL / Docker stderr to prevent secrets and raw production
- * row data (DETAIL tuples, COPY contexts, LINE/STATEMENT/Command literals)
- * from leaking into compliance reports.
+ * row data (DETAIL tuples, COPY contexts, LINE/STATEMENT/Command literals,
+ * and PostgreSQL error value literals) from leaking into compliance reports.
  */
 export function sanitizeStderr(raw: string, secrets: string[]): string {
   let clean = raw;
@@ -79,62 +200,22 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
       continue;
     }
 
-    if (PG_DIAGNOSTIC_HEADER_RE.test(trimmedStart)) {
-      inRedactedBlock = false;
-      let line = originalLine;
-
-      // Redact DETAIL: Failing row contains (...)
-      line = line.replace(
-        /(\bDETAIL:\s*Failing row contains\s*)\(.*\)\.?/gi,
-        '$1([REDACTED]).',
-      );
-
-      // Redact DETAIL: Key (col1, col2)=(raw_value) ...
-      line = line.replace(
-        /(\bDETAIL:\s*Key\s*\([^)]+\)=)\(.*\)(\s+(?:already exists|is not present|is still referenced|conflicts)[^\n]*)?/gi,
-        (_match, prefix: string, suffix?: string) => `${prefix}([REDACTED])${suffix ?? ''}`,
-      );
-
-      // Redact CONTEXT: COPY <table>, line N[, column <col>]: <raw row payload>
-      if (/\bCONTEXT:\s*COPY\b/i.test(line)) {
-        line = line.replace(
-          /(\bCONTEXT:\s*COPY\b[^:\n]*,\s*line\s+\d+(?:,\s*column\s+[^:\n]+)?:\s*).+$/i,
-          '$1[REDACTED]',
-        );
-        // Suppress any multi-line raw row continuations following a COPY context
-        inRedactedBlock = true;
-      }
-
-      // Redact raw literal echoed in invalid input syntax errors
-      line = line.replace(
-        /(\binvalid input syntax for type\s+[^:\n]+:\s*)"[^"]*"/gi,
-        '$1"[REDACTED]"',
-      );
-
-      sanitizedLines.push(line);
+    if (isPgDiagnosticHeader(trimmedStart)) {
+      const redacted = redactDiagnosticLine(originalLine);
+      inRedactedBlock = redacted.enterRedactedBlock;
+      sanitizedLines.push(redacted.line);
       continue;
     }
 
-    // Drop continuation lines belonging to a redacted STATEMENT / LINE / Command / COPY block
+    // Drop continuation lines belonging to a redacted DETAIL / STATEMENT / LINE / Command / COPY / literal block
     if (inRedactedBlock) {
       continue;
     }
 
-    // Redact standalone inline DETAIL/CONTEXT fragments if prefixed unexpectedly
-    let line = originalLine;
-    line = line.replace(
-      /(\bDETAIL:\s*Failing row contains\s*)\(.*\)\.?/gi,
-      '$1([REDACTED]).',
-    );
-    line = line.replace(
-      /(\bDETAIL:\s*Key\s*\([^)]+\)=)\(.*\)(\s+(?:already exists|is not present|is still referenced|conflicts)[^\n]*)?/gi,
-      (_match, prefix: string, suffix?: string) => `${prefix}([REDACTED])${suffix ?? ''}`,
-    );
-    line = line.replace(
-      /(\bCONTEXT:\s*COPY\b[^:\n]*,\s*line\s+\d+(?:,\s*column\s+[^:\n]+)?:\s*).+$/i,
-      '$1[REDACTED]',
-    );
-    sanitizedLines.push(line);
+    // Redact standalone inline diagnostic fragments if prefixed unexpectedly
+    const redacted = redactDiagnosticLine(originalLine);
+    inRedactedBlock = redacted.enterRedactedBlock;
+    sanitizedLines.push(redacted.line);
   }
 
   const joined = sanitizedLines.join('\n').trim();

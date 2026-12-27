@@ -112,6 +112,190 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       expect(output).toContain('[REDACTED]');
     }
   });
+
+  it('redacts multiline DETAIL Failing row contains and DETAIL Key values without swallowing following diagnostics', () => {
+    const rawStderr = [
+      'psql:<stdin>:42: ERROR:  new row for relation "users" violates check constraint "users_bio_check"',
+      'DETAIL:  Failing row contains (1, "line1',
+      'SECRET_LINE_2_PII',
+      'copy lowercase continuation SECRET_LOWER_COPY_PII',
+      'line3").',
+      'HINT:  Check your table constraints.',
+      'psql:<stdin>:43: ERROR:  duplicate key value violates unique constraint "users_bio_key"',
+      'DETAIL:  Key (bio)=(line1',
+      'SECRET_BIO_PII) already exists.',
+      'WARNING:  nonstandard use of escape in a string literal',
+      'DETAIL:  Key (lower(email))=(SECRET_EXPR_EMAIL) already exists.',
+      'DETAIL:  Key (period)=([SECRET_RANGE_A,SECRET_RANGE_B)) conflicts with existing key (period)=([SECRET_RANGE_C,SECRET_RANGE_D)).',
+      'DETAIL:  Partition key of the failing row contains (region)=(SECRET_PARTITION_VAL).',
+      'pg_restore: error: processing of archive failed',
+      'NOTICE:  rollback complete',
+    ].join('\n');
+
+    const sanitized = sanitizeStderr(rawStderr, []);
+
+    for (const forbidden of [
+      'line1',
+      'SECRET_LINE_2_PII',
+      'SECRET_LOWER_COPY_PII',
+      'line3',
+      'SECRET_BIO_PII',
+      'SECRET_EXPR_EMAIL',
+      'SECRET_RANGE_A',
+      'SECRET_RANGE_B',
+      'SECRET_RANGE_C',
+      'SECRET_RANGE_D',
+      'SECRET_PARTITION_VAL',
+    ]) {
+      expect(sanitized).not.toContain(forbidden);
+    }
+
+    expect(sanitized).toContain('DETAIL:  Failing row contains ([REDACTED]).');
+    expect(sanitized).toContain('HINT:  Check your table constraints.');
+    expect(sanitized).toContain('DETAIL:  Key (bio)=([REDACTED])');
+    expect(sanitized).toContain('WARNING:  nonstandard use of escape in a string literal');
+    expect(sanitized).toContain('DETAIL:  Key (lower(email))=([REDACTED]) already exists.');
+    expect(sanitized).toContain(
+      'DETAIL:  Key (period)=([REDACTED]) conflicts with existing key ([REDACTED]).',
+    );
+    expect(sanitized).toContain(
+      'DETAIL:  Partition key of the failing row contains ([REDACTED]).',
+    );
+    expect(sanitized).toContain('pg_restore: error: processing of archive failed');
+    expect(sanitized).toContain('NOTICE:  rollback complete');
+  });
+
+  it('redacts PostgreSQL double-quoted error value literals across single-line and multiline errors', () => {
+    const rawStderr = [
+      'ERROR:  value "SECRET_INT_RANGE" is out of range for type integer',
+      'ERROR:  invalid input value for enum user_role: "SECRET_ENUM_VAL"',
+      'ERROR:  date/time field value out of range: "SECRET_DOB_1980"',
+      'ERROR:  invalid input syntax for type uuid: "SECRET_UUID_VAL"',
+      'ERROR:  invalid input syntax for type integer: "embedded"SECRET_EMBED_QUOTE"',
+      'ERROR:  malformed array literal: "{SECRET_ARRAY_VAL}"',
+      'ERROR:  malformed record literal: "(SECRET_RECORD_VAL)"',
+      'ERROR:  malformed range literal: "[SECRET_RANGE_LIT)"',
+      'ERROR:  value too long for type character varying(10): "SECRET_TOO_LONG"',
+      'ERROR:  value too long for type character varying(10)',
+      'ERROR:  invalid value "SECRET_FMT_VAL" for "YYYY"',
+      'ERROR:  time zone "SECRET_TZ_VAL" not recognized',
+      'ERROR:  syntax error in tsquery: "SECRET_TSQ_VAL"',
+      'ERROR:  invalid cidr value: "SECRET_CIDR_VAL"',
+      'ERROR:  syntax error at or near "SECRET_SYNTAX_TOK"',
+      'DETAIL:  Token "SECRET_JSON_TOKEN" is invalid.',
+      'DETAIL:  Expected string or "}", but found "SECRET_JSON_FOUND".',
+      'ERROR:  invalid input value for enum user_role: "SECRET_MULTI_ENUM_L1',
+      'SECRET_MULTI_ENUM_L2"',
+      'ERROR:  value "SECRET_MULTI_RANGE_L1',
+      'SECRET_MULTI_RANGE_L2" is out of range for type bigint',
+      'ERROR:  unterminated quoted string at or near "\'SECRET_UNTERM_L1',
+      'SECRET_UNTERM_L2"',
+      'ERROR:  null value in column "email" of relation "users" violates not-null constraint',
+    ].join('\n');
+
+    const sanitized = sanitizeStderr(rawStderr, []);
+
+    for (const forbidden of [
+      'SECRET_INT_RANGE',
+      'SECRET_ENUM_VAL',
+      'SECRET_DOB_1980',
+      'SECRET_UUID_VAL',
+      'SECRET_EMBED_QUOTE',
+      'SECRET_ARRAY_VAL',
+      'SECRET_RECORD_VAL',
+      'SECRET_RANGE_LIT',
+      'SECRET_TOO_LONG',
+      'SECRET_FMT_VAL',
+      'SECRET_TZ_VAL',
+      'SECRET_TSQ_VAL',
+      'SECRET_CIDR_VAL',
+      'SECRET_SYNTAX_TOK',
+      'SECRET_JSON_TOKEN',
+      'SECRET_JSON_FOUND',
+      'SECRET_MULTI_ENUM_L1',
+      'SECRET_MULTI_ENUM_L2',
+      'SECRET_MULTI_RANGE_L1',
+      'SECRET_MULTI_RANGE_L2',
+      'SECRET_UNTERM_L1',
+      'SECRET_UNTERM_L2',
+    ]) {
+      expect(sanitized).not.toContain(forbidden);
+    }
+
+    expect(sanitized).toContain('ERROR:  value "[REDACTED]" is out of range for type integer');
+    expect(sanitized).toContain('ERROR:  invalid input value for enum user_role: "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  date/time field value out of range: "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  invalid input syntax for type uuid: "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  invalid input syntax for type integer: "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  malformed array literal: "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  malformed record literal: "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  malformed range literal: "[REDACTED]"');
+    expect(sanitized).toContain(
+      'ERROR:  value too long for type character varying(10): "[REDACTED]"',
+    );
+    expect(sanitized).toContain('ERROR:  value too long for type character varying(10)');
+    expect(sanitized).toContain('ERROR:  invalid value "[REDACTED]" for "YYYY"');
+    expect(sanitized).toContain('ERROR:  time zone "[REDACTED]" not recognized');
+    expect(sanitized).toContain('ERROR:  syntax error in tsquery: "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  invalid cidr value: "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  syntax error at or near "[REDACTED]"');
+    expect(sanitized).toContain('DETAIL:  Token "[REDACTED]" is invalid.');
+    expect(sanitized).toContain('DETAIL:  Expected string or "}", but found "[REDACTED]".');
+    expect(sanitized).toContain(
+      'ERROR:  null value in column "email" of relation "users" violates not-null constraint',
+    );
+
+    // Ensure none of the adversarial secrets survive into issued JSON, Markdown, or HTML reports
+    const pair = generateEd25519KeyPair();
+    const envelope = buildAndSignVerificationReport({
+      label: 'quoted-literal-redaction-test',
+      frameworks: ['SOC2-A1.2'],
+      backup: {
+        fileName: 'broken-literals.sql',
+        sizeBytes: 256,
+        sha256: 'f'.repeat(64),
+        detectedFormat: 'plain',
+        formatUsed: 'plain',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 400,
+        restoreDurationMs: 150,
+        verificationDurationMs: 10,
+        rtoMs: 560,
+        rtoTargetSeconds: null,
+      },
+      restore: {
+        success: false,
+        exitCode: 3,
+        errorSummary: sanitized,
+      },
+      tables: [],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+
+    for (const rendered of [
+      JSON.stringify(envelope),
+      renderMarkdownReport(envelope),
+      renderHtmlReport(envelope),
+    ]) {
+      expect(rendered).not.toContain('SECRET_INT_RANGE');
+      expect(rendered).not.toContain('SECRET_ENUM_VAL');
+      expect(rendered).not.toContain('SECRET_DOB_1980');
+      expect(rendered).not.toContain('SECRET_MULTI_ENUM_L2');
+      expect(rendered).not.toContain('SECRET_MULTI_RANGE_L2');
+    }
+  });
 });
 
 describe('hardened read-only psql execution args', () => {
