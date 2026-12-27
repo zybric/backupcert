@@ -1,0 +1,58 @@
+{
+  "name": "backupcert",
+  "version": "0.1.0",
+  "description": "Zero-egress PostgreSQL backup restore verification CLI with Ed25519 signed compliance evidence",
+  "license": "MIT",
+  "author": "Zybric <support@zybric.com>",
+  "homepage": "https://backupcert.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zybric/backupcert.git"
+  },
+  "bugs": {
+    "url": "https://github.com/zybric/backupcert/issues"
+  },
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "backup",
+    "restore",
+    "disaster-recovery",
+    "rto",
+    "soc2",
+    "iso27001",
+    "dora",
+    "ed25519",
+    "compliance",
+    "zero-egress"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "backupcert": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node -e \"import('node:fs').then(fs => fs.chmodSync('dist/cli.js', 0o755))\"",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run tests/unit",
+    "test:unit": "vitest run tests/unit",
+    "test:e2e": "vitest run tests/e2e",
+    "test:all": "vitest run",
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}

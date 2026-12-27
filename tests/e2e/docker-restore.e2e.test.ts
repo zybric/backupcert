@@ -1,0 +1,558 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { SignedReportEnvelope } from '../../src/types.js';
+
+const execFileAsync = promisify(execFile);
+
+const PG_IMAGE = 'postgres:16-alpine';
+const CLI_PATH = path.resolve(process.cwd(), 'dist/cli.js');
+
+async function runBin(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [CLI_PATH, ...args], {
+      timeout: 180000,
+    });
+    return { code: 0, stdout, stderr };
+  } catch (err) {
+    const e = err as { code?: number; stdout?: string; stderr?: string };
+    return {
+      code: typeof e.code === 'number' ? e.code : 1,
+      stdout: e.stdout ?? '',
+      stderr: e.stderr ?? '',
+    };
+  }
+}
+
+async function listManagedContainers(): Promise<string[]> {
+  const { stdout } = await execFileAsync('docker', [
+    'ps',
+    '-a',
+    '--filter',
+    'label=managed-by=backupcert',
+    '--format',
+    '{{.ID}}',
+  ]);
+  return stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+}
+
+describe('Real Docker PostgreSQL Restore Verification E2E', () => {
+  let workDir: string;
+  let dumpPath: string;
+  let sqlPath: string;
+  let sqlGzPath: string;
+  let tarPath: string;
+  let keyPath: string;
+  let pubKeyPath: string;
+
+  beforeAll(async () => {
+    workDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-e2e-'));
+    dumpPath = path.join(workDir, 'seed.dump');
+    sqlPath = path.join(workDir, 'seed.sql');
+    sqlGzPath = path.join(workDir, 'seed.sql.gz');
+    tarPath = path.join(workDir, 'seed.tar');
+
+    // Spin up a temporary seed PostgreSQL container to generate authentic pg_dump artifacts
+    const seedPassword = crypto.randomBytes(16).toString('hex');
+    const seedName = `backupcert-seed-${crypto.randomBytes(6).toString('hex')}`;
+    const { stdout: containerIdRaw } = await execFileAsync('docker', [
+      'run',
+      '-d',
+      '--rm',
+      '--name',
+      seedName,
+      '--network',
+      'none',
+      '-e',
+      `POSTGRES_PASSWORD=${seedPassword}`,
+      '-e',
+      'POSTGRES_USER=postgres',
+      '-e',
+      'POSTGRES_DB=seed_db',
+      PG_IMAGE,
+    ]);
+    const seedContainerId = containerIdRaw.trim();
+
+    try {
+      // Wait for seed Postgres to accept TCP loopback connections
+      let ready = false;
+      for (let attempt = 0; attempt < 80; attempt++) {
+        try {
+          await execFileAsync('docker', [
+            'exec',
+            '-e',
+            `PGPASSWORD=${seedPassword}`,
+            seedContainerId,
+            'psql',
+            '-h',
+            '127.0.0.1',
+            '-U',
+            'postgres',
+            '-d',
+            'seed_db',
+            '-c',
+            'SELECT 1',
+          ]);
+          ready = true;
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+      if (!ready) {
+        throw new Error('Seed PostgreSQL container did not become ready in time');
+      }
+
+      const seedSql = `
+        CREATE SCHEMA billing;
+        CREATE TABLE public.users (
+          id SERIAL PRIMARY KEY,
+          email TEXT NOT NULL UNIQUE,
+          role TEXT NOT NULL DEFAULT 'member',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+        );
+        CREATE TABLE public.orders (
+          id SERIAL PRIMARY KEY,
+          user_id INT NOT NULL REFERENCES public.users(id),
+          amount_cents INT NOT NULL
+        );
+        CREATE TABLE billing.invoices (
+          id SERIAL PRIMARY KEY,
+          order_id INT NOT NULL REFERENCES public.orders(id),
+          paid BOOLEAN NOT NULL DEFAULT true
+        );
+        INSERT INTO public.users (email, role) VALUES
+          ('admin@example.com', 'admin'),
+          ('alice@example.com', 'member'),
+          ('bob@example.com', 'member'),
+          ('carol@example.com', 'member'),
+          ('dave@example.com', 'member');
+        INSERT INTO public.orders (user_id, amount_cents) VALUES
+          (1, 2500),
+          (2, 4900),
+          (3, 9900);
+        INSERT INTO billing.invoices (order_id, paid) VALUES
+          (1, true),
+          (2, true);
+      `;
+
+      await execFileAsync('docker', [
+        'exec',
+        '-e',
+        `PGPASSWORD=${seedPassword}`,
+        seedContainerId,
+        'psql',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        'postgres',
+        '-d',
+        'seed_db',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-c',
+        seedSql,
+      ]);
+
+      // 1. Custom format (.dump)
+      await execFileAsync('docker', [
+        'exec',
+        '-e',
+        `PGPASSWORD=${seedPassword}`,
+        seedContainerId,
+        'pg_dump',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        'postgres',
+        '-d',
+        'seed_db',
+        '-F',
+        'c',
+        '-f',
+        '/tmp/seed.dump',
+      ]);
+      await execFileAsync('docker', ['cp', `${seedContainerId}:/tmp/seed.dump`, dumpPath]);
+
+      // 2. Plain SQL (.sql)
+      await execFileAsync('docker', [
+        'exec',
+        '-e',
+        `PGPASSWORD=${seedPassword}`,
+        seedContainerId,
+        'pg_dump',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        'postgres',
+        '-d',
+        'seed_db',
+        '-F',
+        'p',
+        '-f',
+        '/tmp/seed.sql',
+      ]);
+      await execFileAsync('docker', ['cp', `${seedContainerId}:/tmp/seed.sql`, sqlPath]);
+
+      // 3. Gzipped plain SQL (.sql.gz)
+      await pipeline(fs.createReadStream(sqlPath), zlib.createGzip(), fs.createWriteStream(sqlGzPath));
+
+      // 4. Tar format (.tar)
+      await execFileAsync('docker', [
+        'exec',
+        '-e',
+        `PGPASSWORD=${seedPassword}`,
+        seedContainerId,
+        'pg_dump',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        'postgres',
+        '-d',
+        'seed_db',
+        '-F',
+        't',
+        '-f',
+        '/tmp/seed.tar',
+      ]);
+      await execFileAsync('docker', ['cp', `${seedContainerId}:/tmp/seed.tar`, tarPath]);
+    } finally {
+      await execFileAsync('docker', ['rm', '-f', seedContainerId]).catch(() => undefined);
+    }
+
+    // Generate Ed25519 signing keypair using the compiled CLI
+    const keyDir = path.join(workDir, 'keys');
+    const keygenRes = await runBin(['keygen', '--out-dir', keyDir, '--name', 'e2e']);
+    expect(keygenRes.code).toBe(0);
+    keyPath = path.join(keyDir, 'e2e.key');
+    pubKeyPath = path.join(keyDir, 'e2e.pub');
+  }, 180000);
+
+  afterAll(async () => {
+    if (workDir) {
+      await fsp.rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('verifies a custom .dump backup, checks assertions & RTO target, destroys container, and verifies signature', async () => {
+    const outDir = path.join(workDir, 'out-dump');
+    const res = await runBin([
+      'verify',
+      dumpPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      outDir,
+      '--label',
+      'e2e-custom-dump',
+      '--assert-rows',
+      'users>=5',
+      '--assert-rows',
+      'public.orders==3',
+      '--assert-rows',
+      'billing.invoices>=2',
+      '--assert-sql',
+      "has_admin=SELECT count(*) > 0 FROM public.users WHERE role = 'admin'",
+      '--rto-target-seconds',
+      '120',
+      '--json',
+    ]);
+
+    expect(res.code).toBe(0);
+    const summary = JSON.parse(res.stdout) as {
+      status: string;
+      rtoMs: number;
+      rtoTargetMs: number;
+      rtoWithinTarget: boolean;
+      tableCount: number;
+      totalRows: number;
+      containerDestroyed: boolean;
+      keyMode: string;
+    };
+    expect(summary.status).toBe('PASS');
+    expect(summary.rtoMs).toBeGreaterThan(0);
+    expect(summary.rtoTargetMs).toBe(120000);
+    expect(summary.rtoWithinTarget).toBe(true);
+    expect(summary.tableCount).toBe(3);
+    expect(summary.totalRows).toBe(10);
+    expect(summary.containerDestroyed).toBe(true);
+    expect(summary.keyMode).toBe('provided');
+
+    // Confirm zero leftover managed containers
+    expect(await listManagedContainers()).toEqual([]);
+
+    // Inspect generated JSON, Markdown, and HTML artifacts
+    const reportJsonPath = path.join(outDir, 'backupcert-report.json');
+    const reportMdPath = path.join(outDir, 'backupcert-report.md');
+    const reportHtmlPath = path.join(outDir, 'backupcert-report.html');
+
+    const envelope = JSON.parse(await fsp.readFile(reportJsonPath, 'utf8')) as SignedReportEnvelope;
+    expect(envelope.report.backup.detectedFormat).toBe('custom');
+    expect(envelope.report.environment.networkMode).toBe('none');
+    expect(envelope.report.environment.containerDestroyed).toBe(true);
+    expect(envelope.report.timing.rtoWithinTarget).toBe(true);
+
+    const mdContent = await fsp.readFile(reportMdPath, 'utf8');
+    expect(mdContent).toContain('e2e-custom-dump');
+    expect(mdContent).toContain('SOC2-A1.2');
+
+    const htmlContent = await fsp.readFile(reportHtmlPath, 'utf8');
+    expect(htmlContent).not.toMatch(/https?:\/\//i);
+    expect(htmlContent).toContain('@media print');
+
+    // Verify signature offline with pinned --pubkey -> exit 0
+    const verifySigRes = await runBin(['verify-sig', reportJsonPath, '--pubkey', pubKeyPath]);
+    expect(verifySigRes.code).toBe(0);
+    expect(verifySigRes.stdout).toContain('Signature VALID');
+
+    // Tamper with a field in the JSON report -> verify-sig MUST reject with exit 1
+    const tamperedPath = path.join(outDir, 'tampered-report.json');
+    const tampered = structuredClone(envelope);
+    tampered.report.inventory.totalRows = 123456;
+    await fsp.writeFile(tamperedPath, JSON.stringify(tampered, null, 2), 'utf8');
+
+    const tamperRes = await runBin(['verify-sig', tamperedPath, '--pubkey', pubKeyPath]);
+    expect(tamperRes.code).toBe(1);
+  });
+
+  it('verifies plain .sql backup with ephemeral keypair and emits backupcert.pub', async () => {
+    const outDir = path.join(workDir, 'out-sql');
+    const res = await runBin([
+      'verify',
+      sqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--out-dir',
+      outDir,
+      '--assert-rows',
+      'users==5',
+      '--json',
+    ]);
+
+    expect(res.code).toBe(0);
+    const summary = JSON.parse(res.stdout) as { keyMode: string; tableCount: number; totalRows: number };
+    expect(summary.keyMode).toBe('ephemeral');
+    expect(summary.tableCount).toBe(3);
+    expect(summary.totalRows).toBe(10);
+
+    const reportJsonPath = path.join(outDir, 'backupcert-report.json');
+    const ephemeralPubPath = path.join(outDir, 'backupcert.pub');
+    const envelope = JSON.parse(await fsp.readFile(reportJsonPath, 'utf8')) as SignedReportEnvelope;
+    expect(envelope.report.backup.detectedFormat).toBe('plain');
+    expect(envelope.report.signing.keyMode).toBe('ephemeral');
+
+    const verifySigRes = await runBin(['verify-sig', reportJsonPath, '--pubkey', ephemeralPubPath]);
+    expect(verifySigRes.code).toBe(0);
+    expect(await listManagedContainers()).toEqual([]);
+  });
+
+  it('verifies gzipped .sql.gz backup via node:zlib streaming', async () => {
+    const outDir = path.join(workDir, 'out-sql-gz');
+    const res = await runBin([
+      'verify',
+      sqlGzPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      outDir,
+      '--assert-rows',
+      'orders==3',
+      '--json',
+    ]);
+
+    expect(res.code).toBe(0);
+    const reportJsonPath = path.join(outDir, 'backupcert-report.json');
+    const envelope = JSON.parse(await fsp.readFile(reportJsonPath, 'utf8')) as SignedReportEnvelope;
+    expect(envelope.report.backup.detectedFormat).toBe('plain-gz');
+    expect(envelope.report.inventory.totalRows).toBe(10);
+    expect((await runBin(['verify-sig', reportJsonPath, '--pubkey', pubKeyPath])).code).toBe(0);
+    expect(await listManagedContainers()).toEqual([]);
+  });
+
+  it('verifies .tar backup format via pg_restore', async () => {
+    const outDir = path.join(workDir, 'out-tar');
+    const res = await runBin([
+      'verify',
+      tarPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      outDir,
+      '--assert-rows',
+      'billing.invoices==2',
+      '--json',
+    ]);
+
+    expect(res.code).toBe(0);
+    const reportJsonPath = path.join(outDir, 'backupcert-report.json');
+    const envelope = JSON.parse(await fsp.readFile(reportJsonPath, 'utf8')) as SignedReportEnvelope;
+    expect(envelope.report.backup.detectedFormat).toBe('tar');
+    expect(envelope.report.inventory.totalRows).toBe(10);
+    expect((await runBin(['verify-sig', reportJsonPath, '--pubkey', pubKeyPath])).code).toBe(0);
+    expect(await listManagedContainers()).toEqual([]);
+  });
+
+  it('exits 1 on failing assertion, blocks READ ONLY bypass, COPY TO PROGRAM, and psql meta-commands while allowing trailing -- comments', async () => {
+    const outDir = path.join(workDir, 'out-fail');
+    const res = await runBin([
+      'verify',
+      dumpPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      outDir,
+      '--assert-rows',
+      'users>=999999',
+      '--assert-sql',
+      'reject_write=DELETE FROM public.users',
+      '--assert-sql',
+      'reject_rw_bypass=ROLLBACK; BEGIN TRANSACTION READ WRITE; DELETE FROM public.users; COMMIT; SELECT 1',
+      '--assert-sql',
+      "reject_copy_program=COPY (SELECT 1) TO PROGRAM 'echo pwned'",
+      '--assert-sql',
+      'reject_meta_bang=\\! echo ok',
+      '--assert-sql',
+      'reject_meta_multiline=SELECT 1;\n\\! echo ok',
+      '--assert-sql',
+      'users_intact_with_comment=SELECT count(*) = 5 FROM public.users -- verify rows untouched',
+      '--json',
+    ]);
+
+    expect(res.code).toBe(1);
+    const reportJsonPath = path.join(outDir, 'backupcert-report.json');
+    const envelope = JSON.parse(await fsp.readFile(reportJsonPath, 'utf8')) as SignedReportEnvelope;
+    expect(envelope.report.status).toBe('FAIL');
+    expect(envelope.report.environment.containerDestroyed).toBe(true);
+    expect(envelope.report.assertions).toHaveLength(7);
+
+    const byName = new Map(envelope.report.assertions.map((a) => [a.name, a]));
+    expect(byName.get('public.users>=999999')?.passed).toBe(false);
+    expect(byName.get('reject_write')?.passed).toBe(false);
+    expect(byName.get('reject_rw_bypass')?.passed).toBe(false);
+    expect(byName.get('reject_copy_program')?.passed).toBe(false);
+    expect(byName.get('reject_meta_bang')?.passed).toBe(false);
+    expect(byName.get('reject_meta_multiline')?.passed).toBe(false);
+    // Proves both: (1) trailing -- single-line comment works, AND (2) write-bypass left public.users intact!
+    expect(byName.get('users_intact_with_comment')?.passed).toBe(true);
+
+    // Signed failure report MUST still pass cryptographic verification
+    const sigRes = await runBin(['verify-sig', reportJsonPath, '--pubkey', pubKeyPath]);
+    expect(sigRes.code).toBe(0);
+    expect(await listManagedContainers()).toEqual([]);
+  });
+
+  it('follows symlinks when restoring a symlinked .dump backup', async () => {
+    const symlinkPath = path.join(workDir, 'latest.dump');
+    await fsp.symlink(dumpPath, symlinkPath);
+
+    const outDir = path.join(workDir, 'out-symlink');
+    const res = await runBin([
+      'verify',
+      symlinkPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      outDir,
+      '--assert-rows',
+      'users==5',
+      '--assert-sql',
+      'comment_pass=SELECT count(*) > 0 FROM public.orders -- trailing comment ok',
+      '--json',
+    ]);
+
+    expect(res.code).toBe(0);
+    const reportJsonPath = path.join(outDir, 'backupcert-report.json');
+    const envelope = JSON.parse(await fsp.readFile(reportJsonPath, 'utf8')) as SignedReportEnvelope;
+    expect(envelope.report.status).toBe('PASS');
+    expect(envelope.report.backup.fileName).toBe('latest.dump');
+    expect(envelope.report.backup.detectedFormat).toBe('custom');
+    expect(envelope.report.inventory.totalRows).toBe(10);
+    expect((await runBin(['verify-sig', reportJsonPath, '--pubkey', pubKeyPath])).code).toBe(0);
+    expect(await listManagedContainers()).toEqual([]);
+  });
+
+  it('redacts raw row PII from stderr when a plain SQL backup fails on constraint violation', async () => {
+    const failingSqlPath = path.join(workDir, 'pii-fail.sql');
+    await fsp.writeFile(
+      failingSqlPath,
+      [
+        'CREATE TABLE public.customers (id INT PRIMARY KEY, email TEXT UNIQUE NOT NULL);',
+        "INSERT INTO public.customers VALUES (1, 'sensitive-pii-alice@example.com');",
+        "INSERT INTO public.customers VALUES (2, 'sensitive-pii-alice@example.com');",
+      ].join('\n'),
+      'utf8',
+    );
+
+    const outDir = path.join(workDir, 'out-pii-fail');
+    const res = await runBin([
+      'verify',
+      failingSqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      outDir,
+      '--json',
+    ]);
+
+    expect(res.code).toBe(1);
+    const reportJson = await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8');
+    const reportMd = await fsp.readFile(path.join(outDir, 'backupcert-report.md'), 'utf8');
+    const reportHtml = await fsp.readFile(path.join(outDir, 'backupcert-report.html'), 'utf8');
+
+    for (const artifact of [reportJson, reportMd, reportHtml]) {
+      expect(artifact).not.toContain('sensitive-pii-alice@example.com');
+      expect(artifact).toContain('[REDACTED]');
+    }
+
+    expect((await runBin(['verify-sig', path.join(outDir, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code).toBe(0);
+    expect(await listManagedContainers()).toEqual([]);
+  });
+
+  it('exits 1 when measured RTO exceeds --rto-target-seconds and writes a valid signed failure report', async () => {
+    const outDir = path.join(workDir, 'out-rto-fail');
+    const res = await runBin([
+      'verify',
+      dumpPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      outDir,
+      '--rto-target-seconds',
+      '0.001',
+      '--json',
+    ]);
+
+    expect(res.code).toBe(1);
+    const reportJsonPath = path.join(outDir, 'backupcert-report.json');
+    const envelope = JSON.parse(await fsp.readFile(reportJsonPath, 'utf8')) as SignedReportEnvelope;
+    expect(envelope.report.status).toBe('FAIL');
+    expect(envelope.report.timing.rtoTargetMs).toBe(1);
+    expect(envelope.report.timing.rtoWithinTarget).toBe(false);
+    expect((await runBin(['verify-sig', reportJsonPath, '--pubkey', pubKeyPath])).code).toBe(0);
+    expect(await listManagedContainers()).toEqual([]);
+  });
+});

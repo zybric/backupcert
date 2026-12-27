@@ -1,0 +1,9 @@
+node_modules/
+dist/
+backupcert-evidence/
+*.key
+*.pub
+*.dump
+*.sql.gz
+coverage/
+.DS_Store
