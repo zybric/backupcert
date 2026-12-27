@@ -42,6 +42,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json && node -e \"import('node:fs').then(fs => fs.chmodSync('dist/cli.js', 0o755))\"",
+    "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run tests/unit",
     "test:unit": "vitest run tests/unit",

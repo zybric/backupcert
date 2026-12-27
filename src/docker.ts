@@ -45,15 +45,322 @@ export function generateContainerName(): string {
   return `backupcert-${crypto.randomBytes(8).toString('hex')}`;
 }
 
-const PG_DIAGNOSTIC_HEADER_RE =
-  /^(?:(?:psql|pg_restore)(?::[^\n:]*)*:\s*)?(?:ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|DETAIL|HINT|CONTEXT|LINE\s+\d+|STATEMENT|QUERY|Command was):/i;
-const PG_REDACTED_STMT_LINE_RE =
-  /^((?:(?:psql|pg_restore)(?::[^\n:]*)*:\s*)?(?:LINE\s+\d+|STATEMENT|QUERY|Command was):)\s*.*$/i;
+const PG_SEVERITY_TAG_RE =
+  /^(ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|DETAIL|HINT|CONTEXT):\s{0,16}/i;
+const PG_STMT_TAG_RE = /^(LINE\s{1,8}\d{1,10}|STATEMENT|QUERY|Command was):/i;
+const PG_TOOL_PREFIX_RE = /^(?:psql|pg_restore):/i;
+const PG_COPY_TAG_HEADER_RE = /^COPY\s{1,8}(?:\d{1,20}|["a-zA-Z_][\w."]{0,128})(?:\s|$)/;
+
+const MAX_HEADER_SCAN_CHARS = 512;
+const MAX_HEADER_COLONS = 8;
+const MAX_BODY_PREFIX_CHARS = 256;
+const MAX_DETAIL_SUFFIX_TAIL_CHARS = 256;
+
+const FAILING_ROW_PREFIX_RE = /^(?:Partition key of the\s{1,8})?Failing row contains\s{0,8}\(/i;
+const DETAIL_KEY_START_RE = /^Key\s{1,8}\(/i;
+const DETAIL_KEY_SAFE_SUFFIX_RE =
+  /\)\s{1,8}(already exists\.?|is not present in table "(?:[^"\n]|""){1,128}"\.?|is still referenced from table "(?:[^"\n]|""){1,128}"\.?)$/i;
+const CONTEXT_COPY_PREFIX_RE =
+  /^COPY\s{1,8}[^:\n]{1,256},\s{0,8}line\s{1,8}\d{1,12}(?:,\s{0,8}column\s{1,8}[^:\n]{1,128})?:\s{0,8}/i;
+
+// Anchored, bounded prefixes for PostgreSQL messages whose trailing double-quoted literal echoes user data.
+// Each regex is evaluated only on the first MAX_BODY_PREFIX_CHARS of the message body (strictly O(1)).
+const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
+  /^invalid input syntax for(?:\s{1,4}type)?\s{1,4}[^:\n]{1,128}:\s{0,8}"/i,
+  /^invalid input value for enum\s{1,4}[^:\n]{1,128}:\s{0,8}"/i,
+  /^(?:date\/time(?:\s{1,4}field)?|timestamp|time|interval)\s{1,4}(?:value\s{1,4})?out of range:\s{0,8}"/i,
+  /^malformed\s{1,4}(?:array|record|range|multirange)\s{1,4}literal:\s{0,8}"/i,
+  /^value too long for type\s{1,4}[^:\n]{1,128}:\s{0,8}"/i,
+  /^syntax error in\s{1,4}(?:tsquery|tsvector):\s{0,8}"/i,
+  /^invalid\s{1,4}(?:cidr|inet|mask length|macaddr8?|uuid|bytea|json|xml|money|bit|numeric|integer|boolean)\s{1,4}(?:value|syntax|literal|input):\s{0,8}"/i,
+  /^invalid\s{1,4}(?:hexadecimal|octal|binary)\s{1,4}digit:\s{0,8}"/i,
+  /^invalid value for parameter\s{1,4}"[^"\n]{1,128}":\s{0,8}"/i,
+  /^Expected\s{1,4}[^\n]{1,128}?,\s{0,4}but found\s{1,4}"/i,
+  /^(?:syntax error|trailing junk after [^:\n]{1,128}|unterminated quoted (?:string|identifier))\s{1,4}at or near\s{1,4}"/i,
+  /^(?:unrecognized|invalid)\s{1,4}unit\s{1,4}"/i,
+];
+
+// Anchored prefixes for PostgreSQL messages where a double-quoted user literal precedes a fixed clause.
+// Suffix matching uses linear lastIndexOf() so embedded quotes and long lines remain O(N) with zero ReDoS.
+const PG_INLINE_QUOTED_PATTERNS: ReadonlyArray<{
+  prefixRe: RegExp;
+  suffixNeedles: readonly string[];
+  detailOnly?: boolean;
+}> = [
+  {
+    prefixRe: /^invalid value\s{1,4}"/i,
+    suffixNeedles: ['" for '],
+  },
+  {
+    prefixRe: /^value\s{1,4}"/i,
+    suffixNeedles: ['" is out of range for type', '" is too long for type'],
+  },
+  {
+    prefixRe: /^time zone\s{1,4}"/i,
+    suffixNeedles: ['" not recognized'],
+  },
+  {
+    prefixRe: /^Token\s{1,4}"/i,
+    suffixNeedles: ['" is invalid'],
+    detailOnly: true,
+  },
+  {
+    prefixRe: /^Character\s{1,4}"/i,
+    suffixNeedles: ['" must be escaped'],
+    detailOnly: true,
+  },
+];
+
+type ParsedPgLine =
+  | { kind: 'stmt'; header: string }
+  | { kind: 'diagnostic'; prefix: string; tag: string; body: string }
+  | { kind: 'copy_tag' }
+  | { kind: 'other' };
+
+function parsePgDiagnosticLine(originalLine: string): ParsedPgLine {
+  const trimmedStart = originalLine.trimStart();
+  const leadingWsLen = originalLine.length - trimmedStart.length;
+  const head = trimmedStart.slice(0, MAX_HEADER_SCAN_CHARS);
+
+  const stmtMatch = PG_STMT_TAG_RE.exec(head);
+  if (stmtMatch) {
+    return { kind: 'stmt', header: stmtMatch[0] };
+  }
+
+  const sevMatch = PG_SEVERITY_TAG_RE.exec(head);
+  if (sevMatch) {
+    const tag = (sevMatch[1] ?? '').toUpperCase();
+    const prefixEnd = leadingWsLen + sevMatch[0].length;
+    return {
+      kind: 'diagnostic',
+      prefix: originalLine.slice(0, prefixEnd),
+      tag,
+      body: originalLine.slice(prefixEnd),
+    };
+  }
+
+  if (PG_TOOL_PREFIX_RE.test(head)) {
+    let fallback: { prefixEnd: number; tag: string } | null = null;
+    let searchFrom = head.indexOf(':');
+    let colonsSeen = 0;
+
+    while (searchFrom !== -1 && colonsSeen < MAX_HEADER_COLONS) {
+      colonsSeen++;
+      let afterColon = searchFrom + 1;
+      while (afterColon < head.length && (head[afterColon] === ' ' || head[afterColon] === '\t')) {
+        afterColon++;
+      }
+      const sub = head.slice(afterColon);
+
+      const nestedStmt = PG_STMT_TAG_RE.exec(sub);
+      if (nestedStmt) {
+        return { kind: 'stmt', header: head.slice(0, afterColon + nestedStmt[0].length) };
+      }
+
+      const nestedSev = PG_SEVERITY_TAG_RE.exec(sub);
+      if (nestedSev) {
+        const rawTag = nestedSev[1] ?? '';
+        const upperTag = rawTag.toUpperCase();
+        const prefixEnd = leadingWsLen + afterColon + nestedSev[0].length;
+        // Prefer an inner uppercase PostgreSQL severity tag (e.g. `pg_restore: error: ...: ERROR: ...`)
+        if (rawTag === upperTag) {
+          return {
+            kind: 'diagnostic',
+            prefix: originalLine.slice(0, prefixEnd),
+            tag: upperTag,
+            body: originalLine.slice(prefixEnd),
+          };
+        }
+        if (!fallback) {
+          fallback = { prefixEnd, tag: upperTag };
+        }
+      }
+
+      searchFrom = head.indexOf(':', afterColon);
+    }
+
+    if (fallback) {
+      return {
+        kind: 'diagnostic',
+        prefix: originalLine.slice(0, fallback.prefixEnd),
+        tag: fallback.tag,
+        body: originalLine.slice(fallback.prefixEnd),
+      };
+    }
+
+    const firstColon = head.indexOf(':');
+    const prefixEnd = leadingWsLen + firstColon + 1;
+    return {
+      kind: 'diagnostic',
+      prefix: originalLine.slice(0, prefixEnd),
+      tag: 'TOOL',
+      body: originalLine.slice(prefixEnd),
+    };
+  }
+
+  if (PG_COPY_TAG_HEADER_RE.test(head)) {
+    return { kind: 'copy_tag' };
+  }
+
+  return { kind: 'other' };
+}
+
+function findInlineTagSplit(
+  originalLine: string,
+): { prefix: string; tag: string; body: string } | null {
+  const scanHead = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
+  const upperHead = scanHead.toUpperCase();
+
+  for (const tag of ['DETAIL', 'CONTEXT', 'ERROR'] as const) {
+    const marker = `${tag}:`;
+    let pos = upperHead.indexOf(marker);
+    while (pos !== -1) {
+      const prevChar = pos > 0 ? scanHead[pos - 1] : ' ';
+      if (prevChar === ' ' || prevChar === '\t' || prevChar === ':') {
+        let after = pos + marker.length;
+        while (after < scanHead.length && (scanHead[after] === ' ' || scanHead[after] === '\t')) {
+          after++;
+        }
+        return {
+          prefix: originalLine.slice(0, after),
+          tag,
+          body: originalLine.slice(after),
+        };
+      }
+      pos = upperHead.indexOf(marker, pos + marker.length);
+    }
+  }
+  return null;
+}
+
+function redactDiagnosticBody(
+  prefix: string,
+  tag: string,
+  body: string,
+): {
+  line: string;
+  enterRedactedBlock: boolean;
+} {
+  const bodyHead = body.slice(0, MAX_BODY_PREFIX_CHARS);
+
+  if (tag === 'DETAIL') {
+    // Redact DETAIL: [Partition key of the] Failing row contains (... (single-line or multiline)
+    const failingMatch = FAILING_ROW_PREFIX_RE.exec(bodyHead);
+    if (failingMatch) {
+      const beforeParen = bodyHead.slice(0, failingMatch[0].length - 1);
+      return {
+        line: `${prefix}${beforeParen}([REDACTED]).`,
+        enterRedactedBlock: true,
+      };
+    }
+
+    // Redact DETAIL: Key (col1, col2)=(raw_value... (single-line or multiline) linearly via indexOf(')=(')
+    if (DETAIL_KEY_START_RE.test(bodyHead)) {
+      const eqParenIdx = body.indexOf(')=(');
+      if (eqParenIdx !== -1) {
+        const keyPrefix = body.slice(0, eqParenIdx + 2);
+        const rest = body.slice(eqParenIdx + 3);
+        const trimmedRest = rest.trimEnd();
+        const tail =
+          trimmedRest.length > MAX_DETAIL_SUFFIX_TAIL_CHARS
+            ? trimmedRest.slice(trimmedRest.length - MAX_DETAIL_SUFFIX_TAIL_CHARS)
+            : trimmedRest;
+        const safeSuffixMatch = DETAIL_KEY_SAFE_SUFFIX_RE.exec(tail);
+        if (safeSuffixMatch) {
+          return {
+            line: `${prefix}${keyPrefix}([REDACTED]) ${safeSuffixMatch[1]}`,
+            enterRedactedBlock: true,
+          };
+        }
+        if (rest.toLowerCase().includes(') conflicts')) {
+          return {
+            line: `${prefix}${keyPrefix}([REDACTED]) conflicts with existing key ([REDACTED]).`,
+            enterRedactedBlock: true,
+          };
+        }
+        return {
+          line: `${prefix}${keyPrefix}([REDACTED])`,
+          enterRedactedBlock: true,
+        };
+      }
+    }
+  }
+
+  // Redact CONTEXT: COPY <table>, line N[, column <col>]: <raw row payload>
+  if (tag === 'CONTEXT' && /^COPY\s/i.test(bodyHead)) {
+    const copyScan = body.slice(0, MAX_HEADER_SCAN_CHARS);
+    const copyMatch = CONTEXT_COPY_PREFIX_RE.exec(copyScan);
+    if (copyMatch) {
+      return {
+        line: `${prefix}${copyMatch[0]}[REDACTED]`,
+        enterRedactedBlock: true,
+      };
+    }
+    return {
+      line: `${prefix}${body}`,
+      enterRedactedBlock: true,
+    };
+  }
+
+  // Redact PostgreSQL trailing double-quoted value literals (single-line or multiline, even with embedded quotes).
+  // Always enterRedactedBlock=true so multiline continuations after embedded quotes are dropped until the next header.
+  for (const prefixRe of PG_TRAILING_QUOTED_PREFIX_RES) {
+    const m = prefixRe.exec(bodyHead);
+    if (m) {
+      const literalPrefix = bodyHead.slice(0, m[0].length - 1);
+      const trailingDot = body.trimEnd().endsWith('".') ? '.' : '';
+      return {
+        line: `${prefix}${literalPrefix}"[REDACTED]"${trailingDot}`,
+        enterRedactedBlock: true,
+      };
+    }
+  }
+
+  // Redact PostgreSQL mid-sentence double-quoted value literals linearly via lastIndexOf().
+  // When the expected trailing clause is absent (multiline value), redact to EOL regardless of embedded quotes.
+  for (const pattern of PG_INLINE_QUOTED_PATTERNS) {
+    if (pattern.detailOnly && tag !== 'DETAIL') {
+      continue;
+    }
+    const m = pattern.prefixRe.exec(bodyHead);
+    if (m) {
+      const openQuoteIdx = m[0].length - 1;
+      const literalPrefix = bodyHead.slice(0, openQuoteIdx);
+      const afterOpenQuote = body.slice(openQuoteIdx + 1);
+      let suffixStartIdx = -1;
+
+      if (afterOpenQuote.includes('"')) {
+        const lowerAfter = afterOpenQuote.toLowerCase();
+        for (const needle of pattern.suffixNeedles) {
+          const idx = lowerAfter.lastIndexOf(needle);
+          if (idx > suffixStartIdx) {
+            suffixStartIdx = idx;
+          }
+        }
+      }
+
+      if (suffixStartIdx !== -1) {
+        const suffix = afterOpenQuote.slice(suffixStartIdx + 1);
+        return {
+          line: `${prefix}${literalPrefix}"[REDACTED]"${suffix}`,
+          enterRedactedBlock: true,
+        };
+      }
+
+      return {
+        line: `${prefix}${literalPrefix}"[REDACTED]"`,
+        enterRedactedBlock: true,
+      };
+    }
+  }
+
+  return { line: `${prefix}${body}`, enterRedactedBlock: false };
+}
 
 /**
  * Sanitizes PostgreSQL / Docker stderr to prevent secrets and raw production
- * row data (DETAIL tuples, COPY contexts, LINE/STATEMENT/Command literals)
- * from leaking into compliance reports.
+ * row data (DETAIL tuples, COPY contexts, LINE/STATEMENT/Command literals,
+ * and PostgreSQL error value literals) from leaking into compliance reports.
  */
 export function sanitizeStderr(raw: string, secrets: string[]): string {
   let clean = raw;
@@ -69,72 +376,42 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
   let inRedactedBlock = false;
 
   for (const originalLine of lines) {
-    const trimmedStart = originalLine.trimStart();
+    const parsed = parsePgDiagnosticLine(originalLine);
 
-    // Redact LINE N:, STATEMENT:, QUERY:, Command was: and suppress subsequent continuation lines
-    const stmtMatch = PG_REDACTED_STMT_LINE_RE.exec(trimmedStart);
-    if (stmtMatch) {
-      sanitizedLines.push(`${stmtMatch[1]} [REDACTED]`);
+    if (parsed.kind === 'stmt') {
+      sanitizedLines.push(`${parsed.header} [REDACTED]`);
       inRedactedBlock = true;
       continue;
     }
 
-    if (PG_DIAGNOSTIC_HEADER_RE.test(trimmedStart)) {
-      inRedactedBlock = false;
-      let line = originalLine;
-
-      // Redact DETAIL: Failing row contains (...)
-      line = line.replace(
-        /(\bDETAIL:\s*Failing row contains\s*)\(.*\)\.?/gi,
-        '$1([REDACTED]).',
-      );
-
-      // Redact DETAIL: Key (col1, col2)=(raw_value) ...
-      line = line.replace(
-        /(\bDETAIL:\s*Key\s*\([^)]+\)=)\(.*\)(\s+(?:already exists|is not present|is still referenced|conflicts)[^\n]*)?/gi,
-        (_match, prefix: string, suffix?: string) => `${prefix}([REDACTED])${suffix ?? ''}`,
-      );
-
-      // Redact CONTEXT: COPY <table>, line N[, column <col>]: <raw row payload>
-      if (/\bCONTEXT:\s*COPY\b/i.test(line)) {
-        line = line.replace(
-          /(\bCONTEXT:\s*COPY\b[^:\n]*,\s*line\s+\d+(?:,\s*column\s+[^:\n]+)?:\s*).+$/i,
-          '$1[REDACTED]',
-        );
-        // Suppress any multi-line raw row continuations following a COPY context
-        inRedactedBlock = true;
-      }
-
-      // Redact raw literal echoed in invalid input syntax errors
-      line = line.replace(
-        /(\binvalid input syntax for type\s+[^:\n]+:\s*)"[^"]*"/gi,
-        '$1"[REDACTED]"',
-      );
-
-      sanitizedLines.push(line);
+    if (parsed.kind === 'diagnostic') {
+      const redacted = redactDiagnosticBody(parsed.prefix, parsed.tag, parsed.body);
+      inRedactedBlock = redacted.enterRedactedBlock;
+      sanitizedLines.push(redacted.line);
       continue;
     }
 
-    // Drop continuation lines belonging to a redacted STATEMENT / LINE / Command / COPY block
+    if (parsed.kind === 'copy_tag') {
+      inRedactedBlock = false;
+      sanitizedLines.push(originalLine);
+      continue;
+    }
+
+    // Drop continuation lines belonging to a redacted DETAIL / STATEMENT / LINE / Command / COPY / literal block
     if (inRedactedBlock) {
       continue;
     }
 
-    // Redact standalone inline DETAIL/CONTEXT fragments if prefixed unexpectedly
-    let line = originalLine;
-    line = line.replace(
-      /(\bDETAIL:\s*Failing row contains\s*)\(.*\)\.?/gi,
-      '$1([REDACTED]).',
-    );
-    line = line.replace(
-      /(\bDETAIL:\s*Key\s*\([^)]+\)=)\(.*\)(\s+(?:already exists|is not present|is still referenced|conflicts)[^\n]*)?/gi,
-      (_match, prefix: string, suffix?: string) => `${prefix}([REDACTED])${suffix ?? ''}`,
-    );
-    line = line.replace(
-      /(\bCONTEXT:\s*COPY\b[^:\n]*,\s*line\s+\d+(?:,\s*column\s+[^:\n]+)?:\s*).+$/i,
-      '$1[REDACTED]',
-    );
-    sanitizedLines.push(line);
+    // Redact standalone inline diagnostic fragments if prefixed unexpectedly
+    const inlineSplit = findInlineTagSplit(originalLine);
+    if (inlineSplit) {
+      const redacted = redactDiagnosticBody(inlineSplit.prefix, inlineSplit.tag, inlineSplit.body);
+      inRedactedBlock = redacted.enterRedactedBlock;
+      sanitizedLines.push(redacted.line);
+      continue;
+    }
+
+    sanitizedLines.push(originalLine);
   }
 
   const joined = sanitizedLines.join('\n').trim();

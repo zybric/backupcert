@@ -46,7 +46,7 @@ BackupCert runs 100% locally with **zero runtime dependencies** and **zero outbo
 ### 1. Generate a long-lived Ed25519 signing keypair (recommended for CI & auditors)
 
 ```bash
-npx backupcert keygen --out-dir ./keys --name prod-audit
+npx --yes github:zybric/backupcert keygen --out-dir ./keys --name prod-audit
 ```
 
 This creates:
@@ -56,7 +56,7 @@ This creates:
 ### 2. Run a zero-egress restore verification drill
 
 ```bash
-npx backupcert verify ./nightly.dump \
+npx --yes github:zybric/backupcert verify ./nightly.dump \
   --pg-image postgres:16-alpine \
   --label prod-rds-primary \
   --assert-rows "public.users>=100" \
@@ -76,9 +76,22 @@ Compatible with `pg_dump` backups from **AWS RDS**, **Supabase**, **Neon**, and 
 ### 3. Verify evidence offline (no Docker or network required)
 
 ```bash
-npx backupcert verify-sig ./backupcert-evidence/backupcert-report.json \
+npx --yes github:zybric/backupcert verify-sig ./backupcert-evidence/backupcert-report.json \
   --pubkey ./keys/prod-audit.pub
 ```
+
+### Alternative: Build from source (air-gapped / local checkout)
+
+If you prefer a pinned local checkout instead of `npx --yes github:zybric/backupcert`:
+
+```bash
+git clone https://github.com/zybric/backupcert.git
+cd backupcert
+npm ci && npm run build
+node dist/cli.js --version
+```
+
+You can then invoke `node dist/cli.js keygen`, `node dist/cli.js verify`, and `node dist/cli.js verify-sig` directly.
 
 ---
 
