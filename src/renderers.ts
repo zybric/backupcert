@@ -1,7 +1,9 @@
 import { SignedReportEnvelope } from './types.js';
 
 const FRAMEWORK_DESCRIPTIONS: Record<string, string> = {
-  'SOC2-A1.2': 'SOC 2 Availability Criterion A1.2 — Recovery and backup infrastructure testing',
+  'SOC2-A1.3': 'SOC 2 Availability Criterion A1.3 — Recovery plan testing and restore verification',
+  'SOC2-A1.2':
+    'SOC 2 Availability Criterion A1.2 — Environmental protections, software, data backup processes, and recovery infrastructure',
   'ISO27001-8.13': 'ISO/IEC 27001:2022 Annex A 8.13 — Information backup & periodic restore testing',
   'DORA-Art12': 'EU DORA Article 12 — ICT backup policies, restoration, and recovery procedures',
   'HIPAA-164.308': 'HIPAA Security Rule 164.308(a)(7) — Contingency plan data backup & testing',
@@ -17,8 +19,80 @@ export function escapeHtml(input: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function escapeMarkdownCell(input: string): string {
-  return input.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+function longestBacktickRun(input: string): number {
+  let maxRun = 0;
+  let current = 0;
+  for (let i = 0; i < input.length; i++) {
+    if (input.charCodeAt(i) === 0x60) {
+      current++;
+      if (current > maxRun) {
+        maxRun = current;
+      }
+    } else {
+      current = 0;
+    }
+  }
+  return maxRun;
+}
+
+/**
+ * Formats an arbitrary string as a CommonMark-safe inline code span.
+ * Uses a backtick delimiter strictly longer than any contiguous backtick run
+ * in the content, adds single space padding per CommonMark 6.1 when needed,
+ * flattens newlines for single-line contexts, and escapes pipes inside GFM tables.
+ */
+export function formatMarkdownInlineCode(
+  input: string,
+  options?: { inTableCell?: boolean },
+): string {
+  let normalized = input.replace(/\r\n|\r|\n/g, ' ');
+  if (options?.inTableCell) {
+    normalized = normalized.replace(/\|/g, '\\|');
+  }
+  if (normalized.length === 0) {
+    return '_(empty)_';
+  }
+  const fence = '`'.repeat(longestBacktickRun(normalized) + 1);
+  const needsPadding =
+    normalized.startsWith('`') ||
+    normalized.endsWith('`') ||
+    (normalized.startsWith(' ') && normalized.endsWith(' ') && normalized.trim().length > 0);
+  return needsPadding ? `${fence} ${normalized} ${fence}` : `${fence}${normalized}${fence}`;
+}
+
+/**
+ * Formats multiline content as a CommonMark-safe fenced code block using a
+ * dynamic fence length strictly greater than any contiguous backtick run in
+ * the content, preventing code-fence breakout and Markdown/HTML injection.
+ */
+export function formatMarkdownCodeBlock(content: string, info = 'text'): string {
+  const normalized = content.replace(/\r\n|\r/g, '\n');
+  const fenceLen = Math.max(3, longestBacktickRun(normalized) + 1);
+  const fence = '`'.repeat(fenceLen);
+  return `${fence}${info}\n${normalized}\n${fence}`;
+}
+
+/**
+ * Escapes Markdown and raw HTML metacharacters for non-code single-line text
+ * cells so injected payloads cannot render images, links, headings, or HTML.
+ */
+export function escapeMarkdownText(input: string): string {
+  return input
+    .replace(/\r\n|\r|\n/g, ' ')
+    .replace(/\\/g, '\\\\')
+    .replace(/`/g, '\\`')
+    .replace(/\|/g, '\\|')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/!/g, '\\!')
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)')
+    .replace(/\*/g, '\\*')
+    .replace(/_/g, '\\_')
+    .replace(/~/g, '\\~')
+    .replace(/#/g, '\\#');
 }
 
 function formatDuration(ms: number): string {
@@ -44,13 +118,15 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
 
   lines.push('# BackupCert Restore Verification Report');
   lines.push('');
-  lines.push(`- **Status:** \`${report.status}\``);
-  lines.push(`- **Drill ID:** \`${report.drillId}\``);
-  lines.push(`- **Timestamp (UTC):** \`${report.timestampUtc}\``);
+  lines.push(`- **Status:** ${formatMarkdownInlineCode(report.status)}`);
+  lines.push(`- **Drill ID:** ${formatMarkdownInlineCode(report.drillId)}`);
+  lines.push(`- **Timestamp (UTC):** ${formatMarkdownInlineCode(report.timestampUtc)}`);
   if (report.label) {
-    lines.push(`- **Environment Label:** \`${report.label}\``);
+    lines.push(`- **Environment Label:** ${formatMarkdownInlineCode(report.label)}`);
   }
-  lines.push(`- **Tool:** \`${report.tool.name} v${report.tool.version}\` (Schema \`${envelope.schemaVersion}\`)`);
+  lines.push(
+    `- **Tool:** ${formatMarkdownInlineCode(`${report.tool.name} v${report.tool.version}`)} (Schema ${formatMarkdownInlineCode(envelope.schemaVersion)})`,
+  );
   lines.push('');
 
   lines.push('## Compliance Controls');
@@ -59,7 +135,9 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
   lines.push('| --- | --- |');
   for (const fw of report.frameworks) {
     const desc = FRAMEWORK_DESCRIPTIONS[fw] ?? 'Custom compliance control mapping';
-    lines.push(`| \`${escapeMarkdownCell(fw)}\` | ${escapeMarkdownCell(desc)} |`);
+    lines.push(
+      `| ${formatMarkdownInlineCode(fw, { inTableCell: true })} | ${escapeMarkdownText(desc)} |`,
+    );
   }
   lines.push('');
 
@@ -84,28 +162,36 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
   lines.push('');
   lines.push('| Property | Value |');
   lines.push('| --- | --- |');
-  lines.push(`| Backup File | \`${escapeMarkdownCell(report.backup.fileName)}\` |`);
+  lines.push(`| Backup File | ${formatMarkdownInlineCode(report.backup.fileName, { inTableCell: true })} |`);
   lines.push(`| File Size | ${formatBytes(report.backup.sizeBytes)} |`);
-  lines.push(`| File SHA-256 | \`${report.backup.sha256}\` |`);
-  lines.push(`| Detected Format | \`${report.backup.detectedFormat}\` |`);
-  lines.push(`| Restore Format Used | \`${report.backup.formatUsed}\` |`);
-  lines.push(`| PostgreSQL Image | \`${escapeMarkdownCell(report.environment.pgImage)}\` |`);
+  lines.push(`| File SHA-256 | ${formatMarkdownInlineCode(report.backup.sha256, { inTableCell: true })} |`);
   lines.push(
-    `| PostgreSQL Version | ${report.environment.postgresVersion ? `\`${escapeMarkdownCell(report.environment.postgresVersion)}\`` : '_Unavailable_'} |`,
+    `| Detected Format | ${formatMarkdownInlineCode(report.backup.detectedFormat, { inTableCell: true })} |`,
   );
-  lines.push(`| Docker Network Isolation | \`--network ${report.environment.networkMode}\` (zero egress) |`);
+  lines.push(
+    `| Restore Format Used | ${formatMarkdownInlineCode(report.backup.formatUsed, { inTableCell: true })} |`,
+  );
+  lines.push(
+    `| PostgreSQL Image | ${formatMarkdownInlineCode(report.environment.pgImage, { inTableCell: true })} |`,
+  );
+  lines.push(
+    `| PostgreSQL Version | ${report.environment.postgresVersion ? formatMarkdownInlineCode(report.environment.postgresVersion, { inTableCell: true }) : '_Unavailable_'} |`,
+  );
+  lines.push(
+    `| Docker Network Isolation | ${formatMarkdownInlineCode(`--network ${report.environment.networkMode}`, { inTableCell: true })} (zero egress) |`,
+  );
   lines.push(
     `| Ephemeral Container Destroyed | \`${report.environment.containerDestroyed ? 'true' : 'false'}\` |`,
   );
-  lines.push(`| Restore Outcome | \`${report.restore.success ? 'SUCCESS' : 'FAILED'}\` (exit code \`${report.restore.exitCode ?? 'n/a'}\`) |`);
+  lines.push(
+    `| Restore Outcome | \`${report.restore.success ? 'SUCCESS' : 'FAILED'}\` (exit code \`${report.restore.exitCode ?? 'n/a'}\`) |`,
+  );
   lines.push('');
 
   if (report.restore.errorSummary) {
     lines.push('### Restore Error Summary');
     lines.push('');
-    lines.push('```text');
-    lines.push(report.restore.errorSummary);
-    lines.push('```');
+    lines.push(formatMarkdownCodeBlock(report.restore.errorSummary, 'text'));
     lines.push('');
   }
 
@@ -120,7 +206,7 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
     lines.push('| --- | --- | ---: | ---: |');
     for (const t of report.inventory.tables) {
       lines.push(
-        `| \`${escapeMarkdownCell(t.schema)}\` | \`${escapeMarkdownCell(t.table)}\` | ${t.columnCount} | ${t.rowCount} |`,
+        `| ${formatMarkdownInlineCode(t.schema, { inTableCell: true })} | ${formatMarkdownInlineCode(t.table, { inTableCell: true })} | ${t.columnCount} | ${t.rowCount} |`,
       );
     }
   } else {
@@ -136,7 +222,7 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
     for (const a of report.assertions) {
       const actualStr = a.actual === null ? 'n/a' : String(a.actual);
       lines.push(
-        `| \`${a.type}\` | \`${escapeMarkdownCell(a.name)}\` | **${a.passed ? 'PASS' : 'FAIL'}** | ${escapeMarkdownCell(a.expected)} | \`${escapeMarkdownCell(actualStr)}\` | ${escapeMarkdownCell(a.detail)} |`,
+        `| ${formatMarkdownInlineCode(a.type, { inTableCell: true })} | ${formatMarkdownInlineCode(a.name, { inTableCell: true })} | **${a.passed ? 'PASS' : 'FAIL'}** | ${formatMarkdownInlineCode(a.expected, { inTableCell: true })} | ${formatMarkdownInlineCode(actualStr, { inTableCell: true })} | ${escapeMarkdownText(a.detail)} |`,
       );
     }
   } else {
@@ -146,15 +232,23 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
 
   lines.push('## Cryptographic Signature & Offline Verification');
   lines.push('');
+  lines.push(
+    '> **Signing Scope:** Only `backupcert-report.json` is cryptographically signed with Ed25519. This Markdown report and `backupcert-report.html` are derived human-readable views of that JSON and are not independently signed. Always verify `backupcert-report.json` as the authoritative audit record.',
+  );
+  lines.push('');
   lines.push('| Field | Value |');
   lines.push('| --- | --- |');
-  lines.push(`| Algorithm | \`${signature.algorithm}\` |`);
-  lines.push(`| Key Mode | \`${signature.keyMode}\` |`);
-  lines.push(`| Public Key Fingerprint (SHA-256) | \`${signature.publicKeyFingerprintSha256}\` |`);
-  lines.push(`| Canonical Payload SHA-256 | \`${signature.payloadSha256}\` |`);
-  lines.push(`| Signature (Base64) | \`${signature.valueBase64}\` |`);
+  lines.push(`| Algorithm | ${formatMarkdownInlineCode(signature.algorithm, { inTableCell: true })} |`);
+  lines.push(`| Key Mode | ${formatMarkdownInlineCode(signature.keyMode, { inTableCell: true })} |`);
+  lines.push(
+    `| Public Key Fingerprint (SHA-256) | ${formatMarkdownInlineCode(signature.publicKeyFingerprintSha256, { inTableCell: true })} |`,
+  );
+  lines.push(
+    `| Canonical Payload SHA-256 | ${formatMarkdownInlineCode(signature.payloadSha256, { inTableCell: true })} |`,
+  );
+  lines.push(`| Signature (Base64) | ${formatMarkdownInlineCode(signature.valueBase64, { inTableCell: true })} |`);
   lines.push('');
-  lines.push('Verify this report offline without network access:');
+  lines.push('Verify the authoritative JSON report offline without network access:');
   lines.push('');
   lines.push('```bash');
   lines.push('backupcert verify-sig backupcert-report.json --pubkey backupcert.pub');
@@ -540,6 +634,7 @@ export function renderHtmlReport(envelope: SignedReportEnvelope): string {
 
     <section class="card">
       <h2>Ed25519 Cryptographic Attestation</h2>
+      <p class="muted" style="margin:0 0 8px;"><strong>Signing Scope:</strong> Only <code>backupcert-report.json</code> is cryptographically signed with Ed25519. This HTML report and <code>backupcert-report.md</code> are derived human-readable views of that JSON and are not independently signed. Always verify <code>backupcert-report.json</code> as the authoritative audit record.</p>
       <table>
         <tbody>
           <tr><th>Signature Algorithm</th><td><code>${escapeHtml(signature.algorithm)}</code></td></tr>

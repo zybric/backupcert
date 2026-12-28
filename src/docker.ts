@@ -1,8 +1,8 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
+import { Readable, Transform } from 'node:stream';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { evaluateSqlStdout } from './assertions.js';
@@ -45,11 +45,13 @@ export function generateContainerName(): string {
   return `backupcert-${crypto.randomBytes(8).toString('hex')}`;
 }
 
+// Column-0 uppercase-only PostgreSQL diagnostic prefixes; never match indented or mixed-case continuation lines.
 const PG_SEVERITY_TAG_RE =
-  /^(ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|DETAIL|HINT|CONTEXT):\s{0,16}/i;
-const PG_STMT_TAG_RE = /^(LINE\s{1,8}\d{1,10}|STATEMENT|QUERY|Command was):/i;
-const PG_TOOL_PREFIX_RE = /^(?:psql|pg_restore):/i;
-const PG_COPY_TAG_HEADER_RE = /^COPY\s{1,8}(?:\d{1,20}|["a-zA-Z_][\w."]{0,128})(?:\s|$)/;
+  /^(ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|LOG|DEBUG[1-5]|DETAIL|HINT|CONTEXT):(?:\s{0,16}|$)/;
+const PG_STMT_TAG_RE = /^(?:LINE\s{1,8}\d{1,10}|STATEMENT|QUERY|Command was):/;
+const PG_TOOL_PREFIX_RE = /^(?:psql|pg_restore):/;
+const PG_TOOL_NESTED_SEV_RE =
+  /^(ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|LOG|DEBUG[1-5]|DETAIL|HINT|CONTEXT):(?:\s{0,16}|$)/i;
 
 const MAX_HEADER_SCAN_CHARS = 512;
 const MAX_HEADER_COLONS = 8;
@@ -59,9 +61,8 @@ const MAX_DETAIL_SUFFIX_TAIL_CHARS = 256;
 const FAILING_ROW_PREFIX_RE = /^(?:Partition key of the\s{1,8})?Failing row contains\s{0,8}\(/i;
 const DETAIL_KEY_START_RE = /^Key\s{1,8}\(/i;
 const DETAIL_KEY_SAFE_SUFFIX_RE =
-  /\)\s{1,8}(already exists\.?|is not present in table "(?:[^"\n]|""){1,128}"\.?|is still referenced from table "(?:[^"\n]|""){1,128}"\.?)$/i;
-const CONTEXT_COPY_PREFIX_RE =
-  /^COPY\s{1,8}[^:\n]{1,256},\s{0,8}line\s{1,8}\d{1,12}(?:,\s{0,8}column\s{1,8}[^:\n]{1,128})?:\s{0,8}/i;
+  /\)\s{1,8}(already exists\.?|is not present in table "[a-zA-Z0-9_.$]{1,63}"\.?|is still referenced from table "[a-zA-Z0-9_.$]{1,63}"\.?)$/i;
+const CONTEXT_JSON_DATA_PREFIX_RE = /^JSON data,\s{0,4}line\s{1,4}\d{1,12}:\s{0,8}/;
 
 // Anchored, bounded prefixes for PostgreSQL messages whose trailing double-quoted literal echoes user data.
 // Each regex is evaluated only on the first MAX_BODY_PREFIX_CHARS of the message body (strictly O(1)).
@@ -69,6 +70,7 @@ const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
   /^invalid input syntax for(?:\s{1,4}type)?\s{1,4}[^:\n]{1,128}:\s{0,8}"/i,
   /^invalid input value for enum\s{1,4}[^:\n]{1,128}:\s{0,8}"/i,
   /^(?:date\/time(?:\s{1,4}field)?|timestamp|time|interval)\s{1,4}(?:value\s{1,4})?out of range:\s{0,8}"/i,
+  /^time\s{1,4}zone\s{1,4}displacement\s{1,4}out of range:\s{0,8}"/i,
   /^malformed\s{1,4}(?:array|record|range|multirange)\s{1,4}literal:\s{0,8}"/i,
   /^value too long for type\s{1,4}[^:\n]{1,128}:\s{0,8}"/i,
   /^syntax error in\s{1,4}(?:tsquery|tsvector):\s{0,8}"/i,
@@ -81,32 +83,40 @@ const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
 ];
 
 // Anchored prefixes for PostgreSQL messages where a double-quoted user literal precedes a fixed clause.
-// Suffix matching uses linear lastIndexOf() so embedded quotes and long lines remain O(N) with zero ReDoS.
+// Suffix matching uses linear lastIndexOf() plus strict end-of-line suffix validation so multiline values
+// containing embedded quotes/needles (e.g. `" for `) cannot misfire and leak trailing user data.
 const PG_INLINE_QUOTED_PATTERNS: ReadonlyArray<{
   prefixRe: RegExp;
   suffixNeedles: readonly string[];
+  validSuffixRe: RegExp;
   detailOnly?: boolean;
 }> = [
   {
     prefixRe: /^invalid value\s{1,4}"/i,
     suffixNeedles: ['" for '],
+    validSuffixRe: /^" for "[A-Za-z0-9_.:,+/-]{1,32}"\.?$/,
   },
   {
     prefixRe: /^value\s{1,4}"/i,
     suffixNeedles: ['" is out of range for type', '" is too long for type'],
+    validSuffixRe:
+      /^" is (?:out of range|too long) for type [a-z][a-z0-9_ ]{0,48}(?:\(\d{1,6}(?:,\s?\d{1,6})?\))?(?:\[\])?\.?$/,
   },
   {
     prefixRe: /^time zone\s{1,4}"/i,
     suffixNeedles: ['" not recognized'],
+    validSuffixRe: /^" not recognized\.?$/i,
   },
   {
     prefixRe: /^Token\s{1,4}"/i,
     suffixNeedles: ['" is invalid'],
+    validSuffixRe: /^" is invalid\.?$/i,
     detailOnly: true,
   },
   {
     prefixRe: /^Character\s{1,4}"/i,
     suffixNeedles: ['" must be escaped'],
+    validSuffixRe: /^" must be escaped\.?$/i,
     detailOnly: true,
   },
 ];
@@ -114,13 +124,12 @@ const PG_INLINE_QUOTED_PATTERNS: ReadonlyArray<{
 type ParsedPgLine =
   | { kind: 'stmt'; header: string }
   | { kind: 'diagnostic'; prefix: string; tag: string; body: string }
-  | { kind: 'copy_tag' }
   | { kind: 'other' };
 
 function parsePgDiagnosticLine(originalLine: string): ParsedPgLine {
-  const trimmedStart = originalLine.trimStart();
-  const leadingWsLen = originalLine.length - trimmedStart.length;
-  const head = trimmedStart.slice(0, MAX_HEADER_SCAN_CHARS);
+  // Strictly require column-0 headers (no leading whitespace) so indented continuation
+  // lines inside multiline redacted blocks can never exit inRedactedBlock.
+  const head = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
 
   const stmtMatch = PG_STMT_TAG_RE.exec(head);
   if (stmtMatch) {
@@ -129,8 +138,8 @@ function parsePgDiagnosticLine(originalLine: string): ParsedPgLine {
 
   const sevMatch = PG_SEVERITY_TAG_RE.exec(head);
   if (sevMatch) {
-    const tag = (sevMatch[1] ?? '').toUpperCase();
-    const prefixEnd = leadingWsLen + sevMatch[0].length;
+    const tag = sevMatch[1] ?? '';
+    const prefixEnd = sevMatch[0].length;
     return {
       kind: 'diagnostic',
       prefix: originalLine.slice(0, prefixEnd),
@@ -157,11 +166,11 @@ function parsePgDiagnosticLine(originalLine: string): ParsedPgLine {
         return { kind: 'stmt', header: head.slice(0, afterColon + nestedStmt[0].length) };
       }
 
-      const nestedSev = PG_SEVERITY_TAG_RE.exec(sub);
+      const nestedSev = PG_TOOL_NESTED_SEV_RE.exec(sub);
       if (nestedSev) {
         const rawTag = nestedSev[1] ?? '';
         const upperTag = rawTag.toUpperCase();
-        const prefixEnd = leadingWsLen + afterColon + nestedSev[0].length;
+        const prefixEnd = afterColon + nestedSev[0].length;
         // Prefer an inner uppercase PostgreSQL severity tag (e.g. `pg_restore: error: ...: ERROR: ...`)
         if (rawTag === upperTag) {
           return {
@@ -189,17 +198,13 @@ function parsePgDiagnosticLine(originalLine: string): ParsedPgLine {
     }
 
     const firstColon = head.indexOf(':');
-    const prefixEnd = leadingWsLen + firstColon + 1;
+    const prefixEnd = firstColon + 1;
     return {
       kind: 'diagnostic',
       prefix: originalLine.slice(0, prefixEnd),
       tag: 'TOOL',
       body: originalLine.slice(prefixEnd),
     };
-  }
-
-  if (PG_COPY_TAG_HEADER_RE.test(head)) {
-    return { kind: 'copy_tag' };
   }
 
   return { kind: 'other' };
@@ -209,11 +214,10 @@ function findInlineTagSplit(
   originalLine: string,
 ): { prefix: string; tag: string; body: string } | null {
   const scanHead = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
-  const upperHead = scanHead.toUpperCase();
 
-  for (const tag of ['DETAIL', 'CONTEXT', 'ERROR'] as const) {
+  for (const tag of ['DETAIL', 'CONTEXT', 'ERROR', 'FATAL', 'PANIC'] as const) {
     const marker = `${tag}:`;
-    let pos = upperHead.indexOf(marker);
+    let pos = scanHead.indexOf(marker);
     while (pos !== -1) {
       const prevChar = pos > 0 ? scanHead[pos - 1] : ' ';
       if (prevChar === ' ' || prevChar === '\t' || prevChar === ':') {
@@ -227,9 +231,126 @@ function findInlineTagSplit(
           body: originalLine.slice(after),
         };
       }
-      pos = upperHead.indexOf(marker, pos + marker.length);
+      pos = scanHead.indexOf(marker, pos + marker.length);
     }
   }
+  return null;
+}
+
+/**
+ * Linear-time parser for a single PostgreSQL identifier (unquoted or double-quoted,
+ * supporting colons, spaces, and escaped `""` inside quoted identifiers).
+ */
+function scanPgIdent(str: string, start: number, maxLen = 256): number {
+  const limit = Math.min(str.length, start + maxLen);
+  if (start >= limit) {
+    return -1;
+  }
+
+  if (str[start] === '"') {
+    let i = start + 1;
+    while (i < limit) {
+      const ch = str[i];
+      if (ch === '\n' || ch === '\r') {
+        return -1;
+      }
+      if (ch === '"') {
+        if (i + 1 < limit && str[i + 1] === '"') {
+          i += 2;
+          continue;
+        }
+        return i + 1;
+      }
+      i++;
+    }
+    return -1;
+  }
+
+  let i = start;
+  while (i < limit) {
+    const ch = str[i] ?? '';
+    if (
+      ch === ',' ||
+      ch === ':' ||
+      ch === '.' ||
+      ch === '"' ||
+      ch === ' ' ||
+      ch === '\t' ||
+      ch === '\n' ||
+      ch === '\r'
+    ) {
+      break;
+    }
+    i++;
+  }
+  return i > start ? i : -1;
+}
+
+/**
+ * Parses `COPY [schema.]table, line N[, column col]: ` linearly, handling
+ * double-quoted PostgreSQL identifiers that contain colons (e.g. `"ns:users"`).
+ */
+function parseContextCopyPrefix(
+  body: string,
+): { prefix: string; hasPayload: boolean } | null {
+  const scan = body.slice(0, MAX_HEADER_SCAN_CHARS);
+  if (!scan.startsWith('COPY ') && !scan.startsWith('COPY\t')) {
+    return null;
+  }
+
+  let pos = 4;
+  while (pos < scan.length && (scan[pos] === ' ' || scan[pos] === '\t')) {
+    pos++;
+  }
+
+  // Relation identifier (optionally schema-qualified: ident or ident.ident)
+  const relEnd = scanPgIdent(scan, pos);
+  if (relEnd === -1) {
+    return null;
+  }
+  pos = relEnd;
+  if (scan[pos] === '.') {
+    const tableEnd = scanPgIdent(scan, pos + 1);
+    if (tableEnd === -1) {
+      return null;
+    }
+    pos = tableEnd;
+  }
+
+  // `, line <N>`
+  const lineMatch = /^,\s{0,8}line\s{1,8}\d{1,12}/.exec(scan.slice(pos));
+  if (!lineMatch) {
+    return null;
+  }
+  pos += lineMatch[0].length;
+
+  // Optional `, column <col>`
+  const colIntro = /^,\s{0,8}column\s{1,8}/.exec(scan.slice(pos));
+  if (colIntro) {
+    pos += colIntro[0].length;
+    const colEnd = scanPgIdent(scan, pos);
+    if (colEnd === -1) {
+      return null;
+    }
+    pos = colEnd;
+  }
+
+  // Trailing `: ` followed by row payload
+  if (scan[pos] === ':') {
+    pos++;
+    let ws = 0;
+    while (pos < scan.length && (scan[pos] === ' ' || scan[pos] === '\t') && ws < 16) {
+      pos++;
+      ws++;
+    }
+    return { prefix: body.slice(0, pos), hasPayload: true };
+  }
+
+  // Exact end-of-line without payload (e.g. `COPY public.users, line 4`)
+  if (pos === body.trimEnd().length) {
+    return { prefix: body.slice(0, pos), hasPayload: false };
+  }
+
   return null;
 }
 
@@ -257,7 +378,7 @@ function redactDiagnosticBody(
     // Redact DETAIL: Key (col1, col2)=(raw_value... (single-line or multiline) linearly via indexOf(')=(')
     if (DETAIL_KEY_START_RE.test(bodyHead)) {
       const eqParenIdx = body.indexOf(')=(');
-      if (eqParenIdx !== -1) {
+      if (eqParenIdx !== -1 && eqParenIdx <= MAX_HEADER_SCAN_CHARS) {
         const keyPrefix = body.slice(0, eqParenIdx + 2);
         const rest = body.slice(eqParenIdx + 3);
         const trimmedRest = rest.trimEnd();
@@ -286,18 +407,28 @@ function redactDiagnosticBody(
     }
   }
 
-  // Redact CONTEXT: COPY <table>, line N[, column <col>]: <raw row payload>
-  if (tag === 'CONTEXT' && /^COPY\s/i.test(bodyHead)) {
-    const copyScan = body.slice(0, MAX_HEADER_SCAN_CHARS);
-    const copyMatch = CONTEXT_COPY_PREFIX_RE.exec(copyScan);
-    if (copyMatch) {
+  // Fail-closed redaction for CONTEXT: preserve only strictly parsed COPY/JSON headers; redact all other payloads.
+  if (tag === 'CONTEXT') {
+    const copyParsed = parseContextCopyPrefix(body);
+    if (copyParsed) {
       return {
-        line: `${prefix}${copyMatch[0]}[REDACTED]`,
+        line: copyParsed.hasPayload
+          ? `${prefix}${copyParsed.prefix}[REDACTED]`
+          : `${prefix}${copyParsed.prefix}`,
         enterRedactedBlock: true,
       };
     }
+
+    const jsonCtxMatch = CONTEXT_JSON_DATA_PREFIX_RE.exec(bodyHead);
+    if (jsonCtxMatch) {
+      return {
+        line: `${prefix}${jsonCtxMatch[0]}[REDACTED]`,
+        enterRedactedBlock: true,
+      };
+    }
+
     return {
-      line: `${prefix}${body}`,
+      line: `${prefix}[REDACTED]`,
       enterRedactedBlock: true,
     };
   }
@@ -317,7 +448,7 @@ function redactDiagnosticBody(
   }
 
   // Redact PostgreSQL mid-sentence double-quoted value literals linearly via lastIndexOf().
-  // When the expected trailing clause is absent (multiline value), redact to EOL regardless of embedded quotes.
+  // Strictly validate the trailing suffix so multiline values containing embedded needles redact to EOL.
   for (const pattern of PG_INLINE_QUOTED_PATTERNS) {
     if (pattern.detailOnly && tag !== 'DETAIL') {
       continue;
@@ -340,11 +471,14 @@ function redactDiagnosticBody(
       }
 
       if (suffixStartIdx !== -1) {
-        const suffix = afterOpenQuote.slice(suffixStartIdx + 1);
-        return {
-          line: `${prefix}${literalPrefix}"[REDACTED]"${suffix}`,
-          enterRedactedBlock: true,
-        };
+        const candidateWithQuote = afterOpenQuote.slice(suffixStartIdx).trimEnd();
+        if (pattern.validSuffixRe.test(candidateWithQuote)) {
+          const suffix = candidateWithQuote.slice(1);
+          return {
+            line: `${prefix}${literalPrefix}"[REDACTED]"${suffix}`,
+            enterRedactedBlock: true,
+          };
+        }
       }
 
       return {
@@ -354,13 +488,22 @@ function redactDiagnosticBody(
     }
   }
 
+  // Fail-closed default for all unrecognized DETAIL: lines (XML parse payloads, bound parameters, etc.)
+  if (tag === 'DETAIL') {
+    return {
+      line: `${prefix}[REDACTED]`,
+      enterRedactedBlock: true,
+    };
+  }
+
   return { line: `${prefix}${body}`, enterRedactedBlock: false };
 }
 
 /**
  * Sanitizes PostgreSQL / Docker stderr to prevent secrets and raw production
- * row data (DETAIL tuples, COPY contexts, LINE/STATEMENT/Command literals,
- * and PostgreSQL error value literals) from leaking into compliance reports.
+ * row data (DETAIL tuples/XML/parameters, CONTEXT COPY/JSON/parameters,
+ * LINE/STATEMENT/Command literals, and PostgreSQL error value literals)
+ * from leaking into compliance reports.
  */
 export function sanitizeStderr(raw: string, secrets: string[]): string {
   let clean = raw;
@@ -391,13 +534,7 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
       continue;
     }
 
-    if (parsed.kind === 'copy_tag') {
-      inRedactedBlock = false;
-      sanitizedLines.push(originalLine);
-      continue;
-    }
-
-    // Drop continuation lines belonging to a redacted DETAIL / STATEMENT / LINE / Command / COPY / literal block
+    // Drop continuation lines belonging to a redacted DETAIL / CONTEXT / STATEMENT / LINE / Command / literal block
     if (inRedactedBlock) {
       continue;
     }
@@ -434,6 +571,7 @@ async function runProcess(
     timeoutMs: number;
     stdinText?: string;
     maxOutputBytes?: number;
+    env?: NodeJS.ProcessEnv;
   },
 ): Promise<ExecResult> {
   if (options.timeoutMs <= 0) {
@@ -445,6 +583,7 @@ async function runProcess(
     const child = spawn(command, args, {
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: options.env ? { ...process.env, ...options.env } : process.env,
     });
 
     const stdoutChunks: Buffer[] = [];
@@ -504,39 +643,186 @@ async function runProcess(
   });
 }
 
-async function streamFileToDockerPsql(
-  containerId: string,
-  password: string,
-  backupPath: string,
-  gzipped: boolean,
-  timeoutMs: number,
-): Promise<ExecResult> {
-  if (timeoutMs <= 0) {
-    throw new TimeoutError('Database restore exceeded remaining timeout budget');
+async function finishHashFromHandle(
+  fh: fsp.FileHandle,
+  hash: crypto.Hash,
+  startOffset: number,
+): Promise<{ sha256: string; sizeBytes: number }> {
+  const buf = Buffer.allocUnsafe(64 * 1024);
+  let offset = startOffset;
+  while (true) {
+    const { bytesRead } = await fh.read(buf, 0, buf.length, offset);
+    if (bytesRead === 0) {
+      break;
+    }
+    hash.update(buf.subarray(0, bytesRead));
+    offset += bytesRead;
+  }
+  return {
+    sha256: hash.digest('hex'),
+    sizeBytes: offset,
+  };
+}
+
+function createNonClosingHandleReadStream(
+  fh: fsp.FileHandle,
+  chunkSize = 64 * 1024,
+): { stream: Readable; waitIdle: () => Promise<void> } {
+  let offset = 0;
+  let reading = false;
+  let destroyed = false;
+  let pendingRead: Promise<void> = Promise.resolve();
+
+  const stream = new Readable({
+    highWaterMark: chunkSize,
+    read(size) {
+      if (reading || destroyed) {
+        return;
+      }
+      reading = true;
+      const toRead = Math.max(1024, Math.min(size || chunkSize, chunkSize));
+      const buf = Buffer.allocUnsafe(toRead);
+      pendingRead = fh
+        .read(buf, 0, toRead, offset)
+        .then(({ bytesRead }) => {
+          reading = false;
+          if (destroyed) {
+            return;
+          }
+          if (bytesRead === 0) {
+            this.push(null);
+            return;
+          }
+          offset += bytesRead;
+          this.push(buf.subarray(0, bytesRead));
+        })
+        .catch((err: unknown) => {
+          reading = false;
+          if (!destroyed) {
+            this.destroy(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+    },
+    destroy(err, callback) {
+      destroyed = true;
+      callback(err);
+    },
+  });
+
+  return {
+    stream,
+    waitIdle: () => pendingRead,
+  };
+}
+
+/**
+ * Streams bytes from an already-open FileHandle into a writable sink while
+ * computing the exact SHA-256 and byte length of the streamed bytes, closing
+ * any TOCTOU window between hashing and consuming the backup file. If the sink
+ * aborts early (e.g. EPIPE on SQL syntax error), the remaining bytes of the
+ * same open FileHandle are hashed via pread so failure reports still record
+ * the complete file digest.
+ */
+export async function streamHandleWithSha256(
+  fh: fsp.FileHandle,
+  destination: NodeJS.WritableStream,
+  options?: {
+    gzipped?: boolean;
+    onError?: (err: Error) => void;
+  },
+): Promise<{
+  abort: () => void;
+  finalize: () => Promise<{ sha256: string; sizeBytes: number }>;
+}> {
+  const hash = crypto.createHash('sha256');
+  let bytesHashed = 0;
+  let hashStreamFinished = false;
+  let stopped = false;
+
+  const { stream: fileStream, waitIdle } = createNonClosingHandleReadStream(fh);
+  const hashingTap = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      if (stopped) {
+        callback();
+        return;
+      }
+      hash.update(chunk);
+      bytesHashed += chunk.length;
+      callback(null, chunk);
+    },
+    flush(callback) {
+      if (!stopped) {
+        hashStreamFinished = true;
+      }
+      callback();
+    },
+  });
+  const gunzipStream = options?.gzipped ? zlib.createGunzip() : null;
+
+  const abort = () => {
+    stopped = true;
+    fileStream.destroy();
+    hashingTap.destroy();
+    if (gunzipStream) {
+      gunzipStream.destroy();
+    }
+  };
+
+  fileStream.on('error', (err) => {
+    abort();
+    options?.onError?.(err);
+  });
+
+  hashingTap.on('error', (err) => {
+    abort();
+    options?.onError?.(err);
+  });
+
+  if (gunzipStream) {
+    gunzipStream.on('error', (err) => {
+      abort();
+      options?.onError?.(new Error(`Failed to decompress gzipped SQL backup: ${err.message}`));
+    });
+    fileStream.pipe(hashingTap).pipe(gunzipStream).pipe(destination);
+  } else {
+    fileStream.pipe(hashingTap).pipe(destination);
   }
 
-  const args = [
-    'exec',
-    '-i',
-    '-e',
-    `PGPASSWORD=${password}`,
-    containerId,
-    'psql',
-    '-h',
-    '127.0.0.1',
-    '-U',
-    PG_USER,
-    '-d',
-    PG_DB,
-    '-X',
-    '-v',
-    'ON_ERROR_STOP=1',
-  ];
+  return {
+    abort,
+    finalize: async () => {
+      await waitIdle();
+      if (hashStreamFinished) {
+        return {
+          sha256: hash.digest('hex'),
+          sizeBytes: bytesHashed,
+        };
+      }
+      stopped = true;
+      return finishHashFromHandle(fh, hash, bytesHashed);
+    },
+  };
+}
+
+async function streamHandleToDocker(
+  fh: fsp.FileHandle,
+  dockerArgs: string[],
+  options: {
+    env?: NodeJS.ProcessEnv;
+    gzipped: boolean;
+    timeoutMs: number;
+    timeoutLabel: string;
+  },
+): Promise<ExecResult & { sha256: string; sizeBytes: number }> {
+  if (options.timeoutMs <= 0) {
+    throw new TimeoutError(`${options.timeoutLabel} exceeded remaining timeout budget`);
+  }
 
   return new Promise((resolve, reject) => {
-    const child = spawn('docker', args, {
+    const child = spawn('docker', dockerArgs, {
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: options.env ? { ...process.env, ...options.env } : process.env,
     });
 
     const stdoutChunks: Buffer[] = [];
@@ -549,7 +835,7 @@ async function streamFileToDockerPsql(
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
-    }, Math.max(1, Math.round(timeoutMs)));
+    }, Math.max(1, Math.round(options.timeoutMs)));
 
     child.stdout.on('data', (chunk: Buffer) => {
       if (stdoutChunks.length < 256) {
@@ -564,73 +850,61 @@ async function streamFileToDockerPsql(
       }
     });
 
-    const fileStream = fs.createReadStream(backupPath);
-    const gunzipStream = gzipped ? zlib.createGunzip() : null;
-
-    const abortStreams = () => {
-      fileStream.destroy();
-      if (gunzipStream) {
-        gunzipStream.destroy();
-      }
-    };
-
-    fileStream.on('error', (err) => {
-      streamError = err;
-      abortStreams();
-      child.stdin.end();
-      child.kill('SIGTERM');
-    });
-
-    if (gunzipStream) {
-      gunzipStream.on('error', (err) => {
-        streamError = new Error(`Failed to decompress gzipped SQL backup: ${err.message}`);
-        abortStreams();
+    const streamerPromise = streamHandleWithSha256(fh, child.stdin, {
+      gzipped: options.gzipped,
+      onError: (err) => {
+        if (!streamError) {
+          streamError = err;
+        }
         child.stdin.end();
         child.kill('SIGTERM');
-      });
-    }
+      },
+    });
 
     child.stdin.on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EPIPE' || err.code === 'ERR_STREAM_DESTROYED') {
-        abortStreams();
+        void streamerPromise.then((s) => s.abort());
       } else {
-        streamError = err;
-        abortStreams();
+        if (!streamError) {
+          streamError = err;
+        }
+        void streamerPromise.then((s) => s.abort());
       }
     });
 
-    if (gunzipStream) {
-      fileStream.pipe(gunzipStream).pipe(child.stdin);
-    } else {
-      fileStream.pipe(child.stdin);
-    }
-
     child.on('error', (err) => {
       clearTimeout(timer);
-      abortStreams();
+      void streamerPromise.then((s) => s.abort());
       reject(err);
     });
 
     child.on('close', (code) => {
       clearTimeout(timer);
-      abortStreams();
-      if (timedOut) {
-        reject(new TimeoutError(`Database restore timed out after ${timeoutMs}ms`));
-        return;
-      }
-      if (streamError) {
-        resolve({
-          exitCode: code && code !== 0 ? code : 1,
-          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-          stderr: `${streamError.message}\n${Buffer.concat(stderrChunks).toString('utf8')}`.trim(),
-        });
-        return;
-      }
-      resolve({
-        exitCode: code ?? 1,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
-      });
+      void streamerPromise
+        .then(async (streamer) => {
+          streamer.abort();
+          if (timedOut) {
+            reject(new TimeoutError(`${options.timeoutLabel} timed out after ${options.timeoutMs}ms`));
+            return;
+          }
+          const digest = await streamer.finalize();
+          if (streamError) {
+            resolve({
+              exitCode: code && code !== 0 ? code : 1,
+              stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+              stderr: `${streamError.message}\n${Buffer.concat(stderrChunks).toString('utf8')}`.trim(),
+              ...digest,
+            });
+            return;
+          }
+          resolve({
+            exitCode: code ?? 1,
+            stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+            stderr: Buffer.concat(stderrChunks).toString('utf8'),
+            ...digest,
+          });
+        })
+        .catch(reject);
     });
   });
 }
@@ -666,6 +940,41 @@ function getContainerSecrets(container: EphemeralContainer): string[] {
   return secrets;
 }
 
+export const CONTAINER_PIDS_LIMIT = 256;
+
+export function buildDockerRunArgs(params: {
+  pgImage: string;
+  keepContainer: boolean;
+  containerName: string;
+}): string[] {
+  const image = params.pgImage.trim();
+  if (!image || image.startsWith('-') || /\s/.test(image)) {
+    throw new Error(`Invalid PostgreSQL Docker image "${params.pgImage}"`);
+  }
+
+  return [
+    'run',
+    '-d',
+    ...(params.keepContainer ? [] : ['--rm']),
+    '--name',
+    params.containerName,
+    '--network',
+    'none',
+    '--security-opt=no-new-privileges:true',
+    '--pids-limit',
+    String(CONTAINER_PIDS_LIMIT),
+    '--label',
+    'managed-by=backupcert',
+    '-e',
+    'POSTGRES_PASSWORD',
+    '-e',
+    `POSTGRES_USER=${PG_USER}`,
+    '-e',
+    `POSTGRES_DB=${PG_DB}`,
+    image,
+  ];
+}
+
 export async function startEphemeralPostgres(
   pgImage: string,
   keepContainer: boolean,
@@ -673,27 +982,12 @@ export async function startEphemeralPostgres(
   containerName = generateContainerName(),
 ): Promise<EphemeralContainer> {
   const password = crypto.randomBytes(24).toString('hex');
+  const args = buildDockerRunArgs({ pgImage, keepContainer, containerName });
 
-  const args = [
-    'run',
-    '-d',
-    ...(keepContainer ? [] : ['--rm']),
-    '--name',
-    containerName,
-    '--network',
-    'none',
-    '--label',
-    'managed-by=backupcert',
-    '-e',
-    `POSTGRES_PASSWORD=${password}`,
-    '-e',
-    `POSTGRES_USER=${PG_USER}`,
-    '-e',
-    `POSTGRES_DB=${PG_DB}`,
-    pgImage,
-  ];
-
-  const result = await runProcess('docker', args, { timeoutMs });
+  const result = await runProcess('docker', args, {
+    timeoutMs,
+    env: { POSTGRES_PASSWORD: password },
+  });
   if (result.exitCode !== 0) {
     const cleanedErr = sanitizeStderr(result.stderr, [password]);
     throw new Error(`Failed to start ephemeral PostgreSQL container (${pgImage}): ${cleanedErr}`);
@@ -724,7 +1018,19 @@ export async function waitForPostgresReady(
     // Check TCP loopback readiness to avoid the initdb Unix-socket false-ready window
     const ready = await runProcess(
       'docker',
-      ['exec', container.containerId, 'pg_isready', '-h', '127.0.0.1', '-U', PG_USER, '-d', PG_DB],
+      [
+        'exec',
+        '-u',
+        PG_USER,
+        container.containerId,
+        'pg_isready',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        PG_USER,
+        '-d',
+        PG_DB,
+      ],
       { timeoutMs: Math.min(5000, remaining) },
     );
 
@@ -734,8 +1040,10 @@ export async function waitForPostgresReady(
         'docker',
         [
           'exec',
+          '-u',
+          PG_USER,
           '-e',
-          `PGPASSWORD=${container.password}`,
+          'PGPASSWORD',
           container.containerId,
           'psql',
           '-h',
@@ -751,7 +1059,10 @@ export async function waitForPostgresReady(
           '-c',
           'SELECT 1',
         ],
-        { timeoutMs: Math.min(5000, probeRemaining) },
+        {
+          timeoutMs: Math.min(5000, probeRemaining),
+          env: { PGPASSWORD: container.password },
+        },
       );
 
       if (probe.exitCode === 0 && probe.stdout.trim() === '1') {
@@ -775,79 +1086,144 @@ export async function waitForPostgresReady(
   }
 }
 
+export interface RestoreBackupResult {
+  success: boolean;
+  exitCode: number;
+  errorSummary: string | null;
+  sha256: string;
+  sizeBytes: number;
+}
+
 export async function restoreBackupIntoContainer(
   container: EphemeralContainer,
-  backupPath: string,
+  backupSource: string | fsp.FileHandle,
   format: BackupFormat,
   timeoutMs: number,
-): Promise<{ success: boolean; exitCode: number; errorSummary: string | null }> {
-  const resolvedBackupPath = await fsp.realpath(backupPath);
+): Promise<RestoreBackupResult> {
+  const ownsHandle = typeof backupSource === 'string';
+  const fh = ownsHandle ? await fsp.open(backupSource, 'r') : backupSource;
 
-  if (format === 'plain' || format === 'plain-gz') {
-    const res = await streamFileToDockerPsql(
-      container.containerId,
-      container.password,
-      resolvedBackupPath,
-      format === 'plain-gz',
-      timeoutMs,
+  try {
+    const restoreDeadlineMs = performance.now() + timeoutMs;
+
+    if (format === 'plain' || format === 'plain-gz') {
+      const res = await streamHandleToDocker(
+        fh,
+        [
+          'exec',
+          '-i',
+          '-u',
+          PG_USER,
+          '-e',
+          'PGPASSWORD',
+          container.containerId,
+          'psql',
+          '-h',
+          '127.0.0.1',
+          '-U',
+          PG_USER,
+          '-d',
+          PG_DB,
+          '-X',
+          '-v',
+          'ON_ERROR_STOP=1',
+        ],
+        {
+          env: { PGPASSWORD: container.password },
+          gzipped: format === 'plain-gz',
+          timeoutMs,
+          timeoutLabel: 'Database restore',
+        },
+      );
+      const cleanedErr = sanitizeStderr(res.stderr, getContainerSecrets(container));
+      return {
+        success: res.exitCode === 0,
+        exitCode: res.exitCode,
+        errorSummary: res.exitCode === 0 ? null : cleanedErr || `psql exited with code ${res.exitCode}`,
+        sha256: res.sha256,
+        sizeBytes: res.sizeBytes,
+      };
+    }
+
+    // Custom (.dump) or Tar (.tar): stream bytes directly from the opened FileHandle into
+    // the container while computing SHA-256 on the exact bytes transferred (eliminating TOCTOU).
+    const containerBackupPath = format === 'custom' ? '/tmp/backupcert.dump' : '/tmp/backupcert.tar';
+    const copyRes = await streamHandleToDocker(
+      fh,
+      [
+        'exec',
+        '-i',
+        '-u',
+        PG_USER,
+        container.containerId,
+        'sh',
+        '-c',
+        'cat > "$1"',
+        '_',
+        containerBackupPath,
+      ],
+      {
+        gzipped: false,
+        timeoutMs: remainingTimeoutMs(restoreDeadlineMs),
+        timeoutLabel: 'Backup transfer into container',
+      },
     );
-    const cleanedErr = sanitizeStderr(res.stderr, getContainerSecrets(container));
+    if (copyRes.exitCode !== 0) {
+      const cleanedErr = sanitizeStderr(copyRes.stderr, getContainerSecrets(container));
+      return {
+        success: false,
+        exitCode: copyRes.exitCode,
+        errorSummary: `Failed to transfer backup into container: ${cleanedErr}`,
+        sha256: copyRes.sha256,
+        sizeBytes: copyRes.sizeBytes,
+      };
+    }
+
+    const formatFlag = format === 'custom' ? '--format=c' : '--format=t';
+    const restoreResult = await runProcess(
+      'docker',
+      [
+        'exec',
+        '-u',
+        PG_USER,
+        '-e',
+        'PGPASSWORD',
+        container.containerId,
+        'pg_restore',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        PG_USER,
+        '-d',
+        PG_DB,
+        formatFlag,
+        '--no-owner',
+        '--no-privileges',
+        '--exit-on-error',
+        containerBackupPath,
+      ],
+      {
+        timeoutMs: remainingTimeoutMs(restoreDeadlineMs),
+        env: { PGPASSWORD: container.password },
+      },
+    );
+
+    const cleanedErr = sanitizeStderr(restoreResult.stderr, getContainerSecrets(container));
     return {
-      success: res.exitCode === 0,
-      exitCode: res.exitCode,
-      errorSummary: res.exitCode === 0 ? null : cleanedErr || `psql exited with code ${res.exitCode}`,
+      success: restoreResult.exitCode === 0,
+      exitCode: restoreResult.exitCode,
+      errorSummary:
+        restoreResult.exitCode === 0
+          ? null
+          : cleanedErr || `pg_restore exited with code ${restoreResult.exitCode}`,
+      sha256: copyRes.sha256,
+      sizeBytes: copyRes.sizeBytes,
     };
+  } finally {
+    if (ownsHandle) {
+      await fh.close();
+    }
   }
-
-  // Custom (.dump) or Tar (.tar): copy (following symlinks via -L + realpath) to fixed safe path
-  const containerBackupPath = format === 'custom' ? '/tmp/backupcert.dump' : '/tmp/backupcert.tar';
-  const cpResult = await runProcess(
-    'docker',
-    ['cp', '-L', resolvedBackupPath, `${container.containerId}:${containerBackupPath}`],
-    { timeoutMs },
-  );
-  if (cpResult.exitCode !== 0) {
-    const cleanedErr = sanitizeStderr(cpResult.stderr, getContainerSecrets(container));
-    return {
-      success: false,
-      exitCode: cpResult.exitCode,
-      errorSummary: `Failed to copy backup into container: ${cleanedErr}`,
-    };
-  }
-
-  const formatFlag = format === 'custom' ? '--format=c' : '--format=t';
-  const restoreResult = await runProcess(
-    'docker',
-    [
-      'exec',
-      '-e',
-      `PGPASSWORD=${container.password}`,
-      container.containerId,
-      'pg_restore',
-      '-h',
-      '127.0.0.1',
-      '-U',
-      PG_USER,
-      '-d',
-      PG_DB,
-      formatFlag,
-      '--no-owner',
-      '--no-privileges',
-      '--exit-on-error',
-      containerBackupPath,
-    ],
-    { timeoutMs },
-  );
-
-  const cleanedErr = sanitizeStderr(restoreResult.stderr, getContainerSecrets(container));
-  return {
-    success: restoreResult.exitCode === 0,
-    exitCode: restoreResult.exitCode,
-    errorSummary:
-      restoreResult.exitCode === 0
-        ? null
-        : cleanedErr || `pg_restore exited with code ${restoreResult.exitCode}`,
-  };
 }
 
 /**
@@ -855,11 +1231,12 @@ export async function restoreBackupIntoContainer(
  * (never stdin). Because the first `-c` begins with `BEGIN TRANSACTION READ ONLY;`,
  * `psql` sends the string directly to PostgreSQL without parsing backslash meta-commands
  * (`\!`, `\i`, `\copy`), while keeping trailing `--` single-line comments valid.
+ * Passes `PGPASSWORD` by name only so secrets are inherited via process env, never argv.
  */
 export function buildReadOnlyPsqlArgs(params: {
   containerId: string;
   user: string;
-  password: string;
+  password?: string;
   sql: string;
   statementTimeoutMs: number;
 }): string[] {
@@ -870,8 +1247,10 @@ export function buildReadOnlyPsqlArgs(params: {
 
   return [
     'exec',
+    '-u',
+    PG_USER,
     '-e',
-    `PGPASSWORD=${params.password}`,
+    'PGPASSWORD',
     '-e',
     `PGOPTIONS=${pgOptions}`,
     params.containerId,
@@ -912,15 +1291,18 @@ async function runReadOnlyPsql(
     throw new Error('Read-only assertion role has not been initialized');
   }
 
+  const password = useRo ? (container.roPassword as string) : container.password;
   const args = buildReadOnlyPsqlArgs({
     containerId: container.containerId,
     user: useRo ? (container.roUser as string) : PG_USER,
-    password: useRo ? (container.roPassword as string) : container.password,
     sql,
     statementTimeoutMs,
   });
 
-  return runProcess('docker', args, { timeoutMs });
+  return runProcess('docker', args, {
+    timeoutMs,
+    env: { PGPASSWORD: password },
+  });
 }
 
 /**
@@ -977,8 +1359,10 @@ $bc_ro$;
     'docker',
     [
       'exec',
+      '-u',
+      PG_USER,
       '-e',
-      `PGPASSWORD=${container.password}`,
+      'PGPASSWORD',
       container.containerId,
       'psql',
       '-h',
@@ -994,7 +1378,10 @@ $bc_ro$;
       '-c',
       setupSql,
     ],
-    { timeoutMs },
+    {
+      timeoutMs,
+      env: { PGPASSWORD: container.password },
+    },
   );
 
   if (res.exitCode !== 0) {

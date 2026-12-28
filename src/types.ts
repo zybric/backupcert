@@ -4,7 +4,7 @@ export const SCHEMA_VERSION = '1.0.0';
 export const DEFAULT_PG_IMAGE = 'postgres:16-alpine';
 export const DEFAULT_OUT_DIR = './backupcert-evidence';
 export const DEFAULT_TIMEOUT_SECONDS = 300;
-export const DEFAULT_FRAMEWORKS = ['SOC2-A1.2', 'ISO27001-8.13', 'DORA-Art12'] as const;
+export const DEFAULT_FRAMEWORKS = ['SOC2-A1.3', 'ISO27001-8.13', 'DORA-Art12'] as const;
 
 export type BackupFormat = 'custom' | 'tar' | 'plain' | 'plain-gz';
 export type FormatOption = 'auto' | BackupFormat;

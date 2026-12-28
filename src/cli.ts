@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -12,14 +13,16 @@ import {
 } from './args.js';
 import { AssertionValidationError } from './assertions.js';
 import {
+  DuplicateJsonKeyError,
   generateEd25519KeyPair,
   KeyError,
   loadPublicKey,
+  parseJsonNoDuplicateKeys,
   ReportFormatError,
   verifySignedReport,
 } from './crypto.js';
 import { DockerUnavailableError } from './docker.js';
-import { TOOL_NAME, TOOL_VERSION } from './types.js';
+import { TOOL_NAME, TOOL_VERSION, VerifySigResult } from './types.js';
 import { runVerifyWorkflow } from './verify.js';
 
 export interface CliIo {
@@ -32,12 +35,63 @@ const DEFAULT_IO: CliIo = {
   stderr: (line) => process.stderr.write(`${line}\n`),
 };
 
-async function fileExists(filePath: string): Promise<boolean> {
+async function assertSafeKeyDestination(
+  targetPath: string,
+  label: string,
+  force: boolean,
+): Promise<void> {
+  let stats: fs.Stats;
   try {
-    await fsp.access(filePath);
-    return true;
-  } catch {
-    return false;
+    stats = await fsp.lstat(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return;
+    }
+    throw err;
+  }
+
+  if (stats.isSymbolicLink()) {
+    throw new KeyError(`Refusing to write ${label} through symbolic link: ${targetPath}`);
+  }
+  if (stats.isDirectory()) {
+    throw new KeyError(`Target ${label} path is a directory: ${targetPath}`);
+  }
+  if (!force) {
+    throw new KeyError(`${label} already exists at ${targetPath}. Pass --force to overwrite.`);
+  }
+}
+
+async function writeKeyFileAtomically(
+  targetPath: string,
+  content: string,
+  mode: number,
+  label: string,
+  force: boolean,
+): Promise<void> {
+  if (!force) {
+    try {
+      await fsp.writeFile(targetPath, content, { encoding: 'utf8', flag: 'wx', mode });
+      return;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        throw new KeyError(`${label} already exists at ${targetPath}. Pass --force to overwrite.`);
+      }
+      throw err;
+    }
+  }
+
+  const tmpPath = path.join(
+    path.dirname(targetPath),
+    `.${path.basename(targetPath)}.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`,
+  );
+  await fsp.writeFile(tmpPath, content, { encoding: 'utf8', flag: 'wx', mode });
+  try {
+    // Re-check destination is not a symlink immediately before atomic rename
+    await assertSafeKeyDestination(targetPath, label, true);
+    await fsp.rename(tmpPath, targetPath);
+  } catch (err) {
+    await fsp.unlink(tmpPath).catch(() => undefined);
+    throw err;
   }
 }
 
@@ -48,23 +102,21 @@ async function handleKeygen(options: KeygenOptions, io: CliIo): Promise<number> 
   const privateKeyPath = path.join(outDirAbs, `${options.name}.key`);
   const publicKeyPath = path.join(outDirAbs, `${options.name}.pub`);
 
-  if (!options.force) {
-    if (await fileExists(privateKeyPath)) {
-      io.stderr(`Error: Private key already exists at ${privateKeyPath}. Pass --force to overwrite.`);
-      return 2;
-    }
-    if (await fileExists(publicKeyPath)) {
-      io.stderr(`Error: Public key already exists at ${publicKeyPath}. Pass --force to overwrite.`);
-      return 2;
-    }
-  }
+  await assertSafeKeyDestination(privateKeyPath, 'Private key', options.force);
+  await assertSafeKeyDestination(publicKeyPath, 'Public key', options.force);
 
   const pair = generateEd25519KeyPair();
 
-  // Write private key with strict 0o600 permissions; never print private key material
-  await fsp.writeFile(privateKeyPath, pair.privateKeyPem, { mode: 0o600 });
-  await fsp.chmod(privateKeyPath, 0o600);
-  await fsp.writeFile(publicKeyPath, pair.publicKeyPem, { mode: 0o644 });
+  // Write private key atomically with strict 0o600 permissions; never print private key material
+  await writeKeyFileAtomically(privateKeyPath, pair.privateKeyPem, 0o600, 'Private key', options.force);
+  try {
+    await writeKeyFileAtomically(publicKeyPath, pair.publicKeyPem, 0o644, 'Public key', options.force);
+  } catch (err) {
+    if (!options.force) {
+      await fsp.unlink(privateKeyPath).catch(() => undefined);
+    }
+    throw err;
+  }
 
   io.stdout(`Generated Ed25519 keypair:`);
   io.stdout(`  Private key: ${privateKeyPath} (mode 0600)`);
@@ -84,8 +136,28 @@ async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<nu
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawJson);
+    parsed = parseJsonNoDuplicateKeys(rawJson);
   } catch (err) {
+    if (err instanceof DuplicateJsonKeyError) {
+      const invalidResult: VerifySigResult = {
+        valid: false,
+        usedPinnedKey: Boolean(options.pubkeyPath),
+        warning: null,
+        errors: [err.message],
+        payloadSha256: null,
+        publicKeyFingerprintSha256: null,
+        keyMode: null,
+        status: null,
+        drillId: null,
+      };
+      if (options.json) {
+        io.stdout(JSON.stringify(invalidResult));
+      } else {
+        io.stderr('Signature INVALID:');
+        io.stderr(`  - ${err.message}`);
+      }
+      return 1;
+    }
     io.stderr(`Error: Report file "${options.reportPath}" is not valid JSON: ${(err as Error).message}`);
     return 2;
   }

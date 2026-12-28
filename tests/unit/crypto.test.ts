@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   canonicalizeJson,
   computePublicKeyFingerprint,
+  DuplicateJsonKeyError,
   generateEd25519KeyPair,
+  parseJsonNoDuplicateKeys,
   ReportFormatError,
   signReport,
   verifySignedReport,
@@ -168,6 +170,63 @@ describe('Ed25519 signing and verification', () => {
     expect(() => verifySignedReport({ schemaVersion: '1.0.0' })).toThrow(ReportFormatError);
     expect(() => verifySignedReport({ schemaVersion: '1.0.0', report: {}, signature: {} })).toThrow(
       ReportFormatError,
+    );
+  });
+
+  it('rejects tampered schemaVersion, unknown envelope keys, and unknown signature keys (BC-CLI-05)', () => {
+    const pair = generateEd25519KeyPair();
+    const report = makeSampleReport(pair.publicKeyFingerprintSha256);
+    const envelope = signReport(report, pair.privateKey, 'provided');
+
+    // Tampered schemaVersion
+    const badSchema = { ...structuredClone(envelope), schemaVersion: '2.0.0' };
+    const badSchemaRes = verifySignedReport(badSchema, pair.publicKeyPem);
+    expect(badSchemaRes.valid).toBe(false);
+    expect(badSchemaRes.errors.some((e) => e.includes('Unsupported schemaVersion'))).toBe(true);
+
+    // Extra top-level envelope property
+    const extraEnvelope = { ...structuredClone(envelope), status: 'PASS' };
+    const extraEnvelopeRes = verifySignedReport(extraEnvelope, pair.publicKeyPem);
+    expect(extraEnvelopeRes.valid).toBe(false);
+    expect(extraEnvelopeRes.errors.some((e) => e.includes('Unexpected property "status" in report envelope'))).toBe(true);
+
+    // Extra signature property
+    const extraSig = structuredClone(envelope) as unknown as {
+      schemaVersion: string;
+      report: BackupCertReport;
+      signature: Record<string, unknown>;
+    };
+    extraSig.signature.note = 'forged';
+    const extraSigRes = verifySignedReport(extraSig, pair.publicKeyPem);
+    expect(extraSigRes.valid).toBe(false);
+    expect(extraSigRes.errors.some((e) => e.includes('Unexpected property "note" in signature block'))).toBe(true);
+  });
+});
+
+describe('parseJsonNoDuplicateKeys (BC-CLI-05)', () => {
+  it('parses valid unique-key JSON including sibling array objects and strings containing braces', () => {
+    const raw = JSON.stringify({
+      a: [{ x: 1, y: '{"x":1,"x":2}' }, { x: 2, y: 'escaped \\"quote\\"' }],
+      b: { nested: true },
+    });
+    expect(parseJsonNoDuplicateKeys(raw)).toEqual(JSON.parse(raw));
+  });
+
+  it('rejects duplicate object keys at top level, nested objects, arrays, and via \\uXXXX escapes', () => {
+    expect(() => parseJsonNoDuplicateKeys('{"status":"PASS","status":"FAIL"}')).toThrow(
+      DuplicateJsonKeyError,
+    );
+    expect(() => parseJsonNoDuplicateKeys('{"report":{"status":"PASS","status":"FAIL"}}')).toThrow(
+      DuplicateJsonKeyError,
+    );
+    expect(() => parseJsonNoDuplicateKeys('{"items":[{"k":1,"k":2}]}')).toThrow(
+      DuplicateJsonKeyError,
+    );
+    expect(() => parseJsonNoDuplicateKeys('{"\\u0073tatus":"PASS","status":"FAIL"}')).toThrow(
+      DuplicateJsonKeyError,
+    );
+    expect(() => parseJsonNoDuplicateKeys('{"__proto__":{},"__proto__":{}}')).toThrow(
+      DuplicateJsonKeyError,
     );
   });
 });
