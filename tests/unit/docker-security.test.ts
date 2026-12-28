@@ -527,6 +527,201 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     expect(sanitized).toContain('ERROR:  invalid Unicode escape at or near "[REDACTED]"');
     expect(sanitized).toContain('ERROR:  invalid Unicode escape value at or near "[REDACTED]"');
   });
+
+  it('blocks BC-FZ-03 bypasses: multiline col-0 block breakout, PG 16/17 error literals, >8 header colons, and indented/ANSI-prefixed labels', () => {
+    const vectors = [
+      // 1. Multiline values containing col-0 headers inside Failing row / Key / COPY / Command was
+      "DETAIL:  Failing row contains (1, 'line1\nWARNING:  SECRET_PII_L2\nSECRET_PII_L3').",
+      "DETAIL:  Key (bio)=(line1\nWARNING:  SECRET_KEY_L2\nSECRET_KEY_L3) already exists.",
+      'CONTEXT:  COPY public.users, line 4: "line1\nWARNING:  SECRET_COPY_L2\nSECRET_COPY_L3"',
+      "Command was: INSERT INTO t VALUES ('a\npg_restore: warning: SECRET_CMD');",
+      "Command was: INSERT INTO t VALUES ($$a\npg_restore: error: SECRET_DOLLAR_CMD$$);",
+      // 2. PostgreSQL 16/17 error messages leaking raw literals
+      'ERROR:  invalid hexadecimal integer at or near "0xSECRET_HEX"',
+      'ERROR:  invalid octal integer at or near "0oSECRET_OCT"',
+      'ERROR:  invalid binary integer at or near "0bSECRET_BIN"',
+      'ERROR:  invalid Unicode surrogate pair at or near "SECRET_SURR"',
+      'ERROR:  invalid unit: "SECRET_UNIT"',
+      'ERROR:  invalid mask length: "SECRET_MASK"',
+      'ERROR:  unrecognized time zone name: "SECRET_TZ_NAME"',
+      'ERROR:  time zone abbreviation "SECRET_TZ_ABBR" is not used in time zone "UTC"',
+      'ERROR:  date/time value "SECRET_DT_VAL" is no longer supported',
+      'ERROR:  invalid symbol "SECRET_B64" found while decoding base64 sequence',
+      'ERROR:  improper qualified name (too many dotted names): a.b.c.SECRET_QUAL',
+      // 3. Table names containing >8 colons triggering MAX_HEADER_COLONS truncation
+      'pg_restore: error: COPY failed for table "a:b:c:d:e:f:g:h": ERROR:  invalid input syntax for type integer: "SECRET_COLONS"',
+      // 4. Indented or ANSI-escape-prefixed labels
+      "  STATEMENT:  INSERT INTO users VALUES ('SECRET_INDENT_STMT');",
+      "  LINE 1: INSERT INTO users VALUES ('SECRET_INDENT_LINE');",
+      "  QUERY: SELECT 'SECRET_INDENT_QUERY';",
+      "  Command was: INSERT INTO users VALUES ('SECRET_INDENT_CMD');",
+      '\x1b[31mDETAIL:  Failing row contains (1, \'SECRET_ANSI_DETAIL\').',
+      '\x1b[1;31mSTATEMENT:  SELECT \'SECRET_ANSI_STMT\';',
+    ];
+
+    for (const vector of vectors) {
+      const sanitized = sanitizeStderr(vector, []);
+      expect(sanitized).not.toMatch(/SECRET_/);
+      expect(sanitized).toContain('[REDACTED]');
+    }
+
+    // Verify legitimate diagnostic headers following closed blocks are still preserved
+    const combined = [
+      "DETAIL:  Failing row contains (1, 'line1",
+      'WARNING:  SECRET_PII_L2',
+      "SECRET_PII_L3').",
+      'HINT:  Legitimate hint after failing row.',
+      "Command was: INSERT INTO t VALUES ('a",
+      "pg_restore: warning: SECRET_CMD');",
+      'pg_restore: error: processing of archive failed',
+    ].join('\n');
+    const cleanedCombined = sanitizeStderr(combined, []);
+    expect(cleanedCombined).not.toMatch(/SECRET_/);
+    expect(cleanedCombined).toContain('HINT:  Legitimate hint after failing row.');
+    expect(cleanedCombined).toContain('pg_restore: error: processing of archive failed');
+  });
+
+  it('blocks Round 2 BC-FZ-03 vectors: multiline STATEMENT/LINE/QUERY/ERROR escapes, double-quoted identifiers and UTF-8 dollar tags, premature block closure, and OSC/C1 CSI/control escapes', () => {
+    const vectors = [
+      // Finding 1: multiline STATEMENT / LINE / QUERY and multiline quoted ERROR escapes
+      "STATEMENT:  INSERT INTO t VALUES ('line1\nWARNING:  SECRET_STMT_WARN\n');",
+      "LINE 1: INSERT INTO t VALUES ('line1\nWARNING:  SECRET_LINE_WARN\n');",
+      "QUERY:  SELECT 'line1\nERROR:  SECRET_QUERY_ERR\n';",
+      'ERROR:  invalid input syntax for type integer: "line1\nWARNING:  SECRET_ERR_WARN\n"',
+      'ERROR:  value "line1\nINFO:  SECRET_VAL_INFO\n" is out of range for type integer',
+      // Finding 2: double-quoted identifiers with apostrophe/double-dash and UTF-8/long dollar-quote tags
+      'Command was: INSERT INTO "my\'table" VALUES (\'line1\npg_restore: warning: SECRET_CMD_DQUOTE\n\');',
+      'Command was: SELECT "col--x", \'line1\npg_restore: warning: SECRET_CMD_DASH\n\';',
+      'Command was: INSERT INTO t VALUES ($α$line1\npg_restore: warning: SECRET_CMD_UTF8_TAG\n$α$);',
+      `Command was: INSERT INTO t VALUES ($${'tag'.repeat(30)}$line1\npg_restore: warning: SECRET_CMD_LONG_TAG\n$${'tag'.repeat(30)}$);`,
+      // Finding 3: premature awaitingClose termination on Failing row / Key / COPY
+      "DETAIL:  Failing row contains (1, 'See note (a).\nWARNING:  SECRET_PREMATURE_FR1\n').",
+      'DETAIL:  Failing row contains (1, See note (a).\nWARNING:  SECRET_PREMATURE_FR2\n).',
+      'DETAIL:  Key (bio)=(val)\nWARNING:  SECRET_PREMATURE_KEY1\n) already exists.',
+      'CONTEXT:  COPY public.users, line 4: "He said "hi"\nWARNING:  SECRET_PREMATURE_COPY1\n"',
+      // Finding 3: OSC, 8-bit C1 CSI, long CSI, and C0/C1 control sequences
+      "\x1b]0;title\x07DETAIL:  Failing row contains (1, 'SECRET_OSC').",
+      `\x1b]0;${'t'.repeat(5000)}\x07DETAIL:  Failing row contains (1, 'SECRET_LONG_OSC').`,
+      "\x1b]0;title\x1b\\DETAIL:  Failing row contains (1, 'SECRET_OSC_ST').",
+      "\x9b31mDETAIL:  Failing row contains (1, 'SECRET_C1_CSI').",
+      `\x1b[${'0;'.repeat(100)}31mDETAIL:  Failing row contains (1, 'SECRET_LONG_CSI').`,
+      "\x00\x07\x08DETAIL:  Failing row contains (1, 'SECRET_C0_CTRL').",
+    ];
+
+    for (const vector of vectors) {
+      const sanitized = sanitizeStderr(vector, []);
+      expect(sanitized).not.toMatch(/SECRET_/);
+      expect(sanitized).toContain('[REDACTED]');
+    }
+
+    // Legitimate diagnostics following properly closed blocks must still be retained
+    const withFollowups = [
+      "STATEMENT:  INSERT INTO t VALUES ('line1",
+      'WARNING:  SECRET_STMT_WARN',
+      "');",
+      'HINT:  Legitimate hint after STATEMENT.',
+      'ERROR:  value "line1',
+      'INFO:  SECRET_VAL_INFO',
+      '" is out of range for type integer',
+      'LOG:  Legitimate log after inline ERROR.',
+      "DETAIL:  Failing row contains (1, 'See note (a).",
+      'WARNING:  SECRET_PREMATURE_FR1',
+      "').",
+      'HINT:  Legitimate hint after nested paren row.',
+      'DETAIL:  Key (bio)=(val)',
+      'WARNING:  SECRET_PREMATURE_KEY1',
+      ') already exists.',
+      'WARNING:  Legitimate warning after key conflict.',
+      'CONTEXT:  COPY public.users, line 4: "He said "hi"',
+      'WARNING:  SECRET_PREMATURE_COPY1',
+      '"',
+      'NOTICE:  Legitimate notice after COPY.',
+      'Command was: INSERT INTO "my\'table" VALUES ($α$line1',
+      'pg_restore: warning: SECRET_CMD_UTF8_TAG',
+      '$α$);',
+      'pg_restore: error: processing of archive failed',
+    ].join('\n');
+
+    const cleanedFollowups = sanitizeStderr(withFollowups, []);
+    expect(cleanedFollowups).not.toMatch(/SECRET_/);
+    expect(cleanedFollowups).toContain('HINT:  Legitimate hint after STATEMENT.');
+    expect(cleanedFollowups).toContain('LOG:  Legitimate log after inline ERROR.');
+    expect(cleanedFollowups).toContain('HINT:  Legitimate hint after nested paren row.');
+    expect(cleanedFollowups).toContain('WARNING:  Legitimate warning after key conflict.');
+    expect(cleanedFollowups).toContain('NOTICE:  Legitimate notice after COPY.');
+    expect(cleanedFollowups).toContain('pg_restore: error: processing of archive failed');
+
+    // Linear performance check on long OSC (terminated & unterminated) / CSI / dollar-tag payloads
+    const startMs = performance.now();
+    sanitizeStderr(`\x1b]0;${'x'.repeat(20000)}\x07DETAIL:  Failing row contains (1).`, []);
+    sanitizeStderr(`${'\x1b]'.repeat(10000)}${'\x9d'.repeat(10000)}`, []);
+    sanitizeStderr(`\x1b[${'0;'.repeat(20000)}31mDETAIL:  Failing row contains (1).`, []);
+    sanitizeStderr(`Command was: SELECT $${'a'.repeat(50000)}`, []);
+    expect(performance.now() - startMs).toBeLessThan(50);
+  });
+
+  it('blocks Round 3 inline-pattern needle-spoof escapes and preserves diagnostics after unquoted apostrophes and odd-quote COPY rows without O(N^2) slowdown', () => {
+    // Finding #1: inline-pattern spoofed suffix needles on line 1 must still lock awaitingClose
+    const inlineSpoofVectors = [
+      'ERROR:  invalid value "foo" for bar\nWARNING:  SECRET_INLINE_NEEDLE_L1\n" for "YYYY"',
+      'ERROR:  invalid value "foo" for bar\nWARNING:  SECRET_INLINE_TRUNCATED',
+      'ERROR:  invalid value "foo" for "YYYY" extra\nWARNING:  SECRET_INLINE_QUOTED_NEEDLE\n" for "YYYY"',
+      'ERROR:  time zone "foo" not recognized extra\nWARNING:  SECRET_INLINE_TZ_NEEDLE\n" not recognized',
+      // Crafted multiline COPY with ERROR: inside must also remain redacted
+      'CONTEXT:  COPY public.users, line 4: "He said "hi"\nERROR:  SECRET_COPY_ERR_IN_MULTILINE\n"',
+      // Embedded pg_restore:/psql: headers inside unclosed multiline blocks must never unlock awaitingClose
+      "DETAIL:  Failing row contains (1, 'line1\npg_restore: warning: SECRET_UNLOCK_1\nSECRET_UNLOCK_1_L3').",
+      "DETAIL:  Failing row contains (1, 'line1\npsql:a:1: WARNING:  SECRET_UNLOCK_2\nSECRET_UNLOCK_2_L3').",
+      'DETAIL:  Key (bio)=(line1\npg_restore: warning: SECRET_UNLOCK_3\nSECRET_UNLOCK_3_L3) already exists.',
+      'CONTEXT:  COPY public.users, line 4: "line1\npg_restore: warning: SECRET_UNLOCK_4\nSECRET_UNLOCK_4_L3"',
+      'ERROR:  invalid input syntax for type integer: "line1\npg_restore: warning: SECRET_UNLOCK_5\nSECRET_UNLOCK_5_L3"',
+      'ERROR:  invalid value "line1\npg_restore: warning: SECRET_UNLOCK_6\nSECRET_UNLOCK_6_L3" for "YYYY"',
+    ];
+    for (const vector of inlineSpoofVectors) {
+      const sanitized = sanitizeStderr(vector, []);
+      expect(sanitized).not.toMatch(/SECRET_/);
+      expect(sanitized).toContain('[REDACTED]');
+    }
+
+    // Finding #2: genuine single-line Failing row with apostrophes and COPY with odd quotes must NOT swallow later diagnostics
+    const aposInput =
+      "DETAIL:  Failing row contains (1, rock 'n roll, alice@example.com).\nERROR:  KEEP_ME_APOS\npg_restore: error: KEEP_ME_APOS2";
+    const aposClean = sanitizeStderr(aposInput, []);
+    expect(aposClean).not.toContain('alice@example.com');
+    expect(aposClean).not.toContain('rock');
+    expect(aposClean).toContain('ERROR:  KEEP_ME_APOS');
+    expect(aposClean).toContain('pg_restore: error: KEEP_ME_APOS2');
+
+    const ninetiesInput = "DETAIL:  Failing row contains (1, '90s music).\nHINT:  KEEP_ME_90S";
+    const ninetiesClean = sanitizeStderr(ninetiesInput, []);
+    expect(ninetiesClean).not.toContain('music');
+    expect(ninetiesClean).toContain('HINT:  KEEP_ME_90S');
+
+    const copyOddInput =
+      'CONTEXT:  COPY public.products, line 4: "42\t12" monitor"\nERROR:  KEEP_ME_COPY_ODD\npg_restore: error: KEEP_ME_COPY_ODD2';
+    const copyOddClean = sanitizeStderr(copyOddInput, []);
+    expect(copyOddClean).not.toContain('monitor');
+    expect(copyOddClean).toContain('ERROR:  KEEP_ME_COPY_ODD');
+    expect(copyOddClean).toContain('pg_restore: error: KEEP_ME_COPY_ODD2');
+
+    // Also verify single-line odd-quote COPY followed by non-header continuation still drops raw data
+    const copyOddCont =
+      'CONTEXT:  COPY public.products, line 4: "42\t12" monitor"\ncontinued raw SECRET_COPY_CONT';
+    expect(sanitizeStderr(copyOddCont, [])).not.toContain('SECRET_COPY_CONT');
+
+    // Linear O(N) check on 50KB multi-line odd-quote COPY + inline-pattern stderr
+    const manyOddCopyLines = Array.from(
+      { length: 1000 },
+      (_, idx) =>
+        `CONTEXT:  COPY public.products, line ${idx}: "42\t12" monitor"\nERROR:  row ${idx} failed`,
+    ).join('\n');
+    expect(manyOddCopyLines.length).toBeGreaterThan(50000);
+    const startMs = performance.now();
+    const out = sanitizeStderr(manyOddCopyLines, []);
+    expect(performance.now() - startMs).toBeLessThan(50);
+    expect(out).not.toContain('monitor');
+    expect(out).toContain('ERROR:  row 999 failed');
+  });
 });
 
 describe('hardened Docker run & read-only psql execution args', () => {
@@ -592,6 +787,17 @@ describe('hardened Docker run & read-only psql execution args', () => {
     // Second -c rolls back cleanly
     const secondCIdx = args.indexOf('-c', firstCIdx + 2);
     expect(args[secondCIdx + 1]).toBe('ROLLBACK');
+
+    // Defensive 32-bit signed clamping of statement_timeout (BC-FZ-06)
+    const clampedArgs = buildReadOnlyPsqlArgs({
+      containerId: 'cid123',
+      user: 'backupcert_ro_abcd1234',
+      sql: 'SELECT 1',
+      statementTimeoutMs: 9_999_999_999,
+    });
+    expect(clampedArgs).toContain(
+      'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=2147483647',
+    );
   });
 
   it('safely quotes PostgreSQL identifiers and rejects NUL bytes', () => {
@@ -676,8 +882,70 @@ describe('TOCTOU-free FileHandle stream hashing', () => {
 
         expect(Buffer.concat(decompressed).equals(originalPayload)).toBe(true);
         expect(gzDigest).toEqual(expectedGz);
+        expect(streamer.getOutputBytes()).toBe(originalPayload.length);
       } finally {
         await gzFh.close();
+      }
+
+      // Empty-payload .sql.gz (BC-FZ-01): must report stream error and 0 output bytes
+      const emptyGzPath = path.join(tmpDir, 'empty.sql.gz');
+      await fsp.writeFile(emptyGzPath, zlib.gzipSync(Buffer.alloc(0)));
+      const emptyGzFh = await fsp.open(emptyGzPath, 'r');
+      try {
+        let capturedErr: Error | null = null;
+        const sink = new Writable({
+          write(_chunk: Buffer, _enc, cb) {
+            cb();
+          },
+        });
+        const errPromise = new Promise<void>((resolve) => {
+          void streamHandleWithSha256(emptyGzFh, sink, {
+            gzipped: true,
+            onError: (err) => {
+              capturedErr = err;
+              resolve();
+            },
+          });
+        });
+        await errPromise;
+        expect(capturedErr).not.toBeNull();
+        expect((capturedErr as Error | null)?.message).toContain('0 bytes');
+      } finally {
+        await emptyGzFh.close();
+      }
+
+      // Gzipped binary PGDMP / tar / nested gzip defense-in-depth in streamHandleWithSha256 (BC-FZ-10)
+      for (const [name, payload] of [
+        ['custom.sql.gz', zlib.gzipSync(Buffer.from('PGDMP\x01\x0e\x00' + 'x'.repeat(300), 'binary'))],
+        ['tar.sql.gz', zlib.gzipSync(Buffer.from('toc.dat\0' + 'y'.repeat(300), 'binary'))],
+        ['double.sql.gz', zlib.gzipSync(zlib.gzipSync(Buffer.from('SELECT 1;\n', 'utf8')))],
+      ] as const) {
+        const badPath = path.join(tmpDir, name);
+        await fsp.writeFile(badPath, payload);
+        const badFh = await fsp.open(badPath, 'r');
+        try {
+          const forwarded: Buffer[] = [];
+          let capturedErr: Error | null = null;
+          const sink = new Writable({
+            write(chunk: Buffer, _enc, cb) {
+              forwarded.push(Buffer.from(chunk));
+              cb();
+            },
+          });
+          await new Promise<void>((resolve) => {
+            void streamHandleWithSha256(badFh, sink, {
+              gzipped: true,
+              onError: (err) => {
+                capturedErr = err;
+                resolve();
+              },
+            });
+          });
+          expect(capturedErr).not.toBeNull();
+          expect(forwarded.length).toBe(0);
+        } finally {
+          await badFh.close();
+        }
       }
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true });

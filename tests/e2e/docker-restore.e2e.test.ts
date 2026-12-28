@@ -559,4 +559,46 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     expect((await runBin(['verify-sig', reportJsonPath, '--pubkey', pubKeyPath])).code).toBe(0);
     expect(await listManagedContainers()).toEqual([]);
   });
+
+  it('rejects 0-byte .sql and empty-payload .sql.gz backups and never emits PASS (BC-FZ-01)', async () => {
+    const emptySqlPath = path.join(workDir, 'empty.sql');
+    await fsp.writeFile(emptySqlPath, Buffer.alloc(0));
+    const emptyOutDir = path.join(workDir, 'out-empty-sql');
+    const emptySqlRes = await runBin([
+      'verify',
+      emptySqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      emptyOutDir,
+      '--json',
+    ]);
+    expect(emptySqlRes.code).toBe(2);
+    expect(emptySqlRes.stdout).not.toContain('"PASS"');
+
+    const emptyGzPath = path.join(workDir, 'empty-payload.sql.gz');
+    await fsp.writeFile(emptyGzPath, zlib.gzipSync(Buffer.alloc(0)));
+    const emptyGzOutDir = path.join(workDir, 'out-empty-sql-gz');
+    const emptyGzRes = await runBin([
+      'verify',
+      emptyGzPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      emptyGzOutDir,
+      '--json',
+    ]);
+    expect(emptyGzRes.code).toBe(1);
+    const gzEnvelope = JSON.parse(
+      await fsp.readFile(path.join(emptyGzOutDir, 'backupcert-report.json'), 'utf8'),
+    ) as SignedReportEnvelope;
+    expect(gzEnvelope.report.status).toBe('FAIL');
+    expect(gzEnvelope.report.restore.success).toBe(false);
+    expect(gzEnvelope.report.environment.containerDestroyed).toBe(true);
+    expect(await listManagedContainers()).toEqual([]);
+  });
 });

@@ -65,6 +65,8 @@ export type ParsedCommand =
 
 const VALID_FORMATS = new Set<FormatOption>(['auto', 'custom', 'tar', 'plain', 'plain-gz']);
 const SAFE_KEY_PREFIX = /^[a-zA-Z0-9._-]+$/;
+// Max timeout that fits within Node.js 32-bit signed setTimeout limit (2_147_483_647 ms).
+export const MAX_TIMEOUT_SECONDS = 2_147_483;
 
 function consumeValue(
   argv: string[],
@@ -161,13 +163,20 @@ function parseVerifyArgs(argv: string[]): VerifyOptions | HelpOptions {
   let json = false;
   let keepContainer = false;
 
+  let endOfOptions = false;
+
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i] ?? '';
-    if (token === '--help' || token === '-h') {
+    if (!endOfOptions && token === '--') {
+      endOfOptions = true;
+      continue;
+    }
+
+    if (!endOfOptions && (token === '--help' || token === '-h')) {
       return { command: 'help', topic: 'verify' };
     }
 
-    if (!token.startsWith('-')) {
+    if (endOfOptions || !token.startsWith('-')) {
       if (backupFile !== null) {
         throw new CliUsageError(`Unexpected extra positional argument "${token}"`);
       }
@@ -215,9 +224,15 @@ function parseVerifyArgs(argv: string[]): VerifyOptions | HelpOptions {
       case '--rto-target-seconds': {
         const res = consumeValue(argv, i, flag, inlineValue);
         const parsed = Number(res.value);
-        if (!Number.isFinite(parsed) || parsed <= 0) {
+        const rtoTargetMs = Math.round(parsed * 1000);
+        if (
+          !Number.isFinite(parsed) ||
+          parsed <= 0 ||
+          !Number.isSafeInteger(rtoTargetMs) ||
+          rtoTargetMs < 1
+        ) {
           throw new CliUsageError(
-            `Invalid --rto-target-seconds "${res.value}". Must be a positive number greater than 0.`,
+            `Invalid --rto-target-seconds "${res.value}". Must be a positive number resolving to at least 1 ms within safe integer bounds.`,
           );
         }
         rtoTargetSeconds = parsed;
@@ -264,8 +279,10 @@ function parseVerifyArgs(argv: string[]): VerifyOptions | HelpOptions {
           throw new CliUsageError(`Invalid --timeout "${res.value}". Must be a positive integer (seconds).`);
         }
         const parsed = Number(res.value);
-        if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-          throw new CliUsageError(`Invalid --timeout "${res.value}". Must be a positive integer (seconds).`);
+        if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_TIMEOUT_SECONDS) {
+          throw new CliUsageError(
+            `Invalid --timeout "${res.value}". Must be an integer between 1 and ${MAX_TIMEOUT_SECONDS} seconds.`,
+          );
         }
         timeoutSeconds = parsed;
         i = res.nextIndex;
@@ -316,14 +333,20 @@ function parseVerifySigArgs(argv: string[]): VerifySigOptions | HelpOptions {
   let reportPath: string | null = null;
   let pubkeyPath: string | null = null;
   let json = false;
+  let endOfOptions = false;
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i] ?? '';
-    if (token === '--help' || token === '-h') {
+    if (!endOfOptions && token === '--') {
+      endOfOptions = true;
+      continue;
+    }
+
+    if (!endOfOptions && (token === '--help' || token === '-h')) {
       return { command: 'help', topic: 'verify-sig' };
     }
 
-    if (!token.startsWith('-')) {
+    if (endOfOptions || !token.startsWith('-')) {
       if (reportPath !== null) {
         throw new CliUsageError(`Unexpected extra positional argument "${token}"`);
       }

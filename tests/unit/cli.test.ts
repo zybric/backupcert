@@ -1,11 +1,13 @@
+import { execFileSync } from 'node:child_process';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { CliUsageError, parseCliArgs } from '../../src/args.js';
+import { CliUsageError, MAX_TIMEOUT_SECONDS, parseCliArgs } from '../../src/args.js';
 import { runCli } from '../../src/cli.js';
 import { generateEd25519KeyPair } from '../../src/crypto.js';
-import { buildAndSignVerificationReport } from '../../src/verify.js';
+import { buildAndSignVerificationReport, writeOutputFileSafely } from '../../src/verify.js';
 
 function createMemoryIo() {
   const stdoutLines: string[] = [];
@@ -72,12 +74,73 @@ describe('CLI argument parsing', () => {
     }
   });
 
-  it('rejects invalid --rto-target-seconds values', () => {
-    for (const invalid of ['0', '-10', 'abc', 'Infinity', 'NaN']) {
+  it('rejects invalid --rto-target-seconds values including overflow and sub-ms underflow (BC-FZ-05)', () => {
+    for (const invalid of ['0', '-10', 'abc', 'Infinity', 'NaN', '1e308', '1e16', '1e-9', '0.0004']) {
       expect(() => parseCliArgs(['verify', 'a.sql', '--rto-target-seconds', invalid])).toThrow(
         CliUsageError,
       );
     }
+    const minValid = parseCliArgs(['verify', 'a.sql', '--rto-target-seconds', '0.001']);
+    expect(minValid.command).toBe('verify');
+    if (minValid.command === 'verify') {
+      expect(minValid.rtoTargetSeconds).toBe(0.001);
+    }
+  });
+
+  it('rejects --timeout values that overflow 32-bit setTimeout (BC-FZ-06)', () => {
+    for (const invalid of ['0', '-5', '2147484', '999999999999']) {
+      expect(() => parseCliArgs(['verify', 'a.sql', '--timeout', invalid])).toThrow(CliUsageError);
+    }
+    const maxValid = parseCliArgs(['verify', 'a.sql', '--timeout', String(MAX_TIMEOUT_SECONDS)]);
+    expect(maxValid.command).toBe('verify');
+    if (maxValid.command === 'verify') {
+      expect(maxValid.timeoutSeconds).toBe(MAX_TIMEOUT_SECONDS);
+    }
+  });
+
+  it('supports POSIX -- end-of-options separator for filenames starting with - (BC-FZ-11)', () => {
+    const verifyDash = parseCliArgs(['verify', '--', '--dbname=evil.sql']);
+    expect(verifyDash.command).toBe('verify');
+    if (verifyDash.command === 'verify') {
+      expect(verifyDash.backupFile).toBe('--dbname=evil.sql');
+    }
+
+    const verifyOptsThenDash = parseCliArgs(['verify', '--out-dir', './out', '--', '-v.dump']);
+    expect(verifyOptsThenDash.command).toBe('verify');
+    if (verifyOptsThenDash.command === 'verify') {
+      expect(verifyOptsThenDash.outDir).toBe('./out');
+      expect(verifyOptsThenDash.backupFile).toBe('-v.dump');
+    }
+
+    const verifyHelpName = parseCliArgs(['verify', '--', '--help']);
+    expect(verifyHelpName.command).toBe('verify');
+    if (verifyHelpName.command === 'verify') {
+      expect(verifyHelpName.backupFile).toBe('--help');
+    }
+
+    const verifySigDash = parseCliArgs(['verify-sig', '--', '-report.json']);
+    expect(verifySigDash.command).toBe('verify-sig');
+    if (verifySigDash.command === 'verify-sig') {
+      expect(verifySigDash.reportPath).toBe('-report.json');
+    }
+
+    const verifySigOptsThenDash = parseCliArgs([
+      'verify-sig',
+      '--pubkey',
+      'pub.pem',
+      '--json',
+      '--',
+      '--weird-report.json',
+    ]);
+    expect(verifySigOptsThenDash.command).toBe('verify-sig');
+    if (verifySigOptsThenDash.command === 'verify-sig') {
+      expect(verifySigOptsThenDash.pubkeyPath).toBe('pub.pem');
+      expect(verifySigOptsThenDash.json).toBe(true);
+      expect(verifySigOptsThenDash.reportPath).toBe('--weird-report.json');
+    }
+
+    expect(() => parseCliArgs(['verify', '--'])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['verify', '--', '-a.sql', '-b.sql'])).toThrow(CliUsageError);
   });
 
   it('rejects invalid commands, missing positionals, invalid --pg-image, and invalid keygen prefix', () => {
@@ -364,5 +427,194 @@ describe('CLI commands: keygen and verify-sig', () => {
     // Missing backup file on verify -> exit 2
     const capMissing = createMemoryIo();
     expect(await runCli(['verify', path.join(tmpDir, 'does-not-exist.dump')], capMissing.io)).toBe(2);
+
+    // BC-FZ-09: verify-sig --pubkey priv.pem must fail with exit 2
+    const privPath = path.join(tmpDir, 'priv.pem');
+    await fsp.writeFile(privPath, pair.privateKeyPem, 'utf8');
+    await fsp.writeFile(reportPath, JSON.stringify(envelope, null, 2), 'utf8');
+    const capPrivKey = createMemoryIo();
+    expect(await runCli(['verify-sig', reportPath, '--pubkey', privPath], capPrivKey.io)).toBe(2);
+    expect(capPrivKey.stderr).toContain('PRIVATE KEY');
+  });
+
+  it('rejects 0-byte backup files early and rejects empty-payload .sql.gz during verify (BC-FZ-01)', async () => {
+    const outDir = path.join(tmpDir, 'out-empty');
+
+    // 0-byte .sql, .dump, .tar, .sql.gz must fail immediately before Docker with exit 2
+    for (const fileName of ['empty.sql', 'empty.dump', 'empty.tar', 'empty.sql.gz']) {
+      const p = path.join(tmpDir, fileName);
+      await fsp.writeFile(p, Buffer.alloc(0));
+      const cap = createMemoryIo();
+      const code = await runCli(['verify', p, '--out-dir', outDir, '--json'], cap.io);
+      expect(code).toBe(2);
+      expect(cap.stderr).toContain('empty (0 bytes)');
+      expect(cap.stdout).not.toContain('"PASS"');
+    }
+
+    // Empty-payload .sql.gz (20-byte valid gzip stream decompressing to 0 bytes) with mock docker
+    // must NEVER emit PASS and must exit non-zero (exit 1, status: FAIL)
+    const emptyGzPath = path.join(tmpDir, 'empty-payload.sql.gz');
+    await fsp.writeFile(emptyGzPath, zlib.gzipSync(Buffer.alloc(0)));
+
+    const mockBinDir = path.join(tmpDir, 'mock-bin');
+    await fsp.mkdir(mockBinDir, { recursive: true });
+    const mockDockerPath = path.join(mockBinDir, 'docker');
+    await fsp.writeFile(
+      mockDockerPath,
+      [
+        '#!/bin/sh',
+        'cmd="$1"',
+        'case "$cmd" in',
+        '  info) echo "27.0.0"; exit 0 ;;',
+        '  run) echo "mock-cid-123"; exit 0 ;;',
+        '  rm) exit 0 ;;',
+        '  inspect) exit 1 ;;',
+        '  exec)',
+        '    case "$*" in',
+        '      *pg_isready*) exit 0 ;;',
+        '      *"SELECT 1"*) echo "1"; exit 0 ;;',
+        '      *"SELECT version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *ON_ERROR_STOP=1*) cat >/dev/null; exit 0 ;;',
+        '      *) exit 0 ;;',
+        '    esac',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+    try {
+      const gzOutDir = path.join(tmpDir, 'out-empty-gz');
+      const capGz = createMemoryIo();
+      const code = await runCli(['verify', emptyGzPath, '--out-dir', gzOutDir, '--json'], capGz.io);
+      expect(code).toBe(1);
+      const summary = JSON.parse(capGz.stdout) as { status: string };
+      expect(summary.status).toBe('FAIL');
+      const reportJson = JSON.parse(
+        await fsp.readFile(path.join(gzOutDir, 'backupcert-report.json'), 'utf8'),
+      ) as { report: { status: string; restore: { success: boolean; errorSummary: string | null } } };
+      expect(reportJson.report.status).toBe('FAIL');
+      expect(reportJson.report.restore.success).toBe(false);
+      expect(reportJson.report.restore.errorSummary).toContain('0 bytes');
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+
+  it('refuses to write verify report files through live or dangling symlinks in --out-dir (BC-FZ-02)', async () => {
+    const validSql = path.join(tmpDir, 'valid.sql');
+    await fsp.writeFile(validSql, 'CREATE TABLE t(id INT);\n', 'utf8');
+
+    const targets = [
+      'backupcert-report.json',
+      'backupcert-report.md',
+      'backupcert-report.html',
+      'backupcert.pub',
+    ];
+
+    for (const fileName of targets) {
+      // Live symlink test
+      const liveOutDir = path.join(tmpDir, `live-${fileName}`);
+      await fsp.mkdir(liveOutDir, { recursive: true });
+      const victimPath = path.join(tmpDir, `victim-${fileName}.txt`);
+      await fsp.writeFile(victimPath, 'UNMODIFIED_VICTIM', 'utf8');
+      await fsp.symlink(victimPath, path.join(liveOutDir, fileName));
+
+      const capLive = createMemoryIo();
+      const liveCode = await runCli(['verify', validSql, '--out-dir', liveOutDir, '--json'], capLive.io);
+      expect(liveCode).toBe(2);
+      expect(capLive.stderr).toContain('symbolic link');
+      expect(await fsp.readFile(victimPath, 'utf8')).toBe('UNMODIFIED_VICTIM');
+
+      // Dangling symlink test
+      const danglingOutDir = path.join(tmpDir, `dangling-${fileName}`);
+      await fsp.mkdir(danglingOutDir, { recursive: true });
+      const danglingTarget = path.join(tmpDir, `nonexistent-${fileName}.txt`);
+      await fsp.symlink(danglingTarget, path.join(danglingOutDir, fileName));
+
+      const capDangling = createMemoryIo();
+      const danglingCode = await runCli(
+        ['verify', validSql, '--out-dir', danglingOutDir, '--json'],
+        capDangling.io,
+      );
+      expect(danglingCode).toBe(2);
+      expect(capDangling.stderr).toContain('symbolic link');
+      await expect(fsp.lstat(danglingTarget)).rejects.toThrow();
+
+      // Direct writeOutputFileSafely check (post-restore TOCTOU protection)
+      await expect(
+        writeOutputFileSafely(path.join(liveOutDir, fileName), 'OVERWRITE', 0o644, fileName),
+      ).rejects.toThrow('symbolic link');
+      expect(await fsp.readFile(victimPath, 'utf8')).toBe('UNMODIFIED_VICTIM');
+    }
+  });
+
+  it('rejects FIFO named pipes and symlinks to FIFOs immediately across verify, verify --key, verify-sig, and verify-sig --pubkey (BC-FZ-07)', async () => {
+    const fifoPath = path.join(tmpDir, 'test.fifo');
+    const fifoLinkPath = path.join(tmpDir, 'link-to.fifo');
+    execFileSync('mkfifo', [fifoPath]);
+    await fsp.symlink(fifoPath, fifoLinkPath);
+
+    const validSql = path.join(tmpDir, 'valid.sql');
+    await fsp.writeFile(validSql, 'CREATE TABLE t(id INT);\n', 'utf8');
+
+    const pair = generateEd25519KeyPair();
+    const reportPath = path.join(tmpDir, 'valid-report.json');
+    const envelope = buildAndSignVerificationReport({
+      label: 'fifo-test',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'valid.sql',
+        sizeBytes: 24,
+        sha256: 'a'.repeat(64),
+        detectedFormat: 'plain',
+        formatUsed: 'plain',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 100,
+        restoreDurationMs: 50,
+        verificationDurationMs: 20,
+        rtoMs: 170,
+        rtoTargetSeconds: null,
+      },
+      restore: { success: true, exitCode: 0, errorSummary: null },
+      tables: [],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+    await fsp.writeFile(reportPath, JSON.stringify(envelope, null, 2), 'utf8');
+
+    for (const target of [fifoPath, fifoLinkPath]) {
+      const invocations: string[][] = [
+        ['verify', target, '--timeout', '1', '--out-dir', path.join(tmpDir, 'out-fifo')],
+        ['verify', validSql, '--key', target, '--timeout', '1', '--out-dir', path.join(tmpDir, 'out-fifo-key')],
+        ['verify-sig', target],
+        ['verify-sig', reportPath, '--pubkey', target],
+      ];
+
+      for (const argv of invocations) {
+        const cap = createMemoryIo();
+        const start = performance.now();
+        const code = await runCli(argv, cap.io);
+        const elapsedMs = performance.now() - start;
+
+        expect(code).toBe(2);
+        expect(elapsedMs).toBeLessThan(500);
+        expect(cap.stderr).toContain('not a regular file');
+      }
+    }
   });
 });

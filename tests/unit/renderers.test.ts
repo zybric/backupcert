@@ -214,4 +214,51 @@ describe('report renderers', () => {
     );
     expect(md).not.toContain('<img ');
   });
+
+  it('safely handles Object.prototype keys in --frameworks without crashing (BC-FZ-04)', () => {
+    const pair = generateEd25519KeyPair();
+    const protoFrameworks = ['constructor', 'toString', 'valueOf', '__proto__', 'hasOwnProperty'];
+    const envelope = buildAndSignVerificationReport({
+      drillId: '55555555-6666-7777-8888-999999999999',
+      timestampUtc: '2026-12-28T10:00:00.000Z',
+      label: 'proto-key-test',
+      frameworks: protoFrameworks,
+      backup: {
+        fileName: 'nightly.dump',
+        sizeBytes: 1024,
+        sha256: 'a'.repeat(64),
+        detectedFormat: 'custom',
+        formatUsed: 'custom',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 500,
+        restoreDurationMs: 200,
+        verificationDurationMs: 50,
+        rtoMs: 750,
+        rtoTargetSeconds: null,
+      },
+      restore: { success: true, exitCode: 0, errorSummary: null },
+      tables: [],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+
+    const md = renderMarkdownReport(envelope);
+    const html = renderHtmlReport(envelope);
+
+    for (const fw of protoFrameworks) {
+      expect(md).toContain(`| \`${fw}\` | Custom compliance control mapping |`);
+      expect(html).toContain(`<span class="chip">${fw}</span>`);
+    }
+  });
 });

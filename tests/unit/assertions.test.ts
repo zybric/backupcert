@@ -116,6 +116,38 @@ describe('parseSqlAssertion & evaluateSqlStdout', () => {
     expect(evaluateSqlStdout(spec, '\n').passed).toBe(false);
     expect(evaluateSqlStdout(spec, '').passed).toBe(false);
   });
+
+  it('handles leading-NULL multi-row, scientific zero, NaN/Infinity, and arbitrary-precision numeric (BC-FZ-08)', () => {
+    const spec = parseSqlAssertion('check=SELECT 1');
+
+    // 1. Leading NULL / empty first row must evaluate row 1 as falsy (never fall through to row 2)
+    expect(evaluateSqlStdout(spec, '\n1\n').passed).toBe(false);
+    expect(evaluateSqlStdout(spec, '\r\n1\r\n').passed).toBe(false);
+    expect(evaluateSqlStdout(spec, '\tsecond_col\n1\n').passed).toBe(false);
+    expect(evaluateSqlStdout(spec, '   \n1\n').passed).toBe(false);
+
+    // 2. Scientific notation zeros must fail
+    for (const sciZero of ['0e0\n', '0.0E+5\n', '-0e0\n', '+0.000e-12\n', '0e1000\n', '-0.0\n']) {
+      expect(evaluateSqlStdout(spec, sciZero).passed).toBe(false);
+    }
+
+    // 3. NaN and non-finite IEEE float literals must fail
+    for (const nonFinite of ['NaN\n', 'nan\n', '+NaN\n', '-NaN\n', 'Infinity\n', '-Infinity\n', '+Infinity\n']) {
+      expect(evaluateSqlStdout(spec, nonFinite).passed).toBe(false);
+    }
+
+    // 4. Arbitrary-precision non-zero PostgreSQL numeric values must pass without IEEE-754 overflow/underflow
+    const hugePositive = `1${'0'.repeat(309)}\n`;
+    const hugeNegative = `-1${'0'.repeat(309)}\n`;
+    const tinySci = '1e-500\n';
+    const highPrecisionDecimal = '0.0000000000000000000000000000000001\n';
+    expect(evaluateSqlStdout(spec, hugePositive).passed).toBe(true);
+    expect(evaluateSqlStdout(spec, hugeNegative).passed).toBe(true);
+    expect(evaluateSqlStdout(spec, tinySci).passed).toBe(true);
+    expect(evaluateSqlStdout(spec, highPrecisionDecimal).passed).toBe(true);
+    expect(evaluateSqlStdout(spec, '1e309\n').passed).toBe(true);
+    expect(evaluateSqlStdout(spec, '-42.5\n').passed).toBe(true);
+  });
 });
 
 describe('RTO target threshold (--rto-target-seconds)', () => {
@@ -124,6 +156,8 @@ describe('RTO target threshold (--rto-target-seconds)', () => {
     expect(evaluateRtoTarget(2500, 5)).toEqual({ rtoTargetMs: 5000, rtoWithinTarget: true });
     expect(evaluateRtoTarget(5000, 5)).toEqual({ rtoTargetMs: 5000, rtoWithinTarget: true });
     expect(evaluateRtoTarget(5001, 5)).toEqual({ rtoTargetMs: 5000, rtoWithinTarget: false });
+    expect(() => evaluateRtoTarget(1000, 1e308)).toThrow(AssertionValidationError);
+    expect(() => evaluateRtoTarget(1000, 1e-9)).toThrow(AssertionValidationError);
   });
 
   it('marks signed report PASS when measured RTO is within target and FAIL when exceeded', () => {

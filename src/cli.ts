@@ -18,10 +18,12 @@ import {
   KeyError,
   loadPublicKey,
   parseJsonNoDuplicateKeys,
+  readRegularFileUtf8,
   ReportFormatError,
   verifySignedReport,
 } from './crypto.js';
 import { DockerUnavailableError } from './docker.js';
+import { UnsupportedBackupFormatError } from './format.js';
 import { TOOL_NAME, TOOL_VERSION, VerifySigResult } from './types.js';
 import { runVerifyWorkflow } from './verify.js';
 
@@ -128,7 +130,7 @@ async function handleKeygen(options: KeygenOptions, io: CliIo): Promise<number> 
 async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<number> {
   let rawJson: string;
   try {
-    rawJson = await fsp.readFile(path.resolve(options.reportPath), 'utf8');
+    rawJson = await readRegularFileUtf8(path.resolve(options.reportPath));
   } catch (err) {
     io.stderr(`Error: Failed to read report file "${options.reportPath}": ${(err as Error).message}`);
     return 2;
@@ -276,7 +278,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       err instanceof AssertionValidationError ||
       err instanceof DockerUnavailableError ||
       err instanceof KeyError ||
-      err instanceof ReportFormatError
+      err instanceof ReportFormatError ||
+      err instanceof UnsupportedBackupFormatError
     ) {
       io.stderr(`Error: ${err.message}`);
       return 2;

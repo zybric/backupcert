@@ -1,9 +1,14 @@
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   canonicalizeJson,
   computePublicKeyFingerprint,
   DuplicateJsonKeyError,
   generateEd25519KeyPair,
+  KeyError,
+  loadPublicKey,
   parseJsonNoDuplicateKeys,
   ReportFormatError,
   signReport,
@@ -200,6 +205,59 @@ describe('Ed25519 signing and verification', () => {
     const extraSigRes = verifySignedReport(extraSig, pair.publicKeyPem);
     expect(extraSigRes.valid).toBe(false);
     expect(extraSigRes.errors.some((e) => e.includes('Unexpected property "note" in signature block'))).toBe(true);
+  });
+
+  it('rejects private key PEMs in loadPublicKey, pinned pubkey, and embedded signature.publicKeyPem, and rejects whitespace-tampered valueBase64 (BC-FZ-09)', async () => {
+    const pair = generateEd25519KeyPair();
+    const report = makeSampleReport(pair.publicKeyFingerprintSha256);
+    const envelope = signReport(report, pair.privateKey, 'provided');
+
+    // (a) loadPublicKey must reject private key PEM files
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-crypto-'));
+    try {
+      const privPath = path.join(tmpDir, 'priv.pem');
+      const combinedPath = path.join(tmpDir, 'combined.pem');
+      await fsp.writeFile(privPath, pair.privateKeyPem, 'utf8');
+      await fsp.writeFile(combinedPath, `${pair.publicKeyPem}\n${pair.privateKeyPem}`, 'utf8');
+
+      await expect(loadPublicKey(privPath)).rejects.toThrow(KeyError);
+      await expect(loadPublicKey(combinedPath)).rejects.toThrow(KeyError);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+
+    // Passing a private key PEM directly as pinnedPublicKeyPem must throw KeyError
+    expect(() => verifySignedReport(envelope, pair.privateKeyPem)).toThrow(KeyError);
+    expect(() => computePublicKeyFingerprint(pair.privateKeyPem)).toThrow(KeyError);
+
+    // (b) Placing a private key PEM inside signature.publicKeyPem must fail verification
+    const embeddedPriv = structuredClone(envelope);
+    embeddedPriv.signature.publicKeyPem = pair.privateKeyPem;
+    const embeddedPrivRes = verifySignedReport(embeddedPriv, pair.publicKeyPem);
+    expect(embeddedPrivRes.valid).toBe(false);
+    expect(embeddedPrivRes.errors.some((e) => e.includes('PRIVATE KEY'))).toBe(true);
+
+    const embeddedPrivUnpinned = verifySignedReport(embeddedPriv);
+    expect(embeddedPrivUnpinned.valid).toBe(false);
+    expect(embeddedPrivUnpinned.errors.some((e) => e.includes('PRIVATE KEY'))).toBe(true);
+
+    // (c) Whitespace-mutated signature.valueBase64 (spaces, tabs, newlines) must fail verification
+    const validSig = envelope.signature.valueBase64;
+    const whitespaceVariants = [
+      ` ${validSig}`,
+      `${validSig} `,
+      `${validSig.slice(0, 20)} ${validSig.slice(20)}`,
+      `${validSig.slice(0, 20)}\t${validSig.slice(20)}`,
+      `${validSig.slice(0, 20)}\n${validSig.slice(20)}`,
+      `${validSig.slice(0, 20)}\r\n${validSig.slice(20)}`,
+    ];
+    for (const mutatedSig of whitespaceVariants) {
+      const mutated = structuredClone(envelope);
+      mutated.signature.valueBase64 = mutatedSig;
+      const res = verifySignedReport(mutated, pair.publicKeyPem);
+      expect(res.valid).toBe(false);
+      expect(res.errors.some((e) => e.includes('Invalid Ed25519 signature encoding or length'))).toBe(true);
+    }
   });
 });
 
