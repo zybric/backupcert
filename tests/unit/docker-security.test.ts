@@ -659,6 +659,62 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     sanitizeStderr(`Command was: SELECT $${'a'.repeat(50000)}`, []);
     expect(performance.now() - startMs).toBeLessThan(50);
   });
+
+  it('blocks Round 3 inline-pattern needle-spoof escapes and preserves diagnostics after unquoted apostrophes and odd-quote COPY rows without O(N^2) slowdown', () => {
+    // Finding #1: inline-pattern spoofed suffix needles on line 1 must still lock awaitingClose
+    const inlineSpoofVectors = [
+      'ERROR:  invalid value "foo" for bar\nWARNING:  SECRET_INLINE_NEEDLE_L1\n" for "YYYY"',
+      'ERROR:  invalid value "foo" for bar\nWARNING:  SECRET_INLINE_TRUNCATED',
+      'ERROR:  invalid value "foo" for "YYYY" extra\nWARNING:  SECRET_INLINE_QUOTED_NEEDLE\n" for "YYYY"',
+      'ERROR:  time zone "foo" not recognized extra\nWARNING:  SECRET_INLINE_TZ_NEEDLE\n" not recognized',
+      // Crafted multiline COPY with ERROR: inside must also remain redacted
+      'CONTEXT:  COPY public.users, line 4: "He said "hi"\nERROR:  SECRET_COPY_ERR_IN_MULTILINE\n"',
+    ];
+    for (const vector of inlineSpoofVectors) {
+      const sanitized = sanitizeStderr(vector, []);
+      expect(sanitized).not.toMatch(/SECRET_/);
+      expect(sanitized).toContain('[REDACTED]');
+    }
+
+    // Finding #2: genuine single-line Failing row with apostrophes and COPY with odd quotes must NOT swallow later diagnostics
+    const aposInput =
+      "DETAIL:  Failing row contains (1, rock 'n roll, alice@example.com).\nERROR:  KEEP_ME_APOS\npg_restore: error: KEEP_ME_APOS2";
+    const aposClean = sanitizeStderr(aposInput, []);
+    expect(aposClean).not.toContain('alice@example.com');
+    expect(aposClean).not.toContain('rock');
+    expect(aposClean).toContain('ERROR:  KEEP_ME_APOS');
+    expect(aposClean).toContain('pg_restore: error: KEEP_ME_APOS2');
+
+    const ninetiesInput = "DETAIL:  Failing row contains (1, '90s music).\nHINT:  KEEP_ME_90S";
+    const ninetiesClean = sanitizeStderr(ninetiesInput, []);
+    expect(ninetiesClean).not.toContain('music');
+    expect(ninetiesClean).toContain('HINT:  KEEP_ME_90S');
+
+    const copyOddInput =
+      'CONTEXT:  COPY public.products, line 4: "42\t12" monitor"\nERROR:  KEEP_ME_COPY_ODD\npg_restore: error: KEEP_ME_COPY_ODD2';
+    const copyOddClean = sanitizeStderr(copyOddInput, []);
+    expect(copyOddClean).not.toContain('monitor');
+    expect(copyOddClean).toContain('ERROR:  KEEP_ME_COPY_ODD');
+    expect(copyOddClean).toContain('pg_restore: error: KEEP_ME_COPY_ODD2');
+
+    // Also verify single-line odd-quote COPY followed by non-header continuation still drops raw data
+    const copyOddCont =
+      'CONTEXT:  COPY public.products, line 4: "42\t12" monitor"\ncontinued raw SECRET_COPY_CONT';
+    expect(sanitizeStderr(copyOddCont, [])).not.toContain('SECRET_COPY_CONT');
+
+    // Linear O(N) check on 50KB multi-line odd-quote COPY + inline-pattern stderr
+    const manyOddCopyLines = Array.from(
+      { length: 1000 },
+      (_, idx) =>
+        `CONTEXT:  COPY public.products, line ${idx}: "42\t12" monitor"\nERROR:  row ${idx} failed`,
+    ).join('\n');
+    expect(manyOddCopyLines.length).toBeGreaterThan(50000);
+    const startMs = performance.now();
+    const out = sanitizeStderr(manyOddCopyLines, []);
+    expect(performance.now() - startMs).toBeLessThan(50);
+    expect(out).not.toContain('monitor');
+    expect(out).toContain('ERROR:  row 999 failed');
+  });
 });
 
 describe('hardened Docker run & read-only psql execution args', () => {
