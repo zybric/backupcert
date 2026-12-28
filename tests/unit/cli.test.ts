@@ -80,13 +80,30 @@ describe('CLI argument parsing', () => {
     }
   });
 
-  it('rejects invalid commands, missing positionals, and invalid keygen prefix', () => {
+  it('rejects invalid commands, missing positionals, invalid --pg-image, and invalid keygen prefix', () => {
     expect(() => parseCliArgs(['unknown-cmd'])).toThrow(CliUsageError);
     expect(() => parseCliArgs(['verify'])).toThrow(CliUsageError);
     expect(() => parseCliArgs(['verify-sig'])).toThrow(CliUsageError);
     expect(() => parseCliArgs(['keygen', '--name', '../escape'])).toThrow(CliUsageError);
     expect(() => parseCliArgs(['verify', 'a.sql', '--format', 'invalid'])).toThrow(CliUsageError);
     expect(() => parseCliArgs(['verify', 'a.sql', '--timeout', '0'])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=-v'])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=--privileged'])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16 --privileged'])).toThrow(
+      CliUsageError,
+    );
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16\x07alpine'])).toThrow(
+      CliUsageError,
+    );
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16\x7falpine'])).toThrow(
+      CliUsageError,
+    );
+
+    const defaults = parseCliArgs(['verify', 'a.sql']);
+    expect(defaults.command).toBe('verify');
+    if (defaults.command === 'verify') {
+      expect(defaults.frameworks).toEqual(['SOC2-A1.3', 'ISO27001-8.13', 'DORA-Art12']);
+    }
   });
 });
 
@@ -117,10 +134,152 @@ describe('CLI commands: keygen and verify-sig', () => {
     const code2 = await runCli(['keygen', '--out-dir', tmpDir, '--name', 'audit'], cap2.io);
     expect(code2).toBe(2);
 
-    // Overwrites when --force is set
+    // Overwrites atomically when --force is set, tightening permissions from 0644 -> 0600 without temp leftovers
+    const privPath = path.join(tmpDir, 'audit.key');
+    await fsp.chmod(privPath, 0o644);
+    const oldIno = (await fsp.lstat(privPath)).ino;
     const cap3 = createMemoryIo();
     const code3 = await runCli(['keygen', '--out-dir', tmpDir, '--name', 'audit', '--force'], cap3.io);
     expect(code3).toBe(0);
+    const newStat = await fsp.lstat(privPath);
+    expect(newStat.mode & 0o777).toBe(0o600);
+    expect(newStat.ino).not.toBe(oldIno);
+    const remainingFiles = await fsp.readdir(tmpDir);
+    expect(remainingFiles.sort()).toEqual(['audit.key', 'audit.pub']);
+  });
+
+  it('refuses to write through symlinks in keygen with or without --force', async () => {
+    const victimPath = path.join(tmpDir, 'victim.txt');
+    await fsp.writeFile(victimPath, 'DO_NOT_OVERWRITE', 'utf8');
+
+    const keyLink = path.join(tmpDir, 'symkey.key');
+    await fsp.symlink(victimPath, keyLink);
+
+    // Without --force
+    const cap1 = createMemoryIo();
+    expect(await runCli(['keygen', '--out-dir', tmpDir, '--name', 'symkey'], cap1.io)).toBe(2);
+    expect(cap1.stderr).toContain('symbolic link');
+    expect(await fsp.readFile(victimPath, 'utf8')).toBe('DO_NOT_OVERWRITE');
+
+    // With --force (must still refuse!)
+    const cap2 = createMemoryIo();
+    expect(await runCli(['keygen', '--out-dir', tmpDir, '--name', 'symkey', '--force'], cap2.io)).toBe(2);
+    expect(cap2.stderr).toContain('symbolic link');
+    expect(await fsp.readFile(victimPath, 'utf8')).toBe('DO_NOT_OVERWRITE');
+
+    // Dangling symlink on .pub must also be refused with --force, leaving no .key file behind
+    const pubLink = path.join(tmpDir, 'sympub.pub');
+    await fsp.symlink(path.join(tmpDir, 'nonexistent-target'), pubLink);
+    const cap3 = createMemoryIo();
+    expect(await runCli(['keygen', '--out-dir', tmpDir, '--name', 'sympub', '--force'], cap3.io)).toBe(2);
+    expect(cap3.stderr).toContain('symbolic link');
+    await expect(fsp.lstat(path.join(tmpDir, 'sympub.key'))).rejects.toThrow();
+  });
+
+  it('rejects BC-CLI-05 duplicate JSON keys (plain & unicode-escaped), tampered schemaVersion, and extra envelope/signature keys in verify-sig', async () => {
+    const pair = generateEd25519KeyPair();
+    const pubPath = path.join(tmpDir, 'trusted.pub');
+    await fsp.writeFile(pubPath, pair.publicKeyPem, 'utf8');
+
+    const failEnvelope = buildAndSignVerificationReport({
+      label: 'fail-drill',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'broken.sql',
+        sizeBytes: 128,
+        sha256: 'e'.repeat(64),
+        detectedFormat: 'plain',
+        formatUsed: 'plain',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 500,
+        restoreDurationMs: 200,
+        verificationDurationMs: 100,
+        rtoMs: 800,
+        rtoTargetSeconds: 10,
+      },
+      restore: { success: false, exitCode: 3, errorSummary: 'ERROR: restore failed' },
+      tables: [],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+
+    const validJson = JSON.stringify(failEnvelope, null, 2);
+
+    // PoC 1: Insert duplicate "status": "PASS" before "status": "FAIL"
+    const dupKeyJson = validJson.replace(
+      '"status": "FAIL",',
+      '"status": "PASS",\n    "status": "FAIL",',
+    );
+    const dupKeyPath = path.join(tmpDir, 'dup-key.json');
+    await fsp.writeFile(dupKeyPath, dupKeyJson, 'utf8');
+
+    const capDup = createMemoryIo();
+    expect(await runCli(['verify-sig', dupKeyPath, '--pubkey', pubPath], capDup.io)).toBe(1);
+    expect(capDup.stderr).toContain('Duplicate JSON object key');
+
+    const capDupJson = createMemoryIo();
+    expect(await runCli(['verify-sig', dupKeyPath, '--pubkey', pubPath, '--json'], capDupJson.io)).toBe(1);
+    const dupResult = JSON.parse(capDupJson.stdout) as { valid: boolean; errors: string[] };
+    expect(dupResult.valid).toBe(false);
+    expect(dupResult.errors[0]).toContain('Duplicate JSON object key');
+
+    // PoC 2: Unicode-escaped duplicate "\u0073tatus": "PASS" before "status": "FAIL"
+    const unicodeDupJson = validJson.replace(
+      '"status": "FAIL",',
+      '"\\u0073tatus": "PASS",\n    "status": "FAIL",',
+    );
+    const unicodeDupPath = path.join(tmpDir, 'unicode-dup.json');
+    await fsp.writeFile(unicodeDupPath, unicodeDupJson, 'utf8');
+
+    const capUniDup = createMemoryIo();
+    expect(await runCli(['verify-sig', unicodeDupPath, '--pubkey', pubPath], capUniDup.io)).toBe(1);
+    expect(capUniDup.stderr).toContain('Duplicate JSON object key');
+
+    // PoC 3: Tampered schemaVersion
+    const badSchemaPath = path.join(tmpDir, 'bad-schema.json');
+    await fsp.writeFile(
+      badSchemaPath,
+      JSON.stringify({ ...structuredClone(failEnvelope), schemaVersion: '9.9.9' }, null, 2),
+      'utf8',
+    );
+    const capSchema = createMemoryIo();
+    expect(await runCli(['verify-sig', badSchemaPath, '--pubkey', pubPath], capSchema.io)).toBe(1);
+    expect(capSchema.stderr).toContain('Unsupported schemaVersion');
+
+    // PoC 4: Extra envelope key
+    const extraEnvPath = path.join(tmpDir, 'extra-env.json');
+    await fsp.writeFile(
+      extraEnvPath,
+      JSON.stringify({ ...structuredClone(failEnvelope), status: 'PASS' }, null, 2),
+      'utf8',
+    );
+    const capExtraEnv = createMemoryIo();
+    expect(await runCli(['verify-sig', extraEnvPath, '--pubkey', pubPath], capExtraEnv.io)).toBe(1);
+    expect(capExtraEnv.stderr).toContain('Unexpected property "status" in report envelope');
+
+    // PoC 5: Extra signature key
+    const extraSigObj = structuredClone(failEnvelope) as unknown as {
+      schemaVersion: string;
+      report: unknown;
+      signature: Record<string, unknown>;
+    };
+    extraSigObj.signature.extraField = 'injected';
+    const extraSigPath = path.join(tmpDir, 'extra-sig.json');
+    await fsp.writeFile(extraSigPath, JSON.stringify(extraSigObj, null, 2), 'utf8');
+    const capExtraSig = createMemoryIo();
+    expect(await runCli(['verify-sig', extraSigPath, '--pubkey', pubPath], capExtraSig.io)).toBe(1);
+    expect(capExtraSig.stderr).toContain('Unexpected property "extraField" in signature block');
   });
 
   it('verifies valid, tampered, mismatched-key, and malformed reports via verify-sig', async () => {

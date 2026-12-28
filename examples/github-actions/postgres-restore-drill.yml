@@ -20,12 +20,16 @@ jobs:
     name: Zero-Egress PostgreSQL Restore Drill
     runs-on: ubuntu-latest
 
+    env:
+      # Pin BackupCert to an audited commit SHA or release tag before running in production CI
+      BACKUPCERT_REF: cf612812a3ef282b3efc3d30cb428c8566554917
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
 
@@ -46,21 +50,21 @@ jobs:
 
       - name: Run BackupCert restore verification drill
         run: |
-          npx --yes github:zybric/backupcert verify ./latest.dump \
+          npx --yes "github:zybric/backupcert#${BACKUPCERT_REF}" verify ./latest.dump \
             --pg-image postgres:16-alpine \
             --label prod-primary \
             --assert-rows "public.users>=100" \
             --assert-rows "public.orders>=1" \
             --assert-sql "recent_activity=SELECT count(*) > 0 FROM public.orders" \
             --rto-target-seconds 300 \
-            --frameworks "SOC2-A1.2,ISO27001-8.13,DORA-Art12" \
+            --frameworks "SOC2-A1.3,ISO27001-8.13,DORA-Art12" \
             --key ./backupcert.key \
             --out-dir ./backupcert-evidence
 
       - name: Verify cryptographic signature offline
         if: always()
         run: |
-          npx --yes github:zybric/backupcert verify-sig ./backupcert-evidence/backupcert-report.json \
+          npx --yes "github:zybric/backupcert#${BACKUPCERT_REF}" verify-sig ./backupcert-evidence/backupcert-report.json \
             --pubkey ./backupcert.pub
 
       - name: Remove private key from runner disk
@@ -69,7 +73,7 @@ jobs:
 
       - name: Upload signed compliance evidence bundle
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: backupcert-restore-evidence-${{ github.run_id }}
           retention-days: 90

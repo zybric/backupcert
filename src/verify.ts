@@ -7,7 +7,6 @@ import { evaluateRowAssertion, evaluateRtoTarget } from './assertions.js';
 import {
   generateEd25519KeyPair,
   loadPrivateKey,
-  sha256File,
   signReport,
 } from './crypto.js';
 import {
@@ -25,7 +24,7 @@ import {
   startEphemeralPostgres,
   waitForPostgresReady,
 } from './docker.js';
-import { resolveBackupFormat } from './format.js';
+import { resolveBackupFormatFromHandle } from './format.js';
 import { renderHtmlReport, renderMarkdownReport } from './renderers.js';
 import {
   AssertionResult,
@@ -230,194 +229,213 @@ export interface VerifyWorkflowResult {
 export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyWorkflowResult> {
   const backupAbsPath = path.resolve(options.backupFile);
 
-  // 1. Compute local SHA-256 & byte size
-  const { sha256, sizeBytes } = await sha256File(backupAbsPath);
+  // 1. Open backup file ONCE and hold the FileHandle across format detection and
+  // streaming restore so the SHA-256 digest is computed over the exact bytes restored
+  // (closing the sha256File -> restoreBackupIntoContainer TOCTOU window).
+  const backupFh = await fsp.open(backupAbsPath, 'r');
 
-  // 2. Detect / resolve backup format
-  const { detectedFormat, formatUsed } = await resolveBackupFormat(backupAbsPath, options.format);
+  try {
+    const backupStats = await backupFh.stat();
+    if (!backupStats.isFile()) {
+      throw new Error(`Path is not a regular file: ${backupAbsPath}`);
+    }
 
-  // 3. Prepare Ed25519 signing key before launching Docker
-  let privateKey: crypto.KeyObject;
-  let publicKeyPem: string;
-  let publicKeyFingerprintSha256: string;
-  let keyMode: SigningKeyMode;
+    // 2. Detect / resolve backup format from the same opened FileHandle
+    const { detectedFormat, formatUsed } = await resolveBackupFormatFromHandle(
+      backupFh,
+      backupAbsPath,
+      options.format,
+    );
 
-  if (options.keyPath) {
-    const loaded = await loadPrivateKey(options.keyPath);
-    privateKey = loaded.privateKey;
-    publicKeyPem = loaded.publicKeyPem;
-    publicKeyFingerprintSha256 = loaded.publicKeyFingerprintSha256;
-    keyMode = 'provided';
-  } else {
-    const ephemeral = generateEd25519KeyPair();
-    privateKey = ephemeral.privateKey;
-    publicKeyPem = ephemeral.publicKeyPem;
-    publicKeyFingerprintSha256 = ephemeral.publicKeyFingerprintSha256;
-    keyMode = 'ephemeral';
-  }
+    // 3. Prepare Ed25519 signing key before launching Docker
+    let privateKey: crypto.KeyObject;
+    let publicKeyPem: string;
+    let publicKeyFingerprintSha256: string;
+    let keyMode: SigningKeyMode;
 
-  // 4. Check Docker daemon availability
-  await checkDockerAvailable();
+    if (options.keyPath) {
+      const loaded = await loadPrivateKey(options.keyPath);
+      privateKey = loaded.privateKey;
+      publicKeyPem = loaded.publicKeyPem;
+      publicKeyFingerprintSha256 = loaded.publicKeyFingerprintSha256;
+      keyMode = 'provided';
+    } else {
+      const ephemeral = generateEd25519KeyPair();
+      privateKey = ephemeral.privateKey;
+      publicKeyPem = ephemeral.publicKeyPem;
+      publicKeyFingerprintSha256 = ephemeral.publicKeyFingerprintSha256;
+      keyMode = 'ephemeral';
+    }
 
-  // 5. Ensure output directory exists
-  const outDirAbs = path.resolve(options.outDir);
-  await fsp.mkdir(outDirAbs, { recursive: true });
+    // 4. Check Docker daemon availability
+    await checkDockerAvailable();
 
-  const totalTimeoutMs = options.timeoutSeconds * 1000;
-  const rtoStart = performance.now();
-  const deadlineMs = rtoStart + totalTimeoutMs;
+    // 5. Ensure output directory exists
+    const outDirAbs = path.resolve(options.outDir);
+    await fsp.mkdir(outDirAbs, { recursive: true });
 
-  const { result: drillData, containerDestroyed } = await withEphemeralContainer(
-    options.keepContainer,
-    {
-      generateName: generateContainerName,
-      startContainer: (containerName) =>
-        startEphemeralPostgres(
-          options.pgImage,
-          options.keepContainer,
+    const totalTimeoutMs = options.timeoutSeconds * 1000;
+    const rtoStart = performance.now();
+    const deadlineMs = rtoStart + totalTimeoutMs;
+
+    const { result: drillData, containerDestroyed } = await withEphemeralContainer(
+      options.keepContainer,
+      {
+        generateName: generateContainerName,
+        startContainer: (containerName) =>
+          startEphemeralPostgres(
+            options.pgImage,
+            options.keepContainer,
+            remainingTimeoutMs(deadlineMs),
+            containerName,
+          ),
+        destroyAsync: destroyContainer,
+        destroySync: destroyContainerSync,
+      },
+      async (container) => {
+        const bootStart = performance.now();
+        await waitForPostgresReady(container, deadlineMs);
+        const bootDurationMs = Math.max(1, Math.round(performance.now() - bootStart));
+
+        const restoreStart = performance.now();
+        const restoreResult = await restoreBackupIntoContainer(
+          container,
+          backupFh,
+          formatUsed,
           remainingTimeoutMs(deadlineMs),
-          containerName,
-        ),
-      destroyAsync: destroyContainer,
-      destroySync: destroyContainerSync,
-    },
-    async (container) => {
-      const bootStart = performance.now();
-      await waitForPostgresReady(container, deadlineMs);
-      const bootDurationMs = Math.max(1, Math.round(performance.now() - bootStart));
+        );
+        const restoreDurationMs = Math.max(1, Math.round(performance.now() - restoreStart));
 
-      const restoreStart = performance.now();
-      const restoreResult = await restoreBackupIntoContainer(
-        container,
-        backupAbsPath,
-        formatUsed,
-        remainingTimeoutMs(deadlineMs),
-      );
-      const restoreDurationMs = Math.max(1, Math.round(performance.now() - restoreStart));
+        const verifyStart = performance.now();
+        const postgresVersion = await queryPostgresVersion(
+          container,
+          remainingTimeoutMs(deadlineMs),
+        );
 
-      const verifyStart = performance.now();
-      const postgresVersion = await queryPostgresVersion(
-        container,
-        remainingTimeoutMs(deadlineMs),
-      );
+        let tables: TableInventoryEntry[] = [];
+        const assertionResults: AssertionResult[] = [];
 
-      let tables: TableInventoryEntry[] = [];
-      const assertionResults: AssertionResult[] = [];
+        if (restoreResult.success) {
+          tables = await inspectRestoredInventory(container, deadlineMs);
 
-      if (restoreResult.success) {
-        tables = await inspectRestoredInventory(container, deadlineMs);
+          for (const rowSpec of options.rowAssertions) {
+            assertionResults.push(evaluateRowAssertion(rowSpec, tables));
+          }
 
-        for (const rowSpec of options.rowAssertions) {
-          assertionResults.push(evaluateRowAssertion(rowSpec, tables));
-        }
-
-        if (options.sqlAssertions.length > 0) {
-          await setupReadOnlyAssertionRole(container, remainingTimeoutMs(deadlineMs));
+          if (options.sqlAssertions.length > 0) {
+            await setupReadOnlyAssertionRole(container, remainingTimeoutMs(deadlineMs));
+            for (const sqlSpec of options.sqlAssertions) {
+              const sqlRes = await runReadOnlySqlAssertion(
+                container,
+                sqlSpec,
+                remainingTimeoutMs(deadlineMs),
+              );
+              assertionResults.push(sqlRes);
+            }
+          }
+        } else {
+          for (const rowSpec of options.rowAssertions) {
+            assertionResults.push({
+              type: 'rows',
+              name: `${rowSpec.schema}.${rowSpec.table}${rowSpec.operator}${rowSpec.expectedCount}`,
+              passed: false,
+              expected: `${rowSpec.operator} ${rowSpec.expectedCount}`,
+              actual: null,
+              detail: 'Skipped because database restore failed',
+            });
+          }
           for (const sqlSpec of options.sqlAssertions) {
-            const sqlRes = await runReadOnlySqlAssertion(
-              container,
-              sqlSpec,
-              remainingTimeoutMs(deadlineMs),
-            );
-            assertionResults.push(sqlRes);
+            assertionResults.push({
+              type: 'sql',
+              name: sqlSpec.name,
+              passed: false,
+              expected: 'truthy or non-zero first column',
+              actual: null,
+              detail: 'Skipped because database restore failed',
+            });
           }
         }
-      } else {
-        for (const rowSpec of options.rowAssertions) {
-          assertionResults.push({
-            type: 'rows',
-            name: `${rowSpec.schema}.${rowSpec.table}${rowSpec.operator}${rowSpec.expectedCount}`,
-            passed: false,
-            expected: `${rowSpec.operator} ${rowSpec.expectedCount}`,
-            actual: null,
-            detail: 'Skipped because database restore failed',
-          });
-        }
-        for (const sqlSpec of options.sqlAssertions) {
-          assertionResults.push({
-            type: 'sql',
-            name: sqlSpec.name,
-            passed: false,
-            expected: 'truthy or non-zero first column',
-            actual: null,
-            detail: 'Skipped because database restore failed',
-          });
-        }
-      }
 
-      const verificationDurationMs = Math.max(1, Math.round(performance.now() - verifyStart));
+        const verificationDurationMs = Math.max(1, Math.round(performance.now() - verifyStart));
 
-      return {
-        bootDurationMs,
-        restoreDurationMs,
-        verificationDurationMs,
-        postgresVersion,
-        restoreResult,
-        tables,
-        assertionResults,
-      };
-    },
-  );
+        return {
+          bootDurationMs,
+          restoreDurationMs,
+          verificationDurationMs,
+          postgresVersion,
+          restoreResult,
+          tables,
+          assertionResults,
+        };
+      },
+    );
 
-  const rtoMs = Math.max(1, Math.round(performance.now() - rtoStart));
+    const rtoMs = Math.max(1, Math.round(performance.now() - rtoStart));
 
-  const envelope = buildAndSignVerificationReport({
-    label: options.label,
-    frameworks: options.frameworks,
-    backup: {
-      fileName: path.basename(backupAbsPath),
-      sizeBytes,
-      sha256,
-      detectedFormat,
-      formatUsed,
-    },
-    environment: {
-      pgImage: options.pgImage,
-      postgresVersion: drillData.postgresVersion,
-      containerDestroyed,
-      keepContainer: options.keepContainer,
-    },
-    timing: {
-      bootDurationMs: drillData.bootDurationMs,
-      restoreDurationMs: drillData.restoreDurationMs,
-      verificationDurationMs: drillData.verificationDurationMs,
-      rtoMs,
-      rtoTargetSeconds: options.rtoTargetSeconds,
-    },
-    restore: drillData.restoreResult,
-    tables: drillData.tables,
-    assertions: drillData.assertionResults,
-    signing: {
-      privateKey,
-      keyMode,
-      publicKeyFingerprintSha256,
-    },
-  });
+    const envelope = buildAndSignVerificationReport({
+      label: options.label,
+      frameworks: options.frameworks,
+      backup: {
+        fileName: path.basename(backupAbsPath),
+        sizeBytes: drillData.restoreResult.sizeBytes,
+        sha256: drillData.restoreResult.sha256,
+        detectedFormat,
+        formatUsed,
+      },
+      environment: {
+        pgImage: options.pgImage,
+        postgresVersion: drillData.postgresVersion,
+        containerDestroyed,
+        keepContainer: options.keepContainer,
+      },
+      timing: {
+        bootDurationMs: drillData.bootDurationMs,
+        restoreDurationMs: drillData.restoreDurationMs,
+        verificationDurationMs: drillData.verificationDurationMs,
+        rtoMs,
+        rtoTargetSeconds: options.rtoTargetSeconds,
+      },
+      restore: {
+        success: drillData.restoreResult.success,
+        exitCode: drillData.restoreResult.exitCode,
+        errorSummary: drillData.restoreResult.errorSummary,
+      },
+      tables: drillData.tables,
+      assertions: drillData.assertionResults,
+      signing: {
+        privateKey,
+        keyMode,
+        publicKeyFingerprintSha256,
+      },
+    });
 
-  const reportJsonPath = path.join(outDirAbs, 'backupcert-report.json');
-  const reportMdPath = path.join(outDirAbs, 'backupcert-report.md');
-  const reportHtmlPath = path.join(outDirAbs, 'backupcert-report.html');
-  let ephemeralPubKeyPath: string | null = null;
+    const reportJsonPath = path.join(outDirAbs, 'backupcert-report.json');
+    const reportMdPath = path.join(outDirAbs, 'backupcert-report.md');
+    const reportHtmlPath = path.join(outDirAbs, 'backupcert-report.html');
+    let ephemeralPubKeyPath: string | null = null;
 
-  if (keyMode === 'ephemeral') {
-    ephemeralPubKeyPath = path.join(outDirAbs, 'backupcert.pub');
-    await fsp.writeFile(ephemeralPubKeyPath, publicKeyPem, { mode: 0o644 });
+    if (keyMode === 'ephemeral') {
+      ephemeralPubKeyPath = path.join(outDirAbs, 'backupcert.pub');
+      await fsp.writeFile(ephemeralPubKeyPath, publicKeyPem, { mode: 0o644 });
+    }
+
+    await Promise.all([
+      fsp.writeFile(reportJsonPath, `${JSON.stringify(envelope, null, 2)}\n`, { mode: 0o644 }),
+      fsp.writeFile(reportMdPath, renderMarkdownReport(envelope), { mode: 0o644 }),
+      fsp.writeFile(reportHtmlPath, renderHtmlReport(envelope), { mode: 0o644 }),
+    ]);
+
+    return {
+      envelope,
+      outputFiles: {
+        reportJsonPath,
+        reportMdPath,
+        reportHtmlPath,
+        ephemeralPubKeyPath,
+      },
+      exitCode: envelope.report.status === 'PASS' ? 0 : 1,
+    };
+  } finally {
+    await backupFh.close();
   }
-
-  await Promise.all([
-    fsp.writeFile(reportJsonPath, `${JSON.stringify(envelope, null, 2)}\n`, { mode: 0o644 }),
-    fsp.writeFile(reportMdPath, renderMarkdownReport(envelope), { mode: 0o644 }),
-    fsp.writeFile(reportHtmlPath, renderHtmlReport(envelope), { mode: 0o644 }),
-  ]);
-
-  return {
-    envelope,
-    outputFiles: {
-      reportJsonPath,
-      reportMdPath,
-      reportHtmlPath,
-      ephemeralPubKeyPath,
-    },
-    exitCode: envelope.report.status === 'PASS' ? 0 : 1,
-  };
 }

@@ -2,7 +2,7 @@
 
 **Zero-egress, local-first PostgreSQL backup restore verification CLI with Ed25519-signed compliance evidence.**
 
-BackupCert restores your PostgreSQL backups inside an ephemeral, network-isolated Docker container (`--network none`), validates schema integrity, exact table row counts, custom read-only SQL assertions, and Recovery Time Objective (RTO) targets, destroys the container, and emits tamper-evident **Ed25519-signed** audit evidence (JSON, Markdown, and self-contained printable HTML).
+BackupCert restores your PostgreSQL backups inside an ephemeral, network-isolated Docker container (`--network none`), validates schema integrity, exact table row counts, custom read-only SQL assertions, and Recovery Time Objective (RTO) targets, destroys the container, and emits an **Ed25519-signed** JSON evidence report (`backupcert-report.json`) alongside derived human-readable Markdown and self-contained printable HTML views.
 
 - **Website:** https://backupcert.com
 - **Maintained by:** Zybric (support@zybric.com)
@@ -18,17 +18,18 @@ BackupCert runs 100% locally with **zero runtime dependencies** and **zero outbo
 +-----------------------------------------------------------------------------+
 | Local Host / CI Runner (Zero Outbound Egress)                               |
 |                                                                             |
-|  1. backup.dump/.tar/.sql/.sql.gz --> SHA-256 & Magic-Byte Format Detection |
-|  2. Ephemeral Docker Container (postgres:16-alpine, --network none)         |
-|       |-- pg_restore / psql (streamed via stdin / docker cp, shell: false)  |
+|  1. backup.dump/.tar/.sql/.sql.gz --> Single-Handle Format Detection          |
+|  2. Ephemeral Docker Container (postgres:16-alpine, --network none,         |
+|       --security-opt=no-new-privileges:true, --pids-limit 256)              |
+|       |-- Streamed restore + simultaneous SHA-256 hashing (zero TOCTOU)     |
 |       |-- Structural inventory (schemas, tables, columns, exact COUNT(*))   |
 |       |-- Row assertions (--assert-rows) & READ ONLY SQL (--assert-sql)     |
 |       +-- Exact RTO measurement & target check (--rto-target-seconds)       |
 |  3. Guaranteed Container Destruction (try/finally + SIGINT/SIGTERM cleanup) |
-|  4. Canonical JSON + Ed25519 Signature --> Signed Evidence Bundle           |
-|       |-- backupcert-report.json  (cryptographically signed envelope)       |
-|       |-- backupcert-report.md    (auditor-ready Markdown summary)          |
-|       +-- backupcert-report.html  (self-contained printable PDF report)     |
+|  4. Canonical JSON + Ed25519 Signature --> Evidence Bundle                  |
+|       |-- backupcert-report.json  (Ed25519-signed authoritative evidence)   |
+|       |-- backupcert-report.md    (derived human-readable Markdown view)    |
+|       +-- backupcert-report.html  (derived printable HTML view)             |
 +-----------------------------------------------------------------------------+
 ```
 
@@ -140,7 +141,7 @@ backupcert verify <backup-file> \
 | `--rto-target-seconds <seconds>` | *(none)* | Optional maximum allowed total RTO in seconds (`> 0`). If measured `rtoMs > rtoTargetMs`, drill fails with exit code `1` while still emitting a signed failure report |
 | `--key <path>` | *(ephemeral)* | Path to Ed25519 private key PEM. If omitted, an ephemeral Ed25519 keypair is generated, `backupcert.pub` is written to `--out-dir`, and `signing.keyMode` is set to `"ephemeral"` |
 | `--out-dir <dir>` | `./backupcert-evidence` | Output directory for `backupcert-report.json`, `backupcert-report.md`, and `backupcert-report.html` |
-| `--frameworks <csv>` | `SOC2-A1.2,ISO27001-8.13,DORA-Art12` | Comma-separated compliance control tags recorded in the evidence bundle |
+| `--frameworks <csv>` | `SOC2-A1.3,ISO27001-8.13,DORA-Art12` | Comma-separated compliance control tags recorded in the evidence bundle |
 | `--label <string>` | *(none)* | Optional environment or database identifier (e.g. `prod-rds-primary`) |
 | `--timeout <seconds>` | `300` | Overall timeout in seconds for boot, restore, and verification |
 | `--json` | `false` | Emit compact machine-readable summary JSON to stdout |
@@ -178,6 +179,8 @@ backupcert verify-sig <report.json> [--pubkey <path>] [--json]
 
 If `--pubkey` is omitted, BackupCert verifies against the embedded `signature.publicKeyPem` and prints a warning advising you to pass `--pubkey <file>` to pin a trusted signing key.
 
+> **Signing Scope:** Only `backupcert-report.json` is cryptographically signed with Ed25519. The Markdown (`backupcert-report.md`) and HTML (`backupcert-report.html`) files are derived human-readable views rendered from that JSON and are not independently signed. Auditors should always verify `backupcert-report.json` with `backupcert verify-sig` as the authoritative tamper-evident record.
+
 #### Exit Codes (`verify-sig`)
 
 | Code | Meaning |
@@ -192,9 +195,9 @@ If `--pubkey` is omitted, BackupCert verifies against the embedded `signature.pu
 
 BackupCert evidence bundles map directly to recurring restore-testing controls:
 
-| Framework Tag | Control Reference | How BackupCert Satisfies It |
+| Framework Tag | Control Reference | Supporting Evidence Provided |
 | --- | --- | --- |
-| `SOC2-A1.2` | SOC 2 Availability Criterion A1.2 | Proves backups are restorable in an isolated environment, captures exact RTO vs. target, and produces signed drill evidence |
+| `SOC2-A1.3` | SOC 2 Availability Criterion A1.3 | Proves backups are restorable in an isolated environment, captures exact RTO vs. target, and produces signed recovery drill evidence |
 | `ISO27001-8.13` | ISO/IEC 27001:2022 Annex A 8.13 | Automates periodic restore testing with cryptographic integrity digests (SHA-256) and structural table/row verification |
 | `DORA-Art12` | EU DORA Article 12 | Documents repeatable ICT backup restoration drills, measured recovery time (`timing.rtoMs`), and tamper-evident audit trails |
 
@@ -251,16 +254,21 @@ See [`examples/github-actions/postgres-restore-drill.yml`](examples/github-actio
 ```
 
 To verify independently in any language:
-1. Recursively serialize the `report` object as compact JSON with object keys sorted lexicographically by UTF-16 code units and no insignificant whitespace.
-2. Compute `SHA-256(utf8Bytes(canonicalJson))` and confirm it equals `signature.payloadSha256`.
-3. Verify the raw 64-byte Ed25519 signature (`base64Decode(signature.valueBase64)`) over `utf8Bytes(canonicalJson)` using your pinned trusted Ed25519 public key (confirming it matches `signature.publicKeyPem`).
+1. Parse `backupcert-report.json` while rejecting duplicate JSON object keys at every nesting depth (including Unicode-escaped equivalents such as `"\u0073tatus"` vs. `"status"`).
+2. Confirm `schemaVersion === "1.0.0"` and reject any undeclared properties on the top-level envelope or inside the `signature` object.
+3. Recursively serialize the `report` object as compact JSON with object keys sorted lexicographically by UTF-16 code units and no insignificant whitespace.
+4. Compute `SHA-256(utf8Bytes(canonicalJson))` and confirm it equals `signature.payloadSha256`.
+5. Verify the raw 64-byte Ed25519 signature (`base64Decode(signature.valueBase64)`) over `utf8Bytes(canonicalJson)` using your pinned trusted Ed25519 public key (confirming it matches `signature.publicKeyPem`).
+
+Note that only `backupcert-report.json` is cryptographically signed; `backupcert-report.md` and `backupcert-report.html` are derived human-readable views of that JSON.
 
 ---
 
 ## Security Model
 
-- **Zero Egress:** BackupCert has zero runtime npm dependencies and makes zero outbound network requests. Restored PostgreSQL containers run with `--network none`.
-- **No Raw Data Exposure:** Reports contain only structural metadata (schema names, table names, column counts, exact row counts), assertion pass/fail + scalar results, timing metrics, file SHA-256 digests, and cryptographic signatures. Raw table rows are never written to reports, and PostgreSQL diagnostic stderr lines (`DETAIL`, `CONTEXT: COPY`, `LINE`, `STATEMENT`, `Command was`) are automatically redacted before inclusion in error summaries.
+- **Zero Egress & Container Hardening:** BackupCert has zero runtime npm dependencies and makes zero outbound network requests. Restored PostgreSQL containers run with `--network none`, `--security-opt=no-new-privileges:true`, `--pids-limit 256`, non-root `docker exec -u postgres`, and environment-inherited database passwords (never exposed in process `argv`).
+- **TOCTOU-Free Backup Hashing:** BackupCert opens the backup file once and computes the SHA-256 digest directly over the exact byte stream restored into the isolated container.
+- **No Raw Data Exposure:** Reports contain only structural metadata (schema names, table names, column counts, exact row counts), assertion pass/fail + scalar results, timing metrics, file SHA-256 digests, and cryptographic signatures. Raw table rows are never written to reports, and PostgreSQL diagnostic stderr lines (`DETAIL`, `CONTEXT`, `LINE`, `STATEMENT`, `Command was`, and quoted error value literals) are redacted fail-closed before inclusion in error summaries.
 - **No Shell Interpolation:** All Docker and PostgreSQL invocations use `execFile` / `spawn` with explicit argument arrays (`shell: false`). Row assertion identifiers are validated against strict PostgreSQL identifier regexes.
 - **Guaranteed Teardown:** Ephemeral containers are always destroyed in `try / finally` blocks and `SIGINT` / `SIGTERM` handlers (unless `--keep-container` is explicitly passed for debugging), and `environment.containerDestroyed` is verified via `docker inspect` before signing the report.
 - **Self-Contained Printable HTML:** `backupcert-report.html` contains zero external URLs, scripts, fonts, or stylesheets and is styled with `@media print` for offline PDF archiving.

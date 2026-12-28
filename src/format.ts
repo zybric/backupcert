@@ -45,15 +45,32 @@ export function detectFormatFromBuffer(header: Buffer, filePath: string): Backup
   return 'plain';
 }
 
+export async function detectBackupFormatFromHandle(
+  fh: fsp.FileHandle,
+  filePath: string,
+): Promise<BackupFormat> {
+  const buffer = Buffer.alloc(512);
+  const { bytesRead } = await fh.read(buffer, 0, 512, 0);
+  return detectFormatFromBuffer(buffer.subarray(0, bytesRead), filePath);
+}
+
 export async function detectBackupFormat(filePath: string): Promise<BackupFormat> {
   const fh = await fsp.open(filePath, 'r');
   try {
-    const buffer = Buffer.alloc(512);
-    const { bytesRead } = await fh.read(buffer, 0, 512, 0);
-    return detectFormatFromBuffer(buffer.subarray(0, bytesRead), filePath);
+    return await detectBackupFormatFromHandle(fh, filePath);
   } finally {
     await fh.close();
   }
+}
+
+export async function resolveBackupFormatFromHandle(
+  fh: fsp.FileHandle,
+  filePath: string,
+  requested: FormatOption,
+): Promise<{ detectedFormat: BackupFormat; formatUsed: BackupFormat }> {
+  const detectedFormat = await detectBackupFormatFromHandle(fh, filePath);
+  const formatUsed = requested === 'auto' ? detectedFormat : requested;
+  return { detectedFormat, formatUsed };
 }
 
 export async function resolveBackupFormat(

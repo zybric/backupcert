@@ -1,10 +1,18 @@
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { Writable } from 'node:stream';
+import zlib from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
-import { generateEd25519KeyPair } from '../../src/crypto.js';
+import { generateEd25519KeyPair, sha256File } from '../../src/crypto.js';
 import {
+  buildDockerRunArgs,
   buildReadOnlyPsqlArgs,
+  CONTAINER_PIDS_LIMIT,
   quotePgIdentifier,
   remainingTimeoutMs,
   sanitizeStderr,
+  streamHandleWithSha256,
   TimeoutError,
 } from '../../src/docker.js';
 import { renderHtmlReport, renderMarkdownReport } from '../../src/renderers.js';
@@ -24,9 +32,10 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       '  ^',
       "STATEMENT:  INSERT INTO public.users VALUES (2, 'eve@example.com', 'pw-999');",
       'pg_restore: error: could not execute query: ERROR:  null value in column "email"',
-      "Command was: INSERT INTO public.users (email) VALUES ('fiona@example.com');",
       'DETAIL:  Key (org_id, email)=(7, grace@example.com) is not present in table "orgs".',
       'CONTEXT:  COPY public.users, line 9, column email: "heidi@example.com"',
+      "Command was: INSERT INTO public.users (email) VALUES ('fiona@example.com');",
+      'pg_restore: warning: errors ignored on restore: 1',
       'auth leak ephemeral_pw_xyz123',
     ].join('\n');
 
@@ -368,10 +377,189 @@ describe('sanitizeStderr PII and row-data redaction', () => {
 
     expect(elapsedMs).toBeLessThan(50);
   });
+
+  it('blocks BC-CLI-03 bypasses: JSON context, XML DETAIL, bound parameters, quoted colon identifiers, timezone displacement, multiline for-suffix, and non-column-0/mixed-case/COPY block exits', () => {
+    const rawStderr = [
+      // Vector 1: CONTEXT: JSON data
+      'ERROR:  invalid input syntax for type json',
+      'CONTEXT:  JSON data, line 1: {"email":"alice@example.com","ssn":"123-45-6789",bad}',
+      // Vector 2: Continuation lines inside redacted blocks starting with mixed-case tags, indented tags, or COPY
+      'DETAIL:  Failing row contains (1, "start',
+      'Info: alice@example.com',
+      'Warning: 123-45-6789',
+      'Error: leak-after-error',
+      'Detail: leak-after-detail',
+      'Hint: leak-after-hint',
+      'Notice: leak-after-notice',
+      'Context: leak-after-context',
+      'COPY users alice@example.com',
+      'COPY 5 123-45-6789',
+      '  ERROR: indented-alice@example.com',
+      '  DETAIL: indented-123-45-6789',
+      '  HINT: indented-secret',
+      'trailing-row-secret-after-bypass-attempts").',
+      'HINT:  Safe structural hint after redacted block.',
+      'Command was: INSERT INTO public.users VALUES (1,',
+      'Info: cmd-continuation-alice@example.com',
+      'INFO: alice@example.com',
+      'ERROR:  alice@example.com',
+      'DETAIL:  Key (email)=(alice@example.com) already exists.',
+      'HINT:  cmd-hint-123-45-6789',
+      'COPY public.users cmd-continuation-123-45-6789);',
+      'pg_restore: error: processing of archive failed',
+      // Vector 3: XML parse error DETAIL + bound parameter echoes
+      'ERROR:  invalid XML content',
+      'DETAIL:  line 1: StartTag: invalid element name',
+      '<user email="alice@example.com" ssn="123-45-6789">',
+      '^',
+      'DETAIL:  parameters: $1 = \'alice@example.com\', $2 = \'123-45-6789\'',
+      'CONTEXT:  unnamed portal parameter $1 = \'alice@example.com\'',
+      'CONTEXT:  SQL statement "INSERT INTO users VALUES (\'123-45-6789\')"',
+      // Vector 4: Quoted identifiers with colons in CONTEXT: COPY, timezone displacement, multiline " for  suffix
+      'CONTEXT:  COPY "ns:users", line 1: "alice@example.com\t123-45-6789"',
+      'CONTEXT:  COPY "my:schema"."ns:users", line 2, column "user:email": "alice@example.com"',
+      'CONTEXT:  COPY "ns:""q"":users", line 3: "123-45-6789"',
+      'CONTEXT:  COPY unparseable weird alice@example.com',
+      'ERROR:  time zone displacement out of range: "alice@example.com 123-45-6789"',
+      'ERROR:  invalid value "foo" for bar alice@example.com',
+      '123-45-6789" for "YYYY"',
+      'ERROR:  value "x" is out of range for type integer alice@example.com',
+      '123-45-6789" is out of range for type integer',
+      'ERROR:  time zone "x" not recognized alice@example.com',
+      'LOG:  column-0 uppercase log exits cleanly',
+      'DEBUG1:  column-0 uppercase debug1 exits cleanly',
+    ].join('\n');
+
+    const sanitized = sanitizeStderr(rawStderr, []);
+
+    for (const forbidden of [
+      'alice@example.com',
+      '123-45-6789',
+      'leak-after-error',
+      'leak-after-detail',
+      'leak-after-hint',
+      'leak-after-notice',
+      'leak-after-context',
+      'indented-secret',
+      'trailing-row-secret-after-bypass-attempts',
+      'cmd-continuation',
+      'cmd-hint',
+      '<user',
+      'StartTag',
+      'bar ',
+      'INSERT INTO users',
+    ]) {
+      expect(sanitized).not.toContain(forbidden);
+    }
+
+    expect(sanitized).toContain('CONTEXT:  JSON data, line 1: [REDACTED]');
+    expect(sanitized).toContain('HINT:  Safe structural hint after redacted block.');
+    expect(sanitized).toContain('pg_restore: error: processing of archive failed');
+    expect(sanitized).toContain('CONTEXT:  COPY "ns:users", line 1: [REDACTED]');
+    expect(sanitized).toContain(
+      'CONTEXT:  COPY "my:schema"."ns:users", line 2, column "user:email": [REDACTED]',
+    );
+    expect(sanitized).toContain('CONTEXT:  COPY "ns:""q"":users", line 3: [REDACTED]');
+    expect(sanitized).toContain('ERROR:  time zone displacement out of range: "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  invalid value "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  value "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  time zone "[REDACTED]"');
+    expect(sanitized).toContain('LOG:  column-0 uppercase log exits cleanly');
+    expect(sanitized).toContain('DEBUG1:  column-0 uppercase debug1 exits cleanly');
+  });
+
+  it('prevents Command was: and DETAIL: multiline block escapes via single-space tags, bare tags, and fake tool prefixes', () => {
+    const commandBlockStderr = [
+      "Command was: INSERT INTO notes(body) VALUES ('line1",
+      'INFO: alice@example.com',
+      'ERROR:  alice@example.com',
+      'WARNING:  123-45-6789',
+      'psql:restore.sql:12: ERROR:  fake-inside-command-alice@example.com',
+      "123-45-6789');",
+      'pg_restore: error: could not execute query: ERROR:  permission denied',
+    ].join('\n');
+
+    const cleanedCmd = sanitizeStderr(commandBlockStderr, []);
+    expect(cleanedCmd).not.toContain('alice@example.com');
+    expect(cleanedCmd).not.toContain('123-45-6789');
+    expect(cleanedCmd).not.toContain('fake-inside-command');
+    expect(cleanedCmd).toContain('Command was: [REDACTED]');
+    expect(cleanedCmd).toContain('pg_restore: error: could not execute query: ERROR:  permission denied');
+
+    const detailBlockStderr = [
+      'DETAIL:  Failing row contains (1, "line1',
+      'INFO: alice@example.com',
+      'ERROR: 123-45-6789',
+      'psql: fake alice@example.com',
+      'pg_restore: fake 123-45-6789',
+      'tail-secret").',
+      'psql:restore.sql:12: ERROR:  current transaction is aborted',
+    ].join('\n');
+
+    const cleanedDetail = sanitizeStderr(detailBlockStderr, []);
+    expect(cleanedDetail).not.toContain('alice@example.com');
+    expect(cleanedDetail).not.toContain('123-45-6789');
+    expect(cleanedDetail).not.toContain('tail-secret');
+    expect(cleanedDetail).toContain('DETAIL:  Failing row contains ([REDACTED]).');
+    expect(cleanedDetail).toContain('psql:restore.sql:12: ERROR:  current transaction is aborted');
+  });
+
+  it('redacts PostgreSQL 16 interval field, unterminated literal/comment, and invalid Unicode escape ERROR lines', () => {
+    const rawStderr = [
+      'ERROR:  interval field value out of range: "alice@example.com"',
+      'ERROR:  unterminated dollar-quoted string at or near "$$alice@example.com"',
+      'ERROR:  unterminated bit string literal at or near "b\'alice@example.com"',
+      'ERROR:  unterminated /* comment at or near "/* alice@example.com"',
+      'ERROR:  unterminated hexadecimal string literal at or near "0xalice@example.com"',
+      'ERROR:  invalid Unicode escape at or near "\\u1234alice@example.com"',
+      'ERROR:  invalid Unicode escape value at or near "\\u0000alice@example.com"',
+    ].join('\n');
+
+    const sanitized = sanitizeStderr(rawStderr, []);
+    expect(sanitized).not.toContain('alice@example.com');
+    expect(sanitized).toContain('ERROR:  interval field value out of range: "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  unterminated dollar-quoted string at or near "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  unterminated bit string literal at or near "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  unterminated /* comment at or near "[REDACTED]"');
+    expect(sanitized).toContain(
+      'ERROR:  unterminated hexadecimal string literal at or near "[REDACTED]"',
+    );
+    expect(sanitized).toContain('ERROR:  invalid Unicode escape at or near "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  invalid Unicode escape value at or near "[REDACTED]"');
+  });
 });
 
-describe('hardened read-only psql execution args', () => {
-  it('uses least-privilege role, -c (never stdin -i), PGOPTIONS, and preserves trailing -- comments', () => {
+describe('hardened Docker run & read-only psql execution args', () => {
+  it('hardens docker run with no-new-privileges, pids-limit, --network none, and env-inherited POSTGRES_PASSWORD', () => {
+    const args = buildDockerRunArgs({
+      pgImage: 'postgres:16-alpine',
+      keepContainer: false,
+      containerName: 'backupcert-test123',
+    });
+
+    expect(args).toContain('--network');
+    expect(args[args.indexOf('--network') + 1]).toBe('none');
+    expect(args).toContain('--security-opt=no-new-privileges:true');
+    expect(args).toContain('--pids-limit');
+    expect(args[args.indexOf('--pids-limit') + 1]).toBe(String(CONTAINER_PIDS_LIMIT));
+    expect(args).toContain('POSTGRES_PASSWORD');
+    expect(args.some((a) => a.startsWith('POSTGRES_PASSWORD='))).toBe(false);
+
+    expect(() =>
+      buildDockerRunArgs({ pgImage: '-v', keepContainer: false, containerName: 'c1' }),
+    ).toThrow();
+    expect(() =>
+      buildDockerRunArgs({ pgImage: '--privileged', keepContainer: false, containerName: 'c1' }),
+    ).toThrow();
+    expect(() =>
+      buildDockerRunArgs({ pgImage: 'postgres:16 --rm', keepContainer: false, containerName: 'c1' }),
+    ).toThrow();
+    expect(() =>
+      buildDockerRunArgs({ pgImage: 'postgres:16\x07alpine', keepContainer: false, containerName: 'c1' }),
+    ).toThrow();
+  });
+
+  it('uses -u postgres, least-privilege role, -c (never stdin -i), env-inherited PGPASSWORD, PGOPTIONS, and preserves trailing -- comments', () => {
     const args = buildReadOnlyPsqlArgs({
       containerId: 'cid123',
       user: 'backupcert_ro_abcd1234',
@@ -379,6 +567,13 @@ describe('hardened read-only psql execution args', () => {
       sql: 'SELECT count(*) > 0 FROM public.users -- sanity check',
       statementTimeoutMs: 15000,
     });
+
+    // Must run docker exec as non-root postgres user and never leak password into argv
+    expect(args).toContain('-u');
+    expect(args[args.indexOf('-u') + 1]).toBe('postgres');
+    expect(args).toContain('PGPASSWORD');
+    expect(args.some((a) => a.includes('ro_secret_password'))).toBe(false);
+    expect(args.some((a) => a.startsWith('PGPASSWORD='))).toBe(false);
 
     // Must not pass -i (stdin) so psql cannot parse \! meta-commands from stdin
     expect(args).not.toContain('-i');
@@ -403,6 +598,90 @@ describe('hardened read-only psql execution args', () => {
     expect(quotePgIdentifier('users')).toBe('"users"');
     expect(quotePgIdentifier('weird"name\n\\! id')).toBe('"weird""name\n\\! id"');
     expect(() => quotePgIdentifier('bad\0name')).toThrow();
+  });
+});
+
+describe('TOCTOU-free FileHandle stream hashing', () => {
+  it('computes exact SHA-256 while streaming plain, gzipped, and replaced-on-disk files and handles early abort', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-toctou-'));
+    try {
+      const sqlPath = path.join(tmpDir, 'backup.sql');
+      const originalPayload = Buffer.from(
+        `CREATE TABLE t(id INT);\n${'INSERT INTO t VALUES (1);\n'.repeat(4000)}`,
+        'utf8',
+      );
+      await fsp.writeFile(sqlPath, originalPayload);
+      const expectedPlain = await sha256File(sqlPath);
+
+      // Open once, then atomically replace the file at sqlPath to simulate a TOCTOU swap
+      const fh = await fsp.open(sqlPath, 'r');
+      try {
+        const swappedPath = path.join(tmpDir, 'swapped.sql');
+        await fsp.writeFile(swappedPath, 'SELECT 999; -- attacker swap\n');
+        await fsp.rename(swappedPath, sqlPath);
+
+        // Stream from the held FileHandle -> must read and hash the original inode identically
+        const received: Buffer[] = [];
+        const sink = new Writable({
+          write(chunk: Buffer, _enc, cb) {
+            received.push(Buffer.from(chunk));
+            cb();
+          },
+        });
+        const streamer = await streamHandleWithSha256(fh, sink);
+        await new Promise<void>((resolve, reject) => {
+          sink.on('finish', resolve);
+          sink.on('error', reject);
+        });
+        const digest = await streamer.finalize();
+
+        expect(Buffer.concat(received).equals(originalPayload)).toBe(true);
+        expect(digest).toEqual(expectedPlain);
+
+        // Early abort simulation (e.g. psql exits early with EPIPE): finalize() still hashes complete file
+        const earlySink = new Writable({
+          write(_chunk, _enc, cb) {
+            cb();
+          },
+        });
+        const abortedStreamer = await streamHandleWithSha256(fh, earlySink);
+        abortedStreamer.abort();
+        const abortedDigest = await abortedStreamer.finalize();
+        expect(abortedDigest).toEqual(expectedPlain);
+      } finally {
+        await fh.close();
+      }
+
+      // Gzipped stream hashes compressed wire bytes while decompressing to sink
+      const gzPath = path.join(tmpDir, 'backup.sql.gz');
+      const gzPayload = zlib.gzipSync(originalPayload);
+      await fsp.writeFile(gzPath, gzPayload);
+      const expectedGz = await sha256File(gzPath);
+
+      const gzFh = await fsp.open(gzPath, 'r');
+      try {
+        const decompressed: Buffer[] = [];
+        const sink = new Writable({
+          write(chunk: Buffer, _enc, cb) {
+            decompressed.push(Buffer.from(chunk));
+            cb();
+          },
+        });
+        const streamer = await streamHandleWithSha256(gzFh, sink, { gzipped: true });
+        await new Promise<void>((resolve, reject) => {
+          sink.on('finish', resolve);
+          sink.on('error', reject);
+        });
+        const gzDigest = await streamer.finalize();
+
+        expect(Buffer.concat(decompressed).equals(originalPayload)).toBe(true);
+        expect(gzDigest).toEqual(expectedGz);
+      } finally {
+        await gzFh.close();
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -16,11 +16,150 @@ export class ReportFormatError extends Error {
   }
 }
 
+export class DuplicateJsonKeyError extends ReportFormatError {
+  readonly key: string;
+
+  constructor(key: string) {
+    super(`Duplicate JSON object key detected: ${JSON.stringify(key)}`);
+    this.name = 'DuplicateJsonKeyError';
+    this.key = key;
+  }
+}
+
 export class KeyError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'KeyError';
   }
+}
+
+/**
+ * Parses a JSON string while strictly rejecting duplicate object keys at any
+ * nesting depth. Decodes JSON string escapes (including \uXXXX sequences) so
+ * equivalent keys such as "status" and "\u0073tatus" are detected as duplicates.
+ */
+export function parseJsonNoDuplicateKeys(rawJson: string): unknown {
+  // Let V8 validate full RFC 8259 JSON syntax first.
+  const parsed: unknown = JSON.parse(rawJson);
+
+  type Frame =
+    | { kind: 'object'; keys: Set<string>; expectingKey: boolean }
+    | { kind: 'array' };
+
+  const stack: Frame[] = [];
+  const len = rawJson.length;
+  let i = 0;
+
+  while (i < len) {
+    const ch = rawJson.charCodeAt(i);
+
+    // Skip JSON whitespace: space (0x20), tab (0x09), LF (0x0A), CR (0x0D)
+    if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) {
+      i++;
+      continue;
+    }
+
+    if (ch === 0x7b) {
+      // '{'
+      stack.push({ kind: 'object', keys: new Set<string>(), expectingKey: true });
+      i++;
+      continue;
+    }
+
+    if (ch === 0x7d) {
+      // '}'
+      stack.pop();
+      i++;
+      continue;
+    }
+
+    if (ch === 0x5b) {
+      // '['
+      stack.push({ kind: 'array' });
+      i++;
+      continue;
+    }
+
+    if (ch === 0x5d) {
+      // ']'
+      stack.pop();
+      i++;
+      continue;
+    }
+
+    if (ch === 0x3a) {
+      // ':'
+      const top = stack[stack.length - 1];
+      if (top && top.kind === 'object') {
+        top.expectingKey = false;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === 0x2c) {
+      // ','
+      const top = stack[stack.length - 1];
+      if (top && top.kind === 'object') {
+        top.expectingKey = true;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === 0x22) {
+      // '"' — scan JSON string literal
+      const start = i;
+      i++;
+      while (i < len) {
+        const sc = rawJson.charCodeAt(i);
+        if (sc === 0x5c) {
+          // '\' — skip escaped character
+          i += 2;
+          continue;
+        }
+        if (sc === 0x22) {
+          // closing '"'
+          break;
+        }
+        i++;
+      }
+      const end = i;
+      i++;
+
+      const top = stack[stack.length - 1];
+      if (top && top.kind === 'object' && top.expectingKey) {
+        const decodedKey = JSON.parse(rawJson.slice(start, end + 1)) as string;
+        if (top.keys.has(decodedKey)) {
+          throw new DuplicateJsonKeyError(decodedKey);
+        }
+        top.keys.add(decodedKey);
+        top.expectingKey = false;
+      }
+      continue;
+    }
+
+    // Primitive literal (number, true, false, null): advance to next delimiter
+    i++;
+    while (i < len) {
+      const pc = rawJson.charCodeAt(i);
+      if (
+        pc === 0x20 ||
+        pc === 0x09 ||
+        pc === 0x0a ||
+        pc === 0x0d ||
+        pc === 0x2c ||
+        pc === 0x7d ||
+        pc === 0x5d ||
+        pc === 0x3a
+      ) {
+        break;
+      }
+      i++;
+    }
+  }
+
+  return parsed;
 }
 
 /**
@@ -250,6 +389,16 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const ALLOWED_ENVELOPE_KEYS = new Set(['schemaVersion', 'report', 'signature']);
+const ALLOWED_SIGNATURE_KEYS = new Set([
+  'algorithm',
+  'keyMode',
+  'publicKeyPem',
+  'publicKeyFingerprintSha256',
+  'payloadSha256',
+  'valueBase64',
+]);
+
 export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: string): VerifySigResult {
   if (!isPlainObject(envelope)) {
     throw new ReportFormatError('Report file must contain a JSON object');
@@ -283,8 +432,28 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
   const drillId = typeof report.drillId === 'string' ? report.drillId : null;
   const status = typeof report.status === 'string' ? report.status : null;
 
+  if (schemaVersion !== SCHEMA_VERSION) {
+    errors.push(`Unsupported schemaVersion "${schemaVersion}" (expected "${SCHEMA_VERSION}")`);
+  }
+
+  for (const key of Object.keys(envelope)) {
+    if (!ALLOWED_ENVELOPE_KEYS.has(key)) {
+      errors.push(`Unexpected property "${key}" in report envelope`);
+    }
+  }
+
+  for (const key of Object.keys(signature)) {
+    if (!ALLOWED_SIGNATURE_KEYS.has(key)) {
+      errors.push(`Unexpected property "${key}" in signature block`);
+    }
+  }
+
   if (sigAlg !== 'Ed25519') {
     errors.push(`Unsupported signature algorithm "${sigAlg}" (expected "Ed25519")`);
+  }
+
+  if (sigKeyMode !== 'provided' && sigKeyMode !== 'ephemeral') {
+    errors.push(`Unsupported signature keyMode "${sigKeyMode}" (expected "provided" or "ephemeral")`);
   }
 
   let embeddedKey: crypto.KeyObject | null = null;
@@ -304,8 +473,13 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
     errors.push(`Invalid embedded publicKeyPem: ${(err as Error).message}`);
   }
 
-  // Verify embedded report.signing consistency if present.
-  if (isPlainObject(report.signing)) {
+  // Verify embedded report.signing consistency.
+  if (!isPlainObject(report.signing)) {
+    errors.push('report.signing metadata block is missing or invalid');
+  } else {
+    if (report.signing.algorithm !== 'Ed25519') {
+      errors.push('report.signing.algorithm does not match "Ed25519"');
+    }
     if (report.signing.keyMode !== sigKeyMode) {
       errors.push('report.signing.keyMode does not match signature.keyMode');
     }

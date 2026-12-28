@@ -306,11 +306,15 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
 
     const mdContent = await fsp.readFile(reportMdPath, 'utf8');
     expect(mdContent).toContain('e2e-custom-dump');
-    expect(mdContent).toContain('SOC2-A1.2');
+    expect(mdContent).toContain('SOC2-A1.3');
+    expect(mdContent).toContain('Only `backupcert-report.json` is cryptographically signed with Ed25519');
 
     const htmlContent = await fsp.readFile(reportHtmlPath, 'utf8');
     expect(htmlContent).not.toMatch(/https?:\/\//i);
     expect(htmlContent).toContain('@media print');
+    expect(htmlContent).toContain(
+      'Only <code>backupcert-report.json</code> is cryptographically signed with Ed25519',
+    );
 
     // Verify signature offline with pinned --pubkey -> exit 0
     const verifySigRes = await runBin(['verify-sig', reportJsonPath, '--pubkey', pubKeyPath]);
