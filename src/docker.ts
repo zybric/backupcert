@@ -66,7 +66,7 @@ const PG_STRICT_POST_CONTEXT_SECTION_RE = /^(CONTEXT):\s{2,16}/;
 const PG_STMT_TAG_RE = /^(?:LINE\s{1,8}\d{1,10}|STATEMENT|QUERY|Command was):/;
 const PG_TOOL_PREFIX_RE = /^(?:psql|pg_restore):/;
 const PG_STRICT_PSQL_RE = /^psql:[^:\n]+:\d+:/;
-const PG_STRICT_PSQL_ERROR_RE = /^psql:[^:\n]+:\d+:\s{0,4}(?:ERROR|FATAL|PANIC):\s{2,16}/;
+const PG_STRICT_PSQL_ERROR_RE = /^psql:(?:<stdin>|stdin):\d+:\s{0,4}(?:ERROR|FATAL|PANIC):\s{2,16}/;
 const PG_STRICT_PG_RESTORE_RE =
   /^pg_restore:\s{1,4}(?:error|warning|detail|hint|while PROCESSING|from TOC)(?::|\s|$)/;
 const PG_STRICT_PG_RESTORE_QUERY_ERROR_RE =
@@ -93,8 +93,17 @@ const PG_SAFE_FAIL_CLOSED_ERROR_BODY_RE = new RegExp(
     ')\\.?$',
   'i',
 );
-const PG_FAIL_CLOSED_STAY_STRICT_BODY_RE =
-  /^(?:current transaction is aborted(?:, commands ignored until end of transaction block)?|statement failed|processing of archive failed|syntax error at end of input|invalid XML (?:content|document|comment|processing instruction)|invalid input syntax for type (?:json|jsonb|xml)|canceling statement due to (?:statement timeout|user request|lock timeout))\.?$/i;
+const PG_FAIL_CLOSED_COPY_TABLE_PREFIX_RE =
+  /(COPY failed for table )"(?:[^"\n]|""){1,128}"/i;
+const PG_FAIL_CLOSED_QUOTED_IDENT_GLOBAL_RE = /"(?:[^"\n]|""){1,128}"/g;
+const PG_FAIL_CLOSED_REDACT_TYPE_RE =
+  /^(invalid input syntax for(?:\s{1,4}type)?\s{1,4}|invalid input value for enum\s{1,4}|value too long for type\s{1,4}|invalid\s{1,4}value\s{1,4}for\s{1,4}parameter\s{1,4}).*?(:\s{0,8}"\[REDACTED\]"\.?)$/i;
+const PG_FAIL_CLOSED_REDACT_ENCODING_RE =
+  /^(invalid\s{1,4}byte\s{1,4}sequence\s{1,4}for\s{1,4}encoding\s{1,4}).*?(:\s{0,8}\[REDACTED\])$/i;
+const PG_FAIL_CLOSED_REDACT_EXPECTED_RE =
+  /^(Expected\s{1,4}).*?(,\s{0,4}but found\s{1,4}"\[REDACTED\]"\.?)$/i;
+const PG_FAIL_CLOSED_REDACT_AT_OR_NEAR_RE =
+  /^(?:trailing junk after|unterminated|invalid Unicode)\s.*?(at or near\s{1,4}"\[REDACTED\]"\.?)$/i;
 const PG_TOOL_NESTED_SEV_RE =
   /^(ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|LOG|DEBUG[1-5]|DETAIL|HINT|CONTEXT):(?:\s{0,16}|$)/i;
 
@@ -1046,10 +1055,34 @@ function isDetailKeyClosingLine(text: string): boolean {
   return trimmed.endsWith(').');
 }
 
+function sanitizeFailClosedToolPrefix(prefix: string): string {
+  return prefix.replace(PG_FAIL_CLOSED_COPY_TABLE_PREFIX_RE, '$1[REDACTED]');
+}
+
+function sanitizeFailClosedRedactedBody(tag: string, redactedBody: string): string {
+  if (tag === 'DETAIL' || tag === 'CONTEXT') {
+    return '[REDACTED]';
+  }
+  let safe = redactedBody
+    .replace(PG_FAIL_CLOSED_REDACT_TYPE_RE, '$1[REDACTED]$2')
+    .replace(PG_FAIL_CLOSED_REDACT_ENCODING_RE, '$1[REDACTED]$2')
+    .replace(PG_FAIL_CLOSED_REDACT_EXPECTED_RE, '$1[REDACTED]$2')
+    .replace(PG_FAIL_CLOSED_REDACT_AT_OR_NEAR_RE, 'syntax error $1');
+  // Redact any residual quoted identifier other than "[REDACTED]"
+  safe = safe.replace(PG_FAIL_CLOSED_QUOTED_IDENT_GLOBAL_RE, (match) =>
+    match === '"[REDACTED]"' ? match : '[REDACTED]',
+  );
+  return safe;
+}
+
 function redactDiagnosticBody(
   prefix: string,
   tag: string,
   body: string,
+  shouldStripSuffix?: (
+    kind: NonNullable<AwaitingBlockClose>['kind'],
+    patternIndex?: number,
+  ) => boolean,
 ): {
   line: string;
   enterRedactedBlock: boolean;
@@ -1093,8 +1126,11 @@ function redactDiagnosticBody(
             : trimmedRest;
         const safeSuffixMatch = DETAIL_KEY_SAFE_SUFFIX_RE.exec(tail);
         if (safeSuffixMatch) {
+          const line = shouldStripSuffix?.('detail-key')
+            ? `${prefix}${keyPrefix}([REDACTED])`
+            : `${prefix}${keyPrefix}([REDACTED]) ${safeSuffixMatch[1]}`;
           return {
-            line: `${prefix}${keyPrefix}([REDACTED]) ${safeSuffixMatch[1]}`,
+            line,
             enterRedactedBlock: true,
             blockKind: 'normal',
             awaitingClose: null,
@@ -1240,7 +1276,9 @@ function redactDiagnosticBody(
       if (suffixStartIdx !== -1) {
         const candidateWithQuote = afterOpenQuote.slice(suffixStartIdx).trimEnd();
         if (pattern.validSuffixRe.test(candidateWithQuote)) {
-          const suffix = candidateWithQuote.slice(1);
+          const suffix = shouldStripSuffix?.('inline-pattern', patternIndex)
+            ? ''
+            : candidateWithQuote.slice(1);
           return {
             line: `${prefix}${literalPrefix}${quoteChar}[REDACTED]${quoteChar}${suffix}`,
             enterRedactedBlock: true,
@@ -1396,42 +1434,17 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
         }
       }
 
-      if (isToolFailingRowOpener) {
-        if (seenDetailKeyClose === seenFailingRowClose) {
-          seenDetailKeyClose = -1;
-        }
-        seenFailingRowClose = -1;
-        continue;
-      }
-      if (isToolDetailKeyOpener) {
-        if (seenFailingRowClose === seenDetailKeyClose) {
-          seenFailingRowClose = -1;
-        }
-        seenDetailKeyClose = -1;
-        continue;
-      }
-      if (isToolCopyOpener) {
-        seenCopyQuoteClose = -1;
-        continue;
-      }
-      if (isToolTrailingQuoteOpener) {
-        if (seenCopyQuoteClose === seenTrailingQuoteClose) {
-          seenCopyQuoteClose = -1;
-        }
-        seenTrailingQuoteClose = -1;
-        continue;
-      }
-      if (toolInlineOpenerIdx >= 0) {
-        const inlineCloseIdx = seenInlineClose[toolInlineOpenerIdx] ?? -1;
-        if (inlineCloseIdx !== -1) {
-          if (seenTrailingQuoteClose === inlineCloseIdx) {
-            seenTrailingQuoteClose = -1;
-          }
-          if (seenCopyQuoteClose === inlineCloseIdx) {
-            seenCopyQuoteClose = -1;
-          }
-        }
-        seenInlineClose[toolInlineOpenerIdx] = -1;
+      if (
+        isToolFailingRowOpener ||
+        isToolDetailKeyOpener ||
+        isToolCopyOpener ||
+        isToolTrailingQuoteOpener ||
+        toolInlineOpenerIdx >= 0
+      ) {
+        // Never reset outer `seen*Close` indices on embedded tool-prefixed openers (closed or
+        // unclosed): an attacker-controlled line inside a multiline value must never hide a
+        // real later closing delimiter, while skipping closer detection here prevents genuine
+        // single-line diagnostics from acting as false closers for earlier blocks.
         continue;
       }
 
@@ -1525,21 +1538,22 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
       | 'inline-pattern' = 'none';
     let openerInlineIdx = -1;
 
+    let sevBody = '';
     const sevMatch = PG_STRICT_SEVERITY_TAG_RE.exec(head);
     if (sevMatch) {
       const tag = sevMatch[1] ?? '';
-      const body = line.slice(sevMatch[0].length);
-      const bodyHead = body.slice(0, MAX_BODY_PREFIX_CHARS);
+      sevBody = line.slice(sevMatch[0].length);
+      const bodyHead = sevBody.slice(0, MAX_BODY_PREFIX_CHARS);
       if (tag === 'DETAIL' && FAILING_ROW_PREFIX_RE.test(bodyHead)) {
         openerKind = 'failing-row';
       } else if (
         tag === 'DETAIL' &&
         DETAIL_KEY_START_RE.test(bodyHead) &&
-        body.indexOf(')=(') !== -1 &&
-        body.indexOf(')=(') <= MAX_HEADER_SCAN_CHARS
+        sevBody.indexOf(')=(') !== -1 &&
+        sevBody.indexOf(')=(') <= MAX_HEADER_SCAN_CHARS
       ) {
         openerKind = 'detail-key';
-      } else if (tag === 'CONTEXT' && parseContextCopyPrefix(body) !== null) {
+      } else if (tag === 'CONTEXT' && parseContextCopyPrefix(sevBody) !== null) {
         openerKind = 'copy-quote';
       } else if (matchTrailingQuotedPrefix(bodyHead) !== -1) {
         openerKind = 'trailing-quote';
@@ -1558,45 +1572,9 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
       }
     }
 
-    // Only reset the matching openerKind's close index; never clear other block kinds' close indices.
-    if (openerKind === 'failing-row') {
-      if (seenDetailKeyClose === seenFailingRowClose) {
-        seenDetailKeyClose = -1;
-      }
-      seenFailingRowClose = -1;
-      continue;
-    }
-    if (openerKind === 'detail-key') {
-      if (seenFailingRowClose === seenDetailKeyClose) {
-        seenFailingRowClose = -1;
-      }
-      seenDetailKeyClose = -1;
-      continue;
-    }
-    if (openerKind === 'copy-quote') {
-      seenCopyQuoteClose = -1;
-      continue;
-    }
-    if (openerKind === 'trailing-quote') {
-      if (seenCopyQuoteClose === seenTrailingQuoteClose) {
-        seenCopyQuoteClose = -1;
-      }
-      seenTrailingQuoteClose = -1;
-      continue;
-    }
-    if (openerKind === 'inline-pattern') {
-      if (openerInlineIdx >= 0) {
-        const inlineCloseIdx = seenInlineClose[openerInlineIdx] ?? -1;
-        if (inlineCloseIdx !== -1) {
-          if (seenTrailingQuoteClose === inlineCloseIdx) {
-            seenTrailingQuoteClose = -1;
-          }
-          if (seenCopyQuoteClose === inlineCloseIdx) {
-            seenCopyQuoteClose = -1;
-          }
-        }
-        seenInlineClose[openerInlineIdx] = -1;
-      }
+    // Never reset outer `seen*Close` indices on embedded openers (closed or unclosed) so an
+    // attacker cannot hide a real outer closing delimiter by embedding a spoofed opener line.
+    if (openerKind !== 'none') {
       continue;
     }
 
@@ -1820,9 +1798,15 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
     }
 
     if (parsed.kind === 'diagnostic') {
-      const redacted = redactDiagnosticBody(parsed.prefix, parsed.tag, parsed.body);
+      const stripSuffix = (
+        kind: NonNullable<AwaitingBlockClose>['kind'],
+        patternIndex = -1,
+      ): boolean => prevFailClosed || getLaterCloseIdx(kind, lineIdx, patternIndex) > lineIdx;
+      const redacted = redactDiagnosticBody(parsed.prefix, parsed.tag, parsed.body, stripSuffix);
       if (prevFailClosed) {
         if (isHardToolBoundary) {
+          // Inside fail-closed DETAIL/CONTEXT, never downgrade back to 'normal' and never echo
+          // attacker-controlled filenames, table names, type names, or constraint identifiers.
           if (PG_SAFE_FAIL_CLOSED_PG_RESTORE_RE.test(lineHead)) {
             redactedBlockKind = 'fail-closed-context';
             awaitingClose = null;
@@ -1830,26 +1814,39 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
             sanitizedLines.push(redacted.line);
             continue;
           }
+          const isAllowedFailClosedTool =
+            PG_STRICT_PSQL_ERROR_RE.test(lineHead) ||
+            PG_STRICT_PG_RESTORE_QUERY_ERROR_RE.test(lineHead);
+          if (!isAllowedFailClosedTool) {
+            continue;
+          }
+          const safePrefix = sanitizeFailClosedToolPrefix(parsed.prefix);
           if (redacted.enterRedactedBlock) {
-            redactedBlockKind = redacted.blockKind;
+            const redactedBodyPart = redacted.line.slice(parsed.prefix.length);
+            const safeBody = sanitizeFailClosedRedactedBody(parsed.tag, redactedBodyPart);
+            redactedBlockKind = 'fail-closed-context';
             awaitingClose = resolveAwaitingClose(
               redacted.awaitingClose,
               redacted.closedBlockHint,
               lineIdx,
             );
             stmtSqlState = null;
-            sanitizedLines.push(redacted.line);
+            sanitizedLines.push(`${safePrefix}${safeBody}`);
             continue;
           }
+          const trimmedBody = parsed.body.trimEnd();
           if (
-            parsed.body.length <= MAX_HEADER_SCAN_CHARS &&
-            PG_SAFE_FAIL_CLOSED_ERROR_BODY_RE.test(parsed.body.trimEnd())
+            trimmedBody.length <= MAX_HEADER_SCAN_CHARS &&
+            PG_SAFE_FAIL_CLOSED_ERROR_BODY_RE.test(trimmedBody)
           ) {
-            const stayStrict = PG_FAIL_CLOSED_STAY_STRICT_BODY_RE.test(parsed.body.trimEnd());
-            redactedBlockKind = stayStrict ? 'fail-closed-context' : 'normal';
+            const safeBody = trimmedBody.replace(
+              PG_FAIL_CLOSED_QUOTED_IDENT_GLOBAL_RE,
+              '[REDACTED]',
+            );
+            redactedBlockKind = 'fail-closed-context';
             awaitingClose = null;
             stmtSqlState = null;
-            sanitizedLines.push(redacted.line);
+            sanitizedLines.push(`${safePrefix}${safeBody}`);
             continue;
           }
           // Unrecognized or spoofed tool-prefixed line inside fail-closed DETAIL/CONTEXT: drop.
@@ -1903,6 +1900,7 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
           inlineSplit.prefix,
           inlineSplit.tag,
           inlineSplit.body,
+          (kind, patternIndex = -1) => getLaterCloseIdx(kind, lineIdx, patternIndex) > lineIdx,
         );
         redactedBlockKind = redacted.enterRedactedBlock ? redacted.blockKind : 'none';
         awaitingClose = resolveAwaitingClose(

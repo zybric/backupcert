@@ -6,34 +6,60 @@ import { describe, expect, it } from 'vitest';
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../src');
 
-async function readSourceFiles(): Promise<Array<{ name: string; filePath: string; sourceFile: ts.SourceFile }>> {
-  const entries = await fsp.readdir(SRC_DIR);
-  const tsFiles = entries.filter((f) => f.endsWith('.ts')).sort();
-  return Promise.all(
-    tsFiles.map(async (name) => {
-      const filePath = path.join(SRC_DIR, name);
-      const text = await fsp.readFile(filePath, 'utf8');
-      const sourceFile = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true);
-      return { name, filePath, sourceFile };
-    }),
-  );
+async function readSourceFiles(
+  dir = SRC_DIR,
+  prefix = '',
+): Promise<Array<{ name: string; filePath: string; sourceFile: ts.SourceFile }>> {
+  const entries = await fsp.readdir(dir, { withFileTypes: true });
+  const results: Array<{ name: string; filePath: string; sourceFile: ts.SourceFile }> = [];
+  for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    const relName = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const nested = await readSourceFiles(fullPath, relName);
+      results.push(...nested);
+    } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+      const text = await fsp.readFile(fullPath, 'utf8');
+      const sourceFile = ts.createSourceFile(fullPath, text, ts.ScriptTarget.Latest, true);
+      results.push({ name: relName, filePath: fullPath, sourceFile });
+    }
+  }
+  return results;
 }
 
 describe('static security guards (BC-FZ-04 Map/Set dictionary discipline)', () => {
-  it('forbids plain-object Record/index-signature lookup tables and enforces Map/Set usage across src/', async () => {
+  it('forbids plain-object Record/index-signature/untyped lookup tables and enforces Map/Set usage recursively across src/', async () => {
     const files = await readSourceFiles();
     expect(files.length).toBeGreaterThan(0);
 
     const violations: string[] = [];
 
     for (const { name, sourceFile } of files) {
+      const objectLiteralVars = new Set<string>();
+
+      const collectObjectLiterals = (node: ts.Node): void => {
+        if (
+          ts.isVariableDeclaration(node) &&
+          ts.isIdentifier(node.name) &&
+          node.initializer &&
+          ts.isObjectLiteralExpression(node.initializer)
+        ) {
+          objectLiteralVars.add(node.name.text);
+        }
+        ts.forEachChild(node, collectObjectLiterals);
+      };
+      collectObjectLiterals(sourceFile);
+
       const visit = (node: ts.Node): void => {
-        // 1. Flag any variable initialized to an object literal whose type is Record<string, ...>
-        //    or has an index signature `{ [key: string]: ... }` (must use Map instead).
+        // 1. Flag any variable initialized to an object literal whose type is Record<string, ...>,
+        //    Readonly<Record<string, ...>>, or an index signature `{ [key: string]: ... }`.
         if (ts.isVariableDeclaration(node) && node.initializer && ts.isObjectLiteralExpression(node.initializer)) {
           if (node.type) {
-            const typeText = node.type.getText(sourceFile);
-            if (/^Record<\s*string\b/.test(typeText) || /^\{\s*\[[^\]]+:\s*string\]/.test(typeText)) {
+            const typeText = node.type.getText(sourceFile).replace(/\s+/g, ' ');
+            if (
+              /^(?:Readonly<\s*)?Record<\s*string\b/.test(typeText) ||
+              /^\{\s*(?:readonly\s+)?\[[^\]]+:\s*string\]/.test(typeText)
+            ) {
               const pos = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
               violations.push(
                 `${name}:${pos.line + 1}: plain-object dictionary "${node.name.getText(sourceFile)}" uses ${typeText}; use Map<string, ...> instead`,
@@ -42,7 +68,21 @@ describe('static security guards (BC-FZ-04 Map/Set dictionary discipline)', () =
           }
         }
 
-        // 2. Flag `in` operator checks (vulnerable to Object.prototype keys like "constructor" / "toString").
+        // 2. Flag dynamic bracket indexing `obj[expr]` on plain object-literal variables.
+        if (
+          ts.isElementAccessExpression(node) &&
+          ts.isIdentifier(node.expression) &&
+          objectLiteralVars.has(node.expression.text) &&
+          !ts.isStringLiteral(node.argumentExpression) &&
+          !ts.isNumericLiteral(node.argumentExpression)
+        ) {
+          const pos = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
+          violations.push(
+            `${name}:${pos.line + 1}: dynamic indexing "${node.getText(sourceFile)}" on plain object literal "${node.expression.text}"; use Map instead`,
+          );
+        }
+
+        // 3. Flag `in` operator checks (vulnerable to Object.prototype keys like "constructor" / "toString").
         if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.InKeyword) {
           const pos = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
           violations.push(

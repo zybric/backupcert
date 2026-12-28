@@ -7,6 +7,7 @@ import {
   detectBackupFormatFromHandle,
   detectFormatFromBuffer,
   MAX_GZIP_HEADER_BYTES,
+  MAX_GZIP_PREFLIGHT_MEMBERS,
   UnsupportedBackupFormatError,
 } from '../../src/format.js';
 
@@ -253,6 +254,83 @@ describe('detectFormatFromBuffer', () => {
         );
       } finally {
         await shortFh.close();
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('inspects multi-member concatenated gzip streams and rejects disguised archives or excessive empty-member chains (PR #7 P1-1)', async () => {
+    const emptyMember = zlib.gzipSync(Buffer.alloc(0));
+    const pgdmpMember = zlib.gzipSync(Buffer.from('PGDMP\x01\x0e\x00rest', 'binary'));
+
+    const ustarPayload = Buffer.alloc(512, 0);
+    ustarPayload.write('archive.sql', 0, 'ascii');
+    ustarPayload.write('ustar', 257, 'ascii');
+    const ustarMember = zlib.gzipSync(ustarPayload);
+
+    const doubleGzMember = zlib.gzipSync(zlib.gzipSync(Buffer.from('SELECT 1;\n', 'utf8')));
+
+    // Split PGDMP magic across two gzip members ("PGDM" + "P\x01\x0e\x00rest")
+    const splitMagic = Buffer.concat([
+      zlib.gzipSync(Buffer.from('PGDM', 'binary')),
+      zlib.gzipSync(Buffer.from('P\x01\x0e\x00rest', 'binary')),
+    ]);
+
+    // Empty member followed by large-header (>4096 B FCOMMENT) PGDMP member
+    const emptyPlusLargeHeaderPgdmp = Buffer.concat([
+      emptyMember,
+      buildGzipWithHeaderFields(Buffer.from('PGDMP\x01\x0e\x00rest', 'binary'), {
+        fcomment: 'c'.repeat(4500),
+      }),
+    ]);
+
+    // Excessive empty-member chain exceeding MAX_GZIP_PREFLIGHT_MEMBERS
+    const excessiveEmptyChain = Buffer.concat([
+      ...Array.from({ length: MAX_GZIP_PREFLIGHT_MEMBERS + 2 }, () => emptyMember),
+      zlib.gzipSync(Buffer.from('SELECT 1;\n', 'utf8')),
+    ]);
+
+    // Valid multi-member SQL dump must still be accepted as plain-gz
+    const validMultiMemberSql = Buffer.concat([
+      zlib.gzipSync(Buffer.from('-- a\n', 'utf8')),
+      zlib.gzipSync(Buffer.from('SELECT 1;\n', 'utf8')),
+    ]);
+
+    expect(detectFormatFromBuffer(validMultiMemberSql, 'valid-multi.sql.gz')).toBe('plain-gz');
+
+    const badMultiCases: Array<{ name: string; buf: Buffer }> = [
+      { name: 'empty-plus-pgdmp.sql.gz', buf: Buffer.concat([emptyMember, pgdmpMember]) },
+      { name: 'empty-plus-ustar.sql.gz', buf: Buffer.concat([emptyMember, ustarMember]) },
+      { name: 'empty-plus-double-gz.sql.gz', buf: Buffer.concat([emptyMember, doubleGzMember]) },
+      { name: 'split-pgdmp-magic.sql.gz', buf: splitMagic },
+      { name: 'empty-plus-large-hdr-pgdmp.sql.gz', buf: emptyPlusLargeHeaderPgdmp },
+      { name: 'excessive-empty-members.sql.gz', buf: excessiveEmptyChain },
+    ];
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-fmt-multi-'));
+    try {
+      const validFile = path.join(tmpDir, 'valid-multi.sql.gz');
+      await fsp.writeFile(validFile, validMultiMemberSql);
+      const validFh = await fsp.open(validFile, 'r');
+      try {
+        expect(await detectBackupFormatFromHandle(validFh, validFile)).toBe('plain-gz');
+      } finally {
+        await validFh.close();
+      }
+
+      for (const { name, buf } of badMultiCases) {
+        expect(() => detectFormatFromBuffer(buf, name), name).toThrow(UnsupportedBackupFormatError);
+        const filePath = path.join(tmpDir, name);
+        await fsp.writeFile(filePath, buf);
+        const fh = await fsp.open(filePath, 'r');
+        try {
+          await expect(detectBackupFormatFromHandle(fh, filePath), name).rejects.toThrow(
+            UnsupportedBackupFormatError,
+          );
+        } finally {
+          await fh.close();
+        }
       }
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true });

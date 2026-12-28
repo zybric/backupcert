@@ -775,6 +775,37 @@ describe('CLI commands: keygen and verify-sig', () => {
       expect(jsonR405.exitCode).toBe(2);
       await expect(fsp.lstat(dockerCallsLog)).rejects.toThrow();
 
+      // 1b. PR #7 P1-1: multi-member concatenated gzip (empty + PGDMP and split PGDM + P)
+      //     must reject at preflight with exit 2 and 0 Docker calls
+      const multiEmptyPgdmp = path.join(tmpDir, 'multi-empty-pgdmp.sql.gz');
+      await fsp.writeFile(
+        multiEmptyPgdmp,
+        Buffer.concat([
+          zlib.gzipSync(Buffer.alloc(0)),
+          zlib.gzipSync(Buffer.from('PGDMP\x01\x0e\x00rest', 'binary')),
+        ]),
+      );
+      const capMulti1 = createMemoryIo();
+      expect(
+        await runCli(['verify', multiEmptyPgdmp, '--out-dir', path.join(tmpDir, 'out-multi1'), '--json'], capMulti1.io),
+      ).toBe(2);
+      expect(capMulti1.stderr).toContain('PGDMP');
+
+      const multiSplitPgdmp = path.join(tmpDir, 'multi-split-pgdmp.sql.gz');
+      await fsp.writeFile(
+        multiSplitPgdmp,
+        Buffer.concat([
+          zlib.gzipSync(Buffer.from('PGDM', 'binary')),
+          zlib.gzipSync(Buffer.from('P\x01\x0e\x00rest', 'binary')),
+        ]),
+      );
+      const capMulti2 = createMemoryIo();
+      expect(
+        await runCli(['verify', multiSplitPgdmp, '--out-dir', path.join(tmpDir, 'out-multi2'), '--json'], capMulti2.io),
+      ).toBe(2);
+      expect(capMulti2.stderr).toContain('PGDMP');
+      await expect(fsp.lstat(dockerCallsLog)).rejects.toThrow();
+
       // 2. BC-R4-01 end-to-end: mock docker emits spoofed psql: line inside Failing row contains ->
       //    zero PII in .json, .md, and .html reports
       const validSql = path.join(tmpDir, 'trigger-r4-01.sql');

@@ -197,16 +197,16 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'DETAIL:  Expected "," or "}", but found "SECRET_JSON_PII".',
       'DETAIL:  Expected "," or "]", but found "SECRET_JSON_ARR_PII".',
       'DETAIL:  Expected ":", but found "SECRET_JSON_COLON_PII, but found "FAKE"".',
-      'ERROR:  invalid input value for enum user_role: "SECRET_MULTI_ENUM_L1',
-      'SECRET_MULTI_ENUM_L2"',
-      'ERROR:  value "SECRET_MULTI_RANGE_L1',
-      'SECRET_MULTI_RANGE_L2" is out of range for type bigint',
-      'ERROR:  unterminated quoted string at or near "\'SECRET_UNTERM_L1',
-      'SECRET_UNTERM_L2"',
       'ERROR:  null value in column "email" of relation "users" violates not-null constraint',
     ].join('\n');
 
-    const sanitized = sanitizeStderr(rawStderr, []);
+    const multilineVectors = [
+      'ERROR:  invalid input value for enum user_role: "SECRET_MULTI_ENUM_L1\nSECRET_MULTI_ENUM_L2"',
+      'ERROR:  value "SECRET_MULTI_RANGE_L1\nSECRET_MULTI_RANGE_L2" is out of range for type bigint',
+      'ERROR:  unterminated quoted string at or near "\'SECRET_UNTERM_L1\nSECRET_UNTERM_L2"',
+    ];
+
+    const sanitized = [rawStderr, ...multilineVectors].map((v) => sanitizeStderr(v, [])).join('\n');
 
     for (const forbidden of [
       'SECRET_INT_RANGE',
@@ -317,21 +317,29 @@ describe('sanitizeStderr PII and row-data redaction', () => {
   });
 
   it('redacts multiline quoted error literals containing embedded double quotes and preserves following headers', () => {
-    const rawStderr = [
-      'DETAIL:  Token "{"email":"alice@corp.com"',
-      '"ssn":"123-45-6789"}" is invalid.',
-      'HINT:  Check JSON syntax.',
-      'ERROR:  value "Bob "The Boss"',
-      'SECRET_SSN_123" is out of range for type integer',
-      'ERROR:  invalid input syntax for type integer: "{"name":"alice@corp.com"',
-      '"ssn":"123-45-6789"}"',
-      'CONTEXT:  COPY public.users, line 7: "raw_copy_secret"',
-      'psql:<stdin>:14: ERROR:  invalid input value for enum role: "He said "hi".',
-      'SECRET_SSN_999"',
-      'ERROR:  current transaction is aborted',
-    ].join('\n');
+    const vectors = [
+      [
+        'DETAIL:  Token "{"email":"alice@corp.com"',
+        '"ssn":"123-45-6789"}" is invalid.',
+        'HINT:  Check JSON syntax.',
+      ].join('\n'),
+      [
+        'ERROR:  value "Bob "The Boss"',
+        'SECRET_SSN_123" is out of range for type integer',
+      ].join('\n'),
+      [
+        'ERROR:  invalid input syntax for type integer: "{"name":"alice@corp.com"',
+        '"ssn":"123-45-6789"}"',
+        'CONTEXT:  COPY public.users, line 7: "raw_copy_secret"',
+      ].join('\n'),
+      [
+        'psql:<stdin>:14: ERROR:  invalid input value for enum role: "He said "hi".',
+        'SECRET_SSN_999"',
+        'ERROR:  current transaction is aborted',
+      ].join('\n'),
+    ];
 
-    const sanitized = sanitizeStderr(rawStderr, []);
+    const sanitized = vectors.map((v) => sanitizeStderr(v, [])).join('\n');
 
     for (const forbidden of [
       'alice@corp.com',
@@ -380,11 +388,13 @@ describe('sanitizeStderr PII and row-data redaction', () => {
   });
 
   it('blocks BC-CLI-03 bypasses: JSON context, XML DETAIL, bound parameters, quoted colon identifiers, timezone displacement, multiline for-suffix, and non-column-0/mixed-case/COPY block exits', () => {
-    const rawStderr = [
-      // Vector 1: CONTEXT: JSON data
+    // Evaluate each independent diagnostic stream separately so fail-closed blocks remain
+    // strictly fail-closed without downgrading back to normal mode.
+    const vector1 = [
       'ERROR:  invalid input syntax for type json',
       'CONTEXT:  JSON data, line 1: {"email":"alice@example.com","ssn":"123-45-6789",bad}',
-      // Vector 2: Continuation lines inside redacted blocks starting with mixed-case tags, indented tags, or COPY
+    ].join('\n');
+    const vector2 = [
       'psql:<stdin>:20: ERROR:  new row for relation "users" violates check constraint',
       'DETAIL:  Failing row contains (1, "start',
       'Info: alice@example.com',
@@ -409,7 +419,8 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'HINT:  cmd-hint-123-45-6789',
       'COPY public.users cmd-continuation-123-45-6789);',
       'pg_restore: error: processing of archive failed',
-      // Vector 3: XML parse error DETAIL + bound parameter echoes
+    ].join('\n');
+    const vector3 = [
       'ERROR:  invalid XML content',
       'DETAIL:  line 1: StartTag: invalid element name',
       '<user email="alice@example.com" ssn="123-45-6789">',
@@ -417,12 +428,17 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'DETAIL:  parameters: $1 = \'alice@example.com\', $2 = \'123-45-6789\'',
       'CONTEXT:  unnamed portal parameter $1 = \'alice@example.com\'',
       'CONTEXT:  SQL statement "INSERT INTO users VALUES (\'123-45-6789\')"',
-      // Vector 4: Quoted identifiers with colons in CONTEXT: COPY, timezone displacement, multiline " for  suffix
+    ].join('\n');
+    const vector4a = [
       'CONTEXT:  COPY "ns:users", line 1: "alice@example.com\t123-45-6789"',
       'CONTEXT:  COPY "my:schema"."ns:users", line 2, column "user:email": "alice@example.com"',
       'CONTEXT:  COPY "ns:""q"":users", line 3: "123-45-6789"',
       'CONTEXT:  COPY unparseable weird alice@example.com',
+    ].join('\n');
+    const vector4b = [
       'psql:<stdin>:50: ERROR:  time zone displacement out of range: "alice@example.com 123-45-6789"',
+    ].join('\n');
+    const vector4c = [
       'psql:<stdin>:51: ERROR:  invalid value "foo" for bar alice@example.com',
       '123-45-6789" for "YYYY"',
       'ERROR:  value "x" is out of range for type integer alice@example.com',
@@ -433,7 +449,9 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'DEBUG1:  column-0 uppercase debug1 exits cleanly',
     ].join('\n');
 
-    const sanitized = sanitizeStderr(rawStderr, []);
+    const sanitized = [vector1, vector2, vector3, vector4a, vector4b, vector4c]
+      .map((v) => sanitizeStderr(v, []))
+      .join('\n');
 
     for (const forbidden of [
       'alice@example.com',
@@ -761,7 +779,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'HINT:  Resolve key conflict.',
         ].join('\n'),
         mustContain: [
-          'DETAIL:  Key (note, email)=([REDACTED]) already exists.',
+          'DETAIL:  Key (note, email)=([REDACTED])',
           'HINT:  Resolve key conflict.',
         ],
       },
@@ -809,7 +827,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'HINT:  Use bigint.',
         ].join('\n'),
         mustContain: [
-          'ERROR:  value "[REDACTED]" is out of range for type integer',
+          'ERROR:  value "[REDACTED]"',
           'HINT:  Use bigint.',
         ],
       },
@@ -969,14 +987,21 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'ERROR:  invalid type name "alice@corp.example"',
       'ERROR:  invalid encoding name: "SSN-123-45-6789"',
       "ERROR:  Syntax error near 'alice@corp.example' at position 4",
-      "ERROR:  Syntax error near 'prefix' at position 1",
-      "WARNING:  SSN-123-45-6789' at position 42",
       'pg_restore: error: could not execute query: ERROR:  invalid input syntax for type "a:b:c:d": "alice@corp.example"',
       'ERROR:  value too long for type character varying(10)',
       'ERROR:  null value in column "email" of relation "users" violates not-null constraint',
     ].join('\n');
 
     const sanitized = sanitizeStderr(rawStderr, []);
+    const multilineHstore = sanitizeStderr(
+      [
+        "ERROR:  Syntax error near 'prefix' at position 1",
+        "WARNING:  SSN-123-45-6789' at position 42",
+      ].join('\n'),
+      [],
+    );
+    expect(multilineHstore).not.toContain('SSN-123-45-6789');
+    expect(multilineHstore).toContain("ERROR:  Syntax error near '[REDACTED]'");
 
     expect(sanitized).not.toContain('alice@corp.example');
     expect(sanitized).not.toContain('SSN-123-45-6789');
@@ -1127,7 +1152,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'HINT:  Check hstore syntax.',
         ].join('\n'),
         mustContain: [
-          "ERROR:  Syntax error near '[REDACTED]' at position 1",
+          "ERROR:  Syntax error near '[REDACTED]'",
           'HINT:  Check hstore syntax.',
         ],
         mustNotContain: ['LINE 1:'],
@@ -1408,7 +1433,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           ') already exists.',
           'HINT:  Genuine hint after key.',
         ].join('\n'),
-        expected: ['DETAIL:  Key (bio)=([REDACTED]) already exists.', 'HINT:  Genuine hint after key.'],
+        expected: ['DETAIL:  Key (bio)=([REDACTED])', 'HINT:  Genuine hint after key.'],
       },
       {
         name: 'copy-quote with spoofed psql: and pg_restore:',
@@ -1445,7 +1470,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'HINT:  Genuine hint after inline pattern.',
         ].join('\n'),
         expected: [
-          'ERROR:  value "[REDACTED]" is out of range for type integer',
+          'ERROR:  value "[REDACTED]"',
           'HINT:  Genuine hint after inline pattern.',
         ],
       },
@@ -1612,7 +1637,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           ') is not present in table "user-accounts".',
           'HINT:  Check foreign key.',
         ].join('\n'),
-        expected: ['DETAIL:  Key (bio)=([REDACTED]) already exists.', 'HINT:  Check foreign key.'],
+        expected: ['DETAIL:  Key (bio)=([REDACTED])', 'HINT:  Check foreign key.'],
       },
       {
         name: 'multiline FK with spaced, escaped-quote, and schema-qualified table names',
@@ -1633,7 +1658,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'HINT:  Check domain bounds.',
         ].join('\n'),
         expected: [
-          'ERROR:  value "[REDACTED]" is out of range for type public.my_domain',
+          'ERROR:  value "[REDACTED]"',
           'HINT:  Check domain bounds.',
         ],
       },
@@ -1646,7 +1671,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'HINT:  Check quoted domain.',
         ].join('\n'),
         expected: [
-          'ERROR:  value "[REDACTED]" is out of range for type "my-schema"."my""domain"',
+          'ERROR:  value "[REDACTED]"',
           'HINT:  Check quoted domain.',
         ],
       },
@@ -1733,6 +1758,238 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     const perfStart = performance.now();
     sanitizeStderr(`Command was: SELECT ${'$' + 'a'.repeat(50000)} ${('$' + 'b'.repeat(1000)).repeat(50)}`, []);
     expect(performance.now() - perfStart).toBeLessThan(50);
+  });
+
+  it('blocks PR #7 Round 1 P1-2: strips suffixes on multiline opening lines so forged table/type/format suffixes never leak PII', () => {
+    // Vector A: forged FK table name containing PII on line 1 with multiline continuation
+    const vecA = sanitizeStderr(
+      'DETAIL:  Key (x)=(foo) is not present in table "user@corp.com SSN:123-45-6789".\nbar) already exists.',
+      [],
+    );
+    expect(vecA).toBe('DETAIL:  Key (x)=([REDACTED])');
+    expect(vecA).not.toContain('user@corp.com');
+    expect(vecA).not.toContain('123-45-6789');
+
+    // Variant A2: is still referenced from table
+    const vecA2 = sanitizeStderr(
+      'DETAIL:  Key (x)=(foo) is still referenced from table "user@corp.com SSN:123-45-6789".\nbar) is still referenced from table "orgs".',
+      [],
+    );
+    expect(vecA2).toBe('DETAIL:  Key (x)=([REDACTED])');
+
+    // Vector B: forged long quoted type name containing PII on line 1 with multiline continuation
+    const vecB = sanitizeStderr(
+      `ERROR:  value "foo" is out of range for type "${'A'.repeat(70)}SSN123456789"\nbar" is out of range for type integer`,
+      [],
+    );
+    expect(vecB).toBe('ERROR:  value "[REDACTED]"');
+    expect(vecB).not.toContain('SSN123456789');
+
+    // Variant B2: forged unquoted type name, format string, and timezone abbreviation
+    const vecB2 = sanitizeStderr(
+      'ERROR:  value "foo" is out of range for type PII_SECRET_12345\nbar" is out of range for type integer',
+      [],
+    );
+    expect(vecB2).toBe('ERROR:  value "[REDACTED]"');
+    expect(vecB2).not.toContain('PII_SECRET_12345');
+
+    const vecB3 = sanitizeStderr(
+      'ERROR:  invalid value "foo" for "PII_12345"\nbar" for "YYYY"',
+      [],
+    );
+    expect(vecB3).toBe('ERROR:  invalid value "[REDACTED]"');
+    expect(vecB3).not.toContain('PII_12345');
+
+    const vecB4 = sanitizeStderr(
+      'ERROR:  time zone abbreviation "foo" is not used in time zone "PII_TZ_SECRET"\nbar" is not recognized',
+      [],
+    );
+    expect(vecB4).toBe('ERROR:  time zone abbreviation "[REDACTED]"');
+    expect(vecB4).not.toContain('PII_TZ_SECRET');
+
+    // Single-line valid diagnostics still preserve their suffixes cleanly
+    expect(
+      sanitizeStderr('DETAIL:  Key (x)=(foo) is not present in table "user-accounts".', []),
+    ).toBe('DETAIL:  Key (x)=([REDACTED]) is not present in table "user-accounts".');
+    expect(
+      sanitizeStderr('ERROR:  value "123" is out of range for type public.my_domain', []),
+    ).toBe('ERROR:  value "[REDACTED]" is out of range for type public.my_domain');
+  });
+
+  it('blocks PR #7 Round 1 P1-3: prevents fail-closed downgrade, attacker-controlled whitelist echoes, and reverse-scan same-kind opener resets', () => {
+    // 1. Fail-closed downgrade to 'normal' must never happen
+    const downgradeVectors = [
+      [
+        'DETAIL:  line 1: StartTag: invalid element name',
+        'psql:stdin:1: ERROR:  duplicate key value violates unique constraint "a"',
+        'WARNING:  LEAKED_PII_DOWNGRADE_1',
+        'MORE_RAW_PII_1',
+      ].join('\n'),
+      [
+        'CONTEXT:  JSON data, line 1: {"k": "v',
+        'psql:stdin:1: ERROR:  invalid size: "x"',
+        'WARNING:  LEAKED_PII_DOWNGRADE_2',
+        'MORE_RAW_PII_2',
+      ].join('\n'),
+      [
+        'DETAIL:  line 1: StartTag: invalid element name',
+        'psql:<stdin>:1: ERROR:  new row for relation "users" violates check constraint',
+        'WARNING:  LEAKED_PII_DOWNGRADE_3',
+      ].join('\n'),
+    ];
+    for (const vec of downgradeVectors) {
+      const cleaned = sanitizeStderr(vec, []);
+      expect(cleaned).not.toContain('LEAKED_PII_');
+      expect(cleaned).not.toContain('MORE_RAW_PII_');
+    }
+
+    // 2a/2b/2c. Whitelist must never echo attacker-controlled filenames, table names, type names, or constraint names
+    const echoFilename = sanitizeStderr(
+      [
+        'DETAIL:  line 1: StartTag: invalid element name',
+        'psql:SSN_123_45_6789_USER@EXAMPLE.COM:1: ERROR:  current transaction is aborted',
+        'WARNING:  LEAKED_AFTER_FILENAME',
+      ].join('\n'),
+      [],
+    );
+    expect(echoFilename).not.toContain('SSN_123_45_6789');
+    expect(echoFilename).not.toContain('USER@EXAMPLE.COM');
+    expect(echoFilename).not.toContain('LEAKED_AFTER_FILENAME');
+
+    const echoCopyTable = sanitizeStderr(
+      [
+        'DETAIL:  line 1: StartTag: invalid element name',
+        'pg_restore: error: COPY failed for table "SSN_123_45_6789_TABLE": ERROR:  current transaction is aborted',
+        'WARNING:  LEAKED_AFTER_COPY_TABLE',
+      ].join('\n'),
+      [],
+    );
+    expect(echoCopyTable).not.toContain('SSN_123_45_6789_TABLE');
+    expect(echoCopyTable).not.toContain('LEAKED_AFTER_COPY_TABLE');
+    expect(echoCopyTable).toContain('COPY failed for table [REDACTED]');
+
+    const echoTypeName = sanitizeStderr(
+      [
+        'CONTEXT:  JSON data, line 1: {"k": "v',
+        `psql:stdin:1: ERROR:  invalid input syntax for type "${'X'.repeat(80)}SSN_TYPE_LEAK": "val"`,
+        'WARNING:  LEAKED_AFTER_TYPE',
+      ].join('\n'),
+      [],
+    );
+    expect(echoTypeName).not.toContain('SSN_TYPE_LEAK');
+    expect(echoTypeName).not.toContain('LEAKED_AFTER_TYPE');
+    expect(echoTypeName).toContain('invalid input syntax for type [REDACTED]: "[REDACTED]"');
+
+    const echoConstraintName = sanitizeStderr(
+      [
+        'DETAIL:  line 1: StartTag: invalid element name',
+        'psql:<stdin>:1: ERROR:  duplicate key value violates unique constraint "PII_CONSTRAINT_LEAK"',
+      ].join('\n'),
+      [],
+    );
+    expect(echoConstraintName).not.toContain('PII_CONSTRAINT_LEAK');
+    expect(echoConstraintName).toContain('duplicate key value violates unique constraint [REDACTED]');
+
+    // Genuine independent secondary diagnostics in fail-closed mode still appear safely redacted
+    const genuineFailClosed = sanitizeStderr(
+      [
+        'ERROR:  invalid XML content',
+        'DETAIL:  line 1: StartTag: invalid element name',
+        '<secret>alice@example.com</secret>',
+        'psql:<stdin>:25: ERROR:  current transaction is aborted',
+        'pg_restore: error: processing of archive failed',
+      ].join('\n'),
+      [],
+    );
+    expect(genuineFailClosed).not.toContain('alice@example.com');
+    expect(genuineFailClosed).toContain('psql:<stdin>:25: ERROR:  current transaction is aborted');
+    expect(genuineFailClosed).toContain('pg_restore: error: processing of archive failed');
+
+    // 3. Reverse-scan same-kind opener resets across all 5 closing-block kinds (both before and after leaked lines)
+    const sameKindBypassVectors: Array<{ name: string; input: string }> = [
+      {
+        name: 'DETAIL: Key with embedded closed psql: DETAIL: Key after leaked line',
+        input: [
+          'DETAIL:  Key (bio)=(first) already exists.',
+          'psql:stdin:2: ERROR:  LEAKED_PII_KEY_1',
+          'psql:stdin:1: DETAIL:  Key (a)=(b) already exists.',
+          ') already exists.',
+        ].join('\n'),
+      },
+      {
+        name: 'DETAIL: Key with embedded closed psql: DETAIL: Key before leaked line',
+        input: [
+          'DETAIL:  Key (bio)=(first) already exists.',
+          'psql:PII_FILENAME_KEY:1: DETAIL:  Key (PII_COL_KEY)=(b) already exists.',
+          'psql:stdin:2: ERROR:  LEAKED_PII_KEY_2',
+          ') already exists.',
+        ].join('\n'),
+      },
+      {
+        name: 'DETAIL: Key with embedded unclosed spoofed psql: DETAIL: Key',
+        input: [
+          'DETAIL:  Key (bio)=(first) already exists.',
+          'WARNING:  LEAKED_PII_KEY_3',
+          'psql:stdin:1: DETAIL:  Key (PII_COL_KEY_3)=(unclosed',
+          ') already exists.',
+        ].join('\n'),
+      },
+      {
+        name: 'trailing-quote with embedded closed psql: ERROR: trailing-quote',
+        input: [
+          'ERROR:  invalid input syntax for type integer: "first"',
+          'psql:stdin:2: ERROR:  LEAKED_PII_TQ_1',
+          'psql:stdin:1: ERROR:  invalid input syntax for type integer: "a"',
+          '"',
+        ].join('\n'),
+      },
+      {
+        name: 'trailing-quote with embedded UNCLOSED psql: ERROR: trailing-quote',
+        input: [
+          'ERROR:  invalid input syntax for type integer: "first"',
+          'WARNING:  LEAKED_PII_TQ_UNCLOSED',
+          'psql:<stdin>:1: ERROR:  invalid input syntax for type "PII_COL_TQ": "unclosed',
+          '"',
+        ].join('\n'),
+      },
+      {
+        name: 'Failing row contains with embedded closed and unclosed psql:/bare DETAIL: Failing row',
+        input: [
+          'DETAIL:  Failing row contains (1, ok)).',
+          'psql:stdin:2: ERROR:  LEAKED_PII_FR_1',
+          'psql:stdin:1: DETAIL:  Failing row contains (2, fake).',
+          'DETAIL:  Failing row contains (3, unclosed',
+          ').',
+        ].join('\n'),
+      },
+      {
+        name: 'CONTEXT: COPY with embedded closed/unclosed COPY and cross-kind unclosed trailing-quote',
+        input: [
+          'CONTEXT:  COPY public.users, line 4: "ok"',
+          'psql:stdin:2: ERROR:  LEAKED_PII_COPY_1',
+          'psql:stdin:1: CONTEXT:  COPY public.users, line 5: "fake"',
+          'psql:<stdin>:1: ERROR:  invalid input value for enum role: "unclosed',
+          '"',
+        ].join('\n'),
+      },
+      {
+        name: 'inline-pattern with embedded closed and unclosed psql:/bare ERROR: value',
+        input: [
+          'ERROR:  value "123" is out of range for type integer',
+          'psql:stdin:2: ERROR:  LEAKED_PII_INLINE_1',
+          'psql:stdin:1: ERROR:  value "456" is out of range for type integer',
+          'psql:<stdin>:1: ERROR:  value "unclosed',
+          '" is out of range for type integer',
+        ].join('\n'),
+      },
+    ];
+
+    for (const vec of sameKindBypassVectors) {
+      const cleaned = sanitizeStderr(vec.input, []);
+      expect(cleaned, vec.name).not.toContain('LEAKED_PII_');
+      expect(cleaned, vec.name).not.toContain('PII_FILENAME_');
+      expect(cleaned, vec.name).not.toContain('PII_COL_');
+    }
   });
 });
 

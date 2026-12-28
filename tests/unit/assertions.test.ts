@@ -178,6 +178,10 @@ describe('parseSqlAssertion & evaluateSqlStdout', () => {
     const withEarlyEmoji = `${'a'.repeat(58)}\u{1F600}bbbbb`;
     const kept = sanitizeScalarValue(withEarlyEmoji);
     expect(kept).toBe(`${'a'.repeat(58)}\u{1F600}b...`);
+
+    // Lone UTF-16 surrogates anywhere in the string are stripped cleanly
+    expect(sanitizeScalarValue('abc\uD800def\uDC00ghi')).toBe('abcdefghi');
+    expect(sanitizeScalarValue('\uDC00leading\uD800')).toBe('leading');
   });
 });
 
