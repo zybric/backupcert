@@ -47,7 +47,7 @@ export function formatMarkdownInlineCode(
 ): string {
   let normalized = input.replace(/\r\n|\r|\n/g, ' ');
   if (options?.inTableCell) {
-    normalized = normalized.replace(/\|/g, '\\|');
+    normalized = normalized.replace(/(\\*)\|/g, '$1$1\\|');
   }
   if (normalized.length === 0) {
     return '_(empty)_';

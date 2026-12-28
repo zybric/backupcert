@@ -32,9 +32,10 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       '  ^',
       "STATEMENT:  INSERT INTO public.users VALUES (2, 'eve@example.com', 'pw-999');",
       'pg_restore: error: could not execute query: ERROR:  null value in column "email"',
-      "Command was: INSERT INTO public.users (email) VALUES ('fiona@example.com');",
       'DETAIL:  Key (org_id, email)=(7, grace@example.com) is not present in table "orgs".',
       'CONTEXT:  COPY public.users, line 9, column email: "heidi@example.com"',
+      "Command was: INSERT INTO public.users (email) VALUES ('fiona@example.com');",
+      'pg_restore: warning: errors ignored on restore: 1',
       'auth leak ephemeral_pw_xyz123',
     ].join('\n');
 
@@ -397,10 +398,15 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       '  DETAIL: indented-123-45-6789',
       '  HINT: indented-secret',
       'trailing-row-secret-after-bypass-attempts").',
+      'HINT:  Safe structural hint after redacted block.',
       'Command was: INSERT INTO public.users VALUES (1,',
       'Info: cmd-continuation-alice@example.com',
+      'INFO: alice@example.com',
+      'ERROR:  alice@example.com',
+      'DETAIL:  Key (email)=(alice@example.com) already exists.',
+      'HINT:  cmd-hint-123-45-6789',
       'COPY public.users cmd-continuation-123-45-6789);',
-      'HINT:  Safe structural hint after redacted block.',
+      'pg_restore: error: processing of archive failed',
       // Vector 3: XML parse error DETAIL + bound parameter echoes
       'ERROR:  invalid XML content',
       'DETAIL:  line 1: StartTag: invalid element name',
@@ -437,6 +443,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'indented-secret',
       'trailing-row-secret-after-bypass-attempts',
       'cmd-continuation',
+      'cmd-hint',
       '<user',
       'StartTag',
       'bar ',
@@ -447,6 +454,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
 
     expect(sanitized).toContain('CONTEXT:  JSON data, line 1: [REDACTED]');
     expect(sanitized).toContain('HINT:  Safe structural hint after redacted block.');
+    expect(sanitized).toContain('pg_restore: error: processing of archive failed');
     expect(sanitized).toContain('CONTEXT:  COPY "ns:users", line 1: [REDACTED]');
     expect(sanitized).toContain(
       'CONTEXT:  COPY "my:schema"."ns:users", line 2, column "user:email": [REDACTED]',
@@ -458,6 +466,66 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     expect(sanitized).toContain('ERROR:  time zone "[REDACTED]"');
     expect(sanitized).toContain('LOG:  column-0 uppercase log exits cleanly');
     expect(sanitized).toContain('DEBUG1:  column-0 uppercase debug1 exits cleanly');
+  });
+
+  it('prevents Command was: and DETAIL: multiline block escapes via single-space tags, bare tags, and fake tool prefixes', () => {
+    const commandBlockStderr = [
+      "Command was: INSERT INTO notes(body) VALUES ('line1",
+      'INFO: alice@example.com',
+      'ERROR:  alice@example.com',
+      'WARNING:  123-45-6789',
+      'psql:restore.sql:12: ERROR:  fake-inside-command-alice@example.com',
+      "123-45-6789');",
+      'pg_restore: error: could not execute query: ERROR:  permission denied',
+    ].join('\n');
+
+    const cleanedCmd = sanitizeStderr(commandBlockStderr, []);
+    expect(cleanedCmd).not.toContain('alice@example.com');
+    expect(cleanedCmd).not.toContain('123-45-6789');
+    expect(cleanedCmd).not.toContain('fake-inside-command');
+    expect(cleanedCmd).toContain('Command was: [REDACTED]');
+    expect(cleanedCmd).toContain('pg_restore: error: could not execute query: ERROR:  permission denied');
+
+    const detailBlockStderr = [
+      'DETAIL:  Failing row contains (1, "line1',
+      'INFO: alice@example.com',
+      'ERROR: 123-45-6789',
+      'psql: fake alice@example.com',
+      'pg_restore: fake 123-45-6789',
+      'tail-secret").',
+      'psql:restore.sql:12: ERROR:  current transaction is aborted',
+    ].join('\n');
+
+    const cleanedDetail = sanitizeStderr(detailBlockStderr, []);
+    expect(cleanedDetail).not.toContain('alice@example.com');
+    expect(cleanedDetail).not.toContain('123-45-6789');
+    expect(cleanedDetail).not.toContain('tail-secret');
+    expect(cleanedDetail).toContain('DETAIL:  Failing row contains ([REDACTED]).');
+    expect(cleanedDetail).toContain('psql:restore.sql:12: ERROR:  current transaction is aborted');
+  });
+
+  it('redacts PostgreSQL 16 interval field, unterminated literal/comment, and invalid Unicode escape ERROR lines', () => {
+    const rawStderr = [
+      'ERROR:  interval field value out of range: "alice@example.com"',
+      'ERROR:  unterminated dollar-quoted string at or near "$$alice@example.com"',
+      'ERROR:  unterminated bit string literal at or near "b\'alice@example.com"',
+      'ERROR:  unterminated /* comment at or near "/* alice@example.com"',
+      'ERROR:  unterminated hexadecimal string literal at or near "0xalice@example.com"',
+      'ERROR:  invalid Unicode escape at or near "\\u1234alice@example.com"',
+      'ERROR:  invalid Unicode escape value at or near "\\u0000alice@example.com"',
+    ].join('\n');
+
+    const sanitized = sanitizeStderr(rawStderr, []);
+    expect(sanitized).not.toContain('alice@example.com');
+    expect(sanitized).toContain('ERROR:  interval field value out of range: "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  unterminated dollar-quoted string at or near "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  unterminated bit string literal at or near "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  unterminated /* comment at or near "[REDACTED]"');
+    expect(sanitized).toContain(
+      'ERROR:  unterminated hexadecimal string literal at or near "[REDACTED]"',
+    );
+    expect(sanitized).toContain('ERROR:  invalid Unicode escape at or near "[REDACTED]"');
+    expect(sanitized).toContain('ERROR:  invalid Unicode escape value at or near "[REDACTED]"');
   });
 });
 
@@ -485,6 +553,9 @@ describe('hardened Docker run & read-only psql execution args', () => {
     ).toThrow();
     expect(() =>
       buildDockerRunArgs({ pgImage: 'postgres:16 --rm', keepContainer: false, containerName: 'c1' }),
+    ).toThrow();
+    expect(() =>
+      buildDockerRunArgs({ pgImage: 'postgres:16\x07alpine', keepContainer: false, containerName: 'c1' }),
     ).toThrow();
   });
 

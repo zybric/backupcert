@@ -48,8 +48,14 @@ export function generateContainerName(): string {
 // Column-0 uppercase-only PostgreSQL diagnostic prefixes; never match indented or mixed-case continuation lines.
 const PG_SEVERITY_TAG_RE =
   /^(ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|LOG|DEBUG[1-5]|DETAIL|HINT|CONTEXT):(?:\s{0,16}|$)/;
+// When exiting a redacted multiline block, strictly require libpq's canonical 2+ spaces after the tag.
+const PG_STRICT_SEVERITY_TAG_RE =
+  /^(ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|LOG|DEBUG[1-5]|DETAIL|HINT|CONTEXT):\s{2,16}/;
 const PG_STMT_TAG_RE = /^(?:LINE\s{1,8}\d{1,10}|STATEMENT|QUERY|Command was):/;
 const PG_TOOL_PREFIX_RE = /^(?:psql|pg_restore):/;
+const PG_STRICT_PSQL_RE = /^psql:[^:\n]+:\d+:/;
+const PG_STRICT_PG_RESTORE_RE =
+  /^pg_restore:\s{1,4}(?:error|warning|detail|hint|while PROCESSING|from TOC)(?::|\s|$)/;
 const PG_TOOL_NESTED_SEV_RE =
   /^(ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|LOG|DEBUG[1-5]|DETAIL|HINT|CONTEXT):(?:\s{0,16}|$)/i;
 
@@ -61,7 +67,7 @@ const MAX_DETAIL_SUFFIX_TAIL_CHARS = 256;
 const FAILING_ROW_PREFIX_RE = /^(?:Partition key of the\s{1,8})?Failing row contains\s{0,8}\(/i;
 const DETAIL_KEY_START_RE = /^Key\s{1,8}\(/i;
 const DETAIL_KEY_SAFE_SUFFIX_RE =
-  /\)\s{1,8}(already exists\.?|is not present in table "[a-zA-Z0-9_.$]{1,63}"\.?|is still referenced from table "[a-zA-Z0-9_.$]{1,63}"\.?)$/i;
+  /\)\s{1,8}(already exists\.|is not present in table "[a-zA-Z0-9_.$]{1,63}"\.|is still referenced from table "[a-zA-Z0-9_.$]{1,63}"\.)$/i;
 const CONTEXT_JSON_DATA_PREFIX_RE = /^JSON data,\s{0,4}line\s{1,4}\d{1,12}:\s{0,8}/;
 
 // Anchored, bounded prefixes for PostgreSQL messages whose trailing double-quoted literal echoes user data.
@@ -69,7 +75,7 @@ const CONTEXT_JSON_DATA_PREFIX_RE = /^JSON data,\s{0,4}line\s{1,4}\d{1,12}:\s{0,
 const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
   /^invalid input syntax for(?:\s{1,4}type)?\s{1,4}[^:\n]{1,128}:\s{0,8}"/i,
   /^invalid input value for enum\s{1,4}[^:\n]{1,128}:\s{0,8}"/i,
-  /^(?:date\/time(?:\s{1,4}field)?|timestamp|time|interval)\s{1,4}(?:value\s{1,4})?out of range:\s{0,8}"/i,
+  /^(?:date\/time|timestamp|time|interval)(?:\s{1,4}field)?\s{1,4}(?:value\s{1,4})?out of range:\s{0,8}"/i,
   /^time\s{1,4}zone\s{1,4}displacement\s{1,4}out of range:\s{0,8}"/i,
   /^malformed\s{1,4}(?:array|record|range|multirange)\s{1,4}literal:\s{0,8}"/i,
   /^value too long for type\s{1,4}[^:\n]{1,128}:\s{0,8}"/i,
@@ -78,7 +84,7 @@ const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
   /^invalid\s{1,4}(?:hexadecimal|octal|binary)\s{1,4}digit:\s{0,8}"/i,
   /^invalid value for parameter\s{1,4}"[^"\n]{1,128}":\s{0,8}"/i,
   /^Expected\s{1,4}[^\n]{1,128}?,\s{0,4}but found\s{1,4}"/i,
-  /^(?:syntax error|trailing junk after [^:\n]{1,128}|unterminated quoted (?:string|identifier))\s{1,4}at or near\s{1,4}"/i,
+  /^(?:syntax error|trailing junk after [^:\n]{1,128}|unterminated [^\n":]{1,64}|invalid Unicode escape[^\n":]{0,64})\s{1,4}at or near\s{1,4}"/i,
   /^(?:unrecognized|invalid)\s{1,4}unit\s{1,4}"/i,
 ];
 
@@ -122,21 +128,26 @@ const PG_INLINE_QUOTED_PATTERNS: ReadonlyArray<{
 ];
 
 type ParsedPgLine =
-  | { kind: 'stmt'; header: string }
+  | { kind: 'stmt'; header: string; isCommandWas: boolean }
   | { kind: 'diagnostic'; prefix: string; tag: string; body: string }
   | { kind: 'other' };
 
-function parsePgDiagnosticLine(originalLine: string): ParsedPgLine {
+function parsePgDiagnosticLine(originalLine: string, strictExit: boolean): ParsedPgLine {
   // Strictly require column-0 headers (no leading whitespace) so indented continuation
   // lines inside multiline redacted blocks can never exit inRedactedBlock.
   const head = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
 
   const stmtMatch = PG_STMT_TAG_RE.exec(head);
   if (stmtMatch) {
-    return { kind: 'stmt', header: stmtMatch[0] };
+    return {
+      kind: 'stmt',
+      header: stmtMatch[0],
+      isCommandWas: stmtMatch[0] === 'Command was:',
+    };
   }
 
-  const sevMatch = PG_SEVERITY_TAG_RE.exec(head);
+  const sevRe = strictExit ? PG_STRICT_SEVERITY_TAG_RE : PG_SEVERITY_TAG_RE;
+  const sevMatch = sevRe.exec(head);
   if (sevMatch) {
     const tag = sevMatch[1] ?? '';
     const prefixEnd = sevMatch[0].length;
@@ -148,7 +159,11 @@ function parsePgDiagnosticLine(originalLine: string): ParsedPgLine {
     };
   }
 
-  if (PG_TOOL_PREFIX_RE.test(head)) {
+  const matchesTool = strictExit
+    ? PG_STRICT_PSQL_RE.test(head) || PG_STRICT_PG_RESTORE_RE.test(head)
+    : PG_TOOL_PREFIX_RE.test(head);
+
+  if (matchesTool) {
     let fallback: { prefixEnd: number; tag: string } | null = null;
     let searchFrom = head.indexOf(':');
     let colonsSeen = 0;
@@ -163,7 +178,11 @@ function parsePgDiagnosticLine(originalLine: string): ParsedPgLine {
 
       const nestedStmt = PG_STMT_TAG_RE.exec(sub);
       if (nestedStmt) {
-        return { kind: 'stmt', header: head.slice(0, afterColon + nestedStmt[0].length) };
+        return {
+          kind: 'stmt',
+          header: head.slice(0, afterColon + nestedStmt[0].length),
+          isCommandWas: nestedStmt[0] === 'Command was:',
+        };
       }
 
       const nestedSev = PG_TOOL_NESTED_SEV_RE.exec(sub);
@@ -517,13 +536,28 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
   const lines = clean.split('\n');
   const sanitizedLines: string[] = [];
   let inRedactedBlock = false;
+  let inCommandBlock = false;
 
   for (const originalLine of lines) {
-    const parsed = parsePgDiagnosticLine(originalLine);
+    // Once inside a pg_restore `Command was:` multiline SQL block, ONLY a structured
+    // `pg_restore:` diagnostic line may exit; bare severity tags (even with 2 spaces) stay dropped.
+    if (inCommandBlock) {
+      const head = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
+      if (!PG_STRICT_PG_RESTORE_RE.test(head)) {
+        continue;
+      }
+      inCommandBlock = false;
+      inRedactedBlock = false;
+    }
+
+    const parsed = parsePgDiagnosticLine(originalLine, inRedactedBlock);
 
     if (parsed.kind === 'stmt') {
       sanitizedLines.push(`${parsed.header} [REDACTED]`);
       inRedactedBlock = true;
+      if (parsed.isCommandWas) {
+        inCommandBlock = true;
+      }
       continue;
     }
 
@@ -948,7 +982,7 @@ export function buildDockerRunArgs(params: {
   containerName: string;
 }): string[] {
   const image = params.pgImage.trim();
-  if (!image || image.startsWith('-') || /\s/.test(image)) {
+  if (!image || image.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(image)) {
     throw new Error(`Invalid PostgreSQL Docker image "${params.pgImage}"`);
   }
 

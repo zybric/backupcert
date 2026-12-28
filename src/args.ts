@@ -180,9 +180,9 @@ function parseVerifyArgs(argv: string[]): VerifyOptions | HelpOptions {
       case '--pg-image': {
         const res = consumeValue(argv, i, flag, inlineValue);
         pgImage = res.value.trim();
-        if (!pgImage || pgImage.startsWith('-') || /\s/.test(pgImage)) {
+        if (!pgImage || pgImage.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(pgImage)) {
           throw new CliUsageError(
-            `Invalid --pg-image "${res.value}". Image name must not be empty, start with "-", or contain whitespace.`,
+            `Invalid --pg-image "${res.value}". Image name must not be empty, start with "-", or contain whitespace or control characters.`,
           );
         }
         i = res.nextIndex;

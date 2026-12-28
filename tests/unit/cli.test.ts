@@ -92,6 +92,12 @@ describe('CLI argument parsing', () => {
     expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16 --privileged'])).toThrow(
       CliUsageError,
     );
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16\x07alpine'])).toThrow(
+      CliUsageError,
+    );
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16\x7falpine'])).toThrow(
+      CliUsageError,
+    );
 
     const defaults = parseCliArgs(['verify', 'a.sql']);
     expect(defaults.command).toBe('verify');

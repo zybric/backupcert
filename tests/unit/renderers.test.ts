@@ -107,6 +107,16 @@ describe('report renderers', () => {
     );
     expect(formatMarkdownInlineCode('a``b\nc', { inTableCell: true })).toBe('```a``b c```');
     expect(formatMarkdownInlineCode('a|b', { inTableCell: true })).toBe('`a\\|b`');
+    // Odd-backslash invariant for GFM table pipe escapes (\| -> \\\|, \\| -> \\\\\|)
+    expect(
+      formatMarkdownInlineCode('users\\| ![beacon](https://evil.example/p.png)', { inTableCell: true }),
+    ).toBe('`users\\\\\\| ![beacon](https://evil.example/p.png)`');
+    expect(
+      formatMarkdownInlineCode('users\\\\| ![beacon](https://evil.example/p.png)', {
+        inTableCell: true,
+      }),
+    ).toBe('`users\\\\\\\\\\| ![beacon](https://evil.example/p.png)`');
+    expect(escapeMarkdownText('a\\|b and c\\\\|d')).toBe('a\\\\\\|b and c\\\\\\\\\\|d');
     expect(formatMarkdownCodeBlock('line1\n```\n## PASS\n![p](https://evil.example/p)', 'text')).toBe(
       '````text\nline1\n```\n## PASS\n![p](https://evil.example/p)\n````',
     );
@@ -152,6 +162,18 @@ describe('report renderers', () => {
           columnCount: 2,
           rowCount: 1,
         },
+        {
+          schema: 'public',
+          table: 'users\\| ![beacon](https://evil.example/p.png)',
+          columnCount: 1,
+          rowCount: 1,
+        },
+        {
+          schema: 'public',
+          table: 'users\\\\| ![beacon2](https://evil.example/p2.png)',
+          columnCount: 1,
+          rowCount: 1,
+        },
       ],
       assertions: [
         {
@@ -180,9 +202,11 @@ describe('report renderers', () => {
     // 2. errorSummary contains 4-backtick run, so outer fence must be 5 backticks
     expect(md).toContain('`````text\nERROR: bad\n```\n## PASS\n![pixel](https://evil.example/p)\n````\ntrailing\n`````');
 
-    // 3. File name, schema, table name use dynamic backticks and escaped pipes
+    // 3. File name, schema, table names use dynamic backticks and odd-backslash escaped pipes
     expect(md).toContain('``nightly`![f](https://evil.example/f)`\\|evil.dump``');
     expect(md).toContain('| ``pub`lic`` | ``users` ![t](https://evil.example/t) `\\|col`` | 2 | 1 |');
+    expect(md).toContain('| `public` | `users\\\\\\| ![beacon](https://evil.example/p.png)` | 1 | 1 |');
+    expect(md).toContain('| `public` | `users\\\\\\\\\\| ![beacon2](https://evil.example/p2.png)` | 1 | 1 |');
 
     // 4. Non-code assertion detail escapes image/link/HTML/pipe metacharacters
     expect(md).toContain(
