@@ -22,6 +22,7 @@ import {
   verifySignedReport,
 } from './crypto.js';
 import { DockerUnavailableError } from './docker.js';
+import { UnsupportedBackupFormatError } from './format.js';
 import { TOOL_NAME, TOOL_VERSION, VerifySigResult } from './types.js';
 import { runVerifyWorkflow } from './verify.js';
 
@@ -276,7 +277,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       err instanceof AssertionValidationError ||
       err instanceof DockerUnavailableError ||
       err instanceof KeyError ||
-      err instanceof ReportFormatError
+      err instanceof ReportFormatError ||
+      err instanceof UnsupportedBackupFormatError
     ) {
       io.stderr(`Error: ${err.message}`);
       return 2;

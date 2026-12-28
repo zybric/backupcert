@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -226,18 +227,92 @@ export interface VerifyWorkflowResult {
   exitCode: 0 | 1;
 }
 
+export async function assertSafeOutputDestination(
+  targetPath: string,
+  label: string,
+): Promise<void> {
+  let stats: fs.Stats;
+  try {
+    stats = await fsp.lstat(targetPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      return;
+    }
+    if (code === 'ENOTDIR') {
+      throw new Error(`Output directory path is not a directory for ${label}: ${targetPath}`);
+    }
+    throw err;
+  }
+
+  if (stats.isSymbolicLink()) {
+    throw new Error(`Refusing to write ${label} through symbolic link: ${targetPath}`);
+  }
+  if (stats.isDirectory()) {
+    throw new Error(`Target ${label} path is a directory: ${targetPath}`);
+  }
+}
+
+export async function writeOutputFileSafely(
+  targetPath: string,
+  content: string,
+  mode: number,
+  label: string,
+): Promise<void> {
+  await assertSafeOutputDestination(targetPath, label);
+
+  const tmpPath = path.join(
+    path.dirname(targetPath),
+    `.${path.basename(targetPath)}.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`,
+  );
+  const openFlags =
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    fs.constants.O_WRONLY |
+    (fs.constants.O_NOFOLLOW ?? 0);
+
+  const fh = await fsp.open(tmpPath, openFlags, mode);
+  try {
+    await fh.writeFile(content, { encoding: 'utf8' });
+  } catch (err) {
+    await fh.close().catch(() => undefined);
+    await fsp.unlink(tmpPath).catch(() => undefined);
+    throw err;
+  }
+  await fh.close();
+
+  try {
+    // Re-check destination is not a symlink or directory immediately before atomic rename.
+    await assertSafeOutputDestination(targetPath, label);
+    await fsp.rename(tmpPath, targetPath);
+  } catch (err) {
+    await fsp.unlink(tmpPath).catch(() => undefined);
+    throw err;
+  }
+}
+
 export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyWorkflowResult> {
   const backupAbsPath = path.resolve(options.backupFile);
 
-  // 1. Open backup file ONCE and hold the FileHandle across format detection and
+  // 1. Verify target is a regular file without blocking on FIFOs/pipes, then open
+  // ONCE with O_NONBLOCK and hold the FileHandle across format detection and
   // streaming restore so the SHA-256 digest is computed over the exact bytes restored
   // (closing the sha256File -> restoreBackupIntoContainer TOCTOU window).
-  const backupFh = await fsp.open(backupAbsPath, 'r');
+  const preStats = await fsp.stat(backupAbsPath);
+  if (!preStats.isFile()) {
+    throw new Error(`Path is not a regular file: ${backupAbsPath}`);
+  }
+
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  const backupFh = await fsp.open(backupAbsPath, openFlags);
 
   try {
     const backupStats = await backupFh.stat();
     if (!backupStats.isFile()) {
       throw new Error(`Path is not a regular file: ${backupAbsPath}`);
+    }
+    if (backupStats.size === 0) {
+      throw new Error(`Backup file is empty (0 bytes): ${backupAbsPath}`);
     }
 
     // 2. Detect / resolve backup format from the same opened FileHandle
@@ -267,11 +342,25 @@ export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyW
       keyMode = 'ephemeral';
     }
 
-    // 4. Check Docker daemon availability
+    // 4. Pre-flight check output paths for symlinks/directories before launching Docker
+    const outDirAbs = path.resolve(options.outDir);
+    const reportJsonPath = path.join(outDirAbs, 'backupcert-report.json');
+    const reportMdPath = path.join(outDirAbs, 'backupcert-report.md');
+    const reportHtmlPath = path.join(outDirAbs, 'backupcert-report.html');
+    const ephemeralPubKeyPath: string | null =
+      keyMode === 'ephemeral' ? path.join(outDirAbs, 'backupcert.pub') : null;
+
+    await assertSafeOutputDestination(reportJsonPath, 'JSON report');
+    await assertSafeOutputDestination(reportMdPath, 'Markdown report');
+    await assertSafeOutputDestination(reportHtmlPath, 'HTML report');
+    if (ephemeralPubKeyPath) {
+      await assertSafeOutputDestination(ephemeralPubKeyPath, 'Ephemeral public key');
+    }
+
+    // 5. Check Docker daemon availability
     await checkDockerAvailable();
 
-    // 5. Ensure output directory exists
-    const outDirAbs = path.resolve(options.outDir);
+    // 6. Ensure output directory exists
     await fsp.mkdir(outDirAbs, { recursive: true });
 
     const totalTimeoutMs = options.timeoutSeconds * 1000;
@@ -409,20 +498,19 @@ export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyW
       },
     });
 
-    const reportJsonPath = path.join(outDirAbs, 'backupcert-report.json');
-    const reportMdPath = path.join(outDirAbs, 'backupcert-report.md');
-    const reportHtmlPath = path.join(outDirAbs, 'backupcert-report.html');
-    let ephemeralPubKeyPath: string | null = null;
-
-    if (keyMode === 'ephemeral') {
-      ephemeralPubKeyPath = path.join(outDirAbs, 'backupcert.pub');
-      await fsp.writeFile(ephemeralPubKeyPath, publicKeyPem, { mode: 0o644 });
+    if (ephemeralPubKeyPath) {
+      await writeOutputFileSafely(ephemeralPubKeyPath, publicKeyPem, 0o644, 'Ephemeral public key');
     }
 
     await Promise.all([
-      fsp.writeFile(reportJsonPath, `${JSON.stringify(envelope, null, 2)}\n`, { mode: 0o644 }),
-      fsp.writeFile(reportMdPath, renderMarkdownReport(envelope), { mode: 0o644 }),
-      fsp.writeFile(reportHtmlPath, renderHtmlReport(envelope), { mode: 0o644 }),
+      writeOutputFileSafely(
+        reportJsonPath,
+        `${JSON.stringify(envelope, null, 2)}\n`,
+        0o644,
+        'JSON report',
+      ),
+      writeOutputFileSafely(reportMdPath, renderMarkdownReport(envelope), 0o644, 'Markdown report'),
+      writeOutputFileSafely(reportHtmlPath, renderHtmlReport(envelope), 0o644, 'HTML report'),
     ]);
 
     return {

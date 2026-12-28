@@ -238,9 +238,45 @@ export async function sha256File(filePath: string): Promise<{ sha256: string; si
   });
 }
 
+const STRICT_SPKI_PEM_RE =
+  /^\s*-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END PUBLIC KEY-----\s*$/;
+const PRIVATE_KEY_PEM_HEADER_RE = /-----BEGIN\b[^-]*PRIVATE KEY-----/i;
+const STRICT_CANONICAL_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function parseStrictEd25519PublicKeyPem(pem: string, contextLabel: string): crypto.KeyObject {
+  if (PRIVATE_KEY_PEM_HEADER_RE.test(pem)) {
+    throw new KeyError(
+      `${contextLabel} must be an SPKI PUBLIC KEY PEM, not a PRIVATE KEY`,
+    );
+  }
+  if (!STRICT_SPKI_PEM_RE.test(pem)) {
+    throw new KeyError(
+      `${contextLabel} must contain a single SPKI -----BEGIN PUBLIC KEY----- PEM block`,
+    );
+  }
+
+  let keyObj: crypto.KeyObject;
+  try {
+    keyObj = crypto.createPublicKey({ key: pem, format: 'pem', type: 'spki' });
+  } catch (err) {
+    throw new KeyError(`Invalid public key PEM in ${contextLabel}: ${(err as Error).message}`);
+  }
+
+  if (keyObj.type !== 'public' || keyObj.asymmetricKeyType !== 'ed25519') {
+    throw new KeyError(
+      `${contextLabel} must be an Ed25519 public key (found ${keyObj.asymmetricKeyType ?? 'unknown'})`,
+    );
+  }
+
+  return keyObj;
+}
+
 export function computePublicKeyFingerprint(publicKey: crypto.KeyObject | string): string {
-  const keyObj = typeof publicKey === 'string' ? crypto.createPublicKey(publicKey) : publicKey;
-  if (keyObj.asymmetricKeyType !== 'ed25519') {
+  const keyObj =
+    typeof publicKey === 'string'
+      ? parseStrictEd25519PublicKeyPem(publicKey, 'Public key')
+      : publicKey;
+  if (keyObj.type !== 'public' || keyObj.asymmetricKeyType !== 'ed25519') {
     throw new KeyError(`Expected Ed25519 public key, got ${keyObj.asymmetricKeyType ?? 'unknown'}`);
   }
   const spkiDer = keyObj.export({ type: 'spki', format: 'der' });
@@ -320,18 +356,7 @@ export async function loadPublicKey(pubKeyPath: string): Promise<{
     throw new KeyError(`Failed to read public key file "${pubKeyPath}": ${(err as Error).message}`);
   }
 
-  let publicKey: crypto.KeyObject;
-  try {
-    publicKey = crypto.createPublicKey(pem);
-  } catch (err) {
-    throw new KeyError(`Invalid public key PEM in "${pubKeyPath}": ${(err as Error).message}`);
-  }
-
-  if (publicKey.asymmetricKeyType !== 'ed25519') {
-    throw new KeyError(
-      `Public key in "${pubKeyPath}" must be Ed25519 (found ${publicKey.asymmetricKeyType ?? 'unknown'})`,
-    );
-  }
+  const publicKey = parseStrictEd25519PublicKeyPem(pem, `Public key file "${pubKeyPath}"`);
 
   const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
   const publicKeyFingerprintSha256 = computePublicKeyFingerprint(publicKey);
@@ -459,15 +484,10 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
   let embeddedKey: crypto.KeyObject | null = null;
   let embeddedFingerprint: string | null = null;
   try {
-    embeddedKey = crypto.createPublicKey(sigPublicKeyPem);
-    if (embeddedKey.asymmetricKeyType !== 'ed25519') {
-      errors.push(`Embedded public key must be Ed25519 (found ${embeddedKey.asymmetricKeyType ?? 'unknown'})`);
-      embeddedKey = null;
-    } else {
-      embeddedFingerprint = computePublicKeyFingerprint(embeddedKey);
-      if (embeddedFingerprint !== sigFingerprint) {
-        errors.push('Embedded publicKeyFingerprintSha256 does not match embedded publicKeyPem');
-      }
+    embeddedKey = parseStrictEd25519PublicKeyPem(sigPublicKeyPem, 'Embedded signature.publicKeyPem');
+    embeddedFingerprint = computePublicKeyFingerprint(embeddedKey);
+    if (embeddedFingerprint !== sigFingerprint) {
+      errors.push('Embedded publicKeyFingerprintSha256 does not match embedded publicKeyPem');
     }
   } catch (err) {
     errors.push(`Invalid embedded publicKeyPem: ${(err as Error).message}`);
@@ -490,15 +510,7 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
 
   let verifyingKey: crypto.KeyObject | null = embeddedKey;
   if (usedPinnedKey) {
-    let pinnedKey: crypto.KeyObject;
-    try {
-      pinnedKey = crypto.createPublicKey(pinnedPublicKeyPem);
-      if (pinnedKey.asymmetricKeyType !== 'ed25519') {
-        throw new KeyError(`Pinned public key must be Ed25519 (found ${pinnedKey.asymmetricKeyType ?? 'unknown'})`);
-      }
-    } catch (err) {
-      throw new KeyError(`Invalid pinned public key: ${(err as Error).message}`);
-    }
+    const pinnedKey = parseStrictEd25519PublicKeyPem(pinnedPublicKeyPem, 'Pinned --pubkey');
 
     const pinnedDer = pinnedKey.export({ type: 'spki', format: 'der' });
     if (embeddedKey) {
@@ -523,9 +535,10 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
     errors.push(`Failed to canonicalize report: ${(err as Error).message}`);
   }
 
-  const sigBytes = Buffer.from(sigValueBase64, 'base64');
-  const normalizedBase64 = sigBytes.toString('base64');
-  if (sigBytes.length !== 64 || normalizedBase64 !== sigValueBase64.replace(/\s+/g, '')) {
+  const sigBytes = STRICT_CANONICAL_BASE64_RE.test(sigValueBase64)
+    ? Buffer.from(sigValueBase64, 'base64')
+    : null;
+  if (!sigBytes || sigBytes.length !== 64 || sigBytes.toString('base64') !== sigValueBase64) {
     errors.push('Invalid Ed25519 signature encoding or length');
   } else if (verifyingKey && canonicalBytes) {
     const sigValid = crypto.verify(null, canonicalBytes, verifyingKey, sigBytes);

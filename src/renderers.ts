@@ -1,14 +1,16 @@
 import { SignedReportEnvelope } from './types.js';
 
-const FRAMEWORK_DESCRIPTIONS: Record<string, string> = {
-  'SOC2-A1.3': 'SOC 2 Availability Criterion A1.3 — Recovery plan testing and restore verification',
-  'SOC2-A1.2':
+const FRAMEWORK_DESCRIPTIONS = new Map<string, string>([
+  ['SOC2-A1.3', 'SOC 2 Availability Criterion A1.3 — Recovery plan testing and restore verification'],
+  [
+    'SOC2-A1.2',
     'SOC 2 Availability Criterion A1.2 — Environmental protections, software, data backup processes, and recovery infrastructure',
-  'ISO27001-8.13': 'ISO/IEC 27001:2022 Annex A 8.13 — Information backup & periodic restore testing',
-  'DORA-Art12': 'EU DORA Article 12 — ICT backup policies, restoration, and recovery procedures',
-  'HIPAA-164.308': 'HIPAA Security Rule 164.308(a)(7) — Contingency plan data backup & testing',
-  'PCI-DSS-12.10': 'PCI DSS 12.10 — Incident response and periodic recovery verification',
-};
+  ],
+  ['ISO27001-8.13', 'ISO/IEC 27001:2022 Annex A 8.13 — Information backup & periodic restore testing'],
+  ['DORA-Art12', 'EU DORA Article 12 — ICT backup policies, restoration, and recovery procedures'],
+  ['HIPAA-164.308', 'HIPAA Security Rule 164.308(a)(7) — Contingency plan data backup & testing'],
+  ['PCI-DSS-12.10', 'PCI DSS 12.10 — Incident response and periodic recovery verification'],
+]);
 
 export function escapeHtml(input: string): string {
   return input
@@ -134,7 +136,7 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
   lines.push('| Framework Tag | Control Reference |');
   lines.push('| --- | --- |');
   for (const fw of report.frameworks) {
-    const desc = FRAMEWORK_DESCRIPTIONS[fw] ?? 'Custom compliance control mapping';
+    const desc = FRAMEWORK_DESCRIPTIONS.get(fw) ?? 'Custom compliance control mapping';
     lines.push(
       `| ${formatMarkdownInlineCode(fw, { inTableCell: true })} | ${escapeMarkdownText(desc)} |`,
     );

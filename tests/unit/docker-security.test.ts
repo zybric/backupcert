@@ -527,6 +527,59 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     expect(sanitized).toContain('ERROR:  invalid Unicode escape at or near "[REDACTED]"');
     expect(sanitized).toContain('ERROR:  invalid Unicode escape value at or near "[REDACTED]"');
   });
+
+  it('blocks BC-FZ-03 bypasses: multiline col-0 block breakout, PG 16/17 error literals, >8 header colons, and indented/ANSI-prefixed labels', () => {
+    const vectors = [
+      // 1. Multiline values containing col-0 headers inside Failing row / Key / COPY / Command was
+      "DETAIL:  Failing row contains (1, 'line1\nWARNING:  SECRET_PII_L2\nSECRET_PII_L3').",
+      "DETAIL:  Key (bio)=(line1\nWARNING:  SECRET_KEY_L2\nSECRET_KEY_L3) already exists.",
+      'CONTEXT:  COPY public.users, line 4: "line1\nWARNING:  SECRET_COPY_L2\nSECRET_COPY_L3"',
+      "Command was: INSERT INTO t VALUES ('a\npg_restore: warning: SECRET_CMD');",
+      "Command was: INSERT INTO t VALUES ($$a\npg_restore: error: SECRET_DOLLAR_CMD$$);",
+      // 2. PostgreSQL 16/17 error messages leaking raw literals
+      'ERROR:  invalid hexadecimal integer at or near "0xSECRET_HEX"',
+      'ERROR:  invalid octal integer at or near "0oSECRET_OCT"',
+      'ERROR:  invalid binary integer at or near "0bSECRET_BIN"',
+      'ERROR:  invalid Unicode surrogate pair at or near "SECRET_SURR"',
+      'ERROR:  invalid unit: "SECRET_UNIT"',
+      'ERROR:  invalid mask length: "SECRET_MASK"',
+      'ERROR:  unrecognized time zone name: "SECRET_TZ_NAME"',
+      'ERROR:  time zone abbreviation "SECRET_TZ_ABBR" is not used in time zone "UTC"',
+      'ERROR:  date/time value "SECRET_DT_VAL" is no longer supported',
+      'ERROR:  invalid symbol "SECRET_B64" found while decoding base64 sequence',
+      'ERROR:  improper qualified name (too many dotted names): a.b.c.SECRET_QUAL',
+      // 3. Table names containing >8 colons triggering MAX_HEADER_COLONS truncation
+      'pg_restore: error: COPY failed for table "a:b:c:d:e:f:g:h": ERROR:  invalid input syntax for type integer: "SECRET_COLONS"',
+      // 4. Indented or ANSI-escape-prefixed labels
+      "  STATEMENT:  INSERT INTO users VALUES ('SECRET_INDENT_STMT');",
+      "  LINE 1: INSERT INTO users VALUES ('SECRET_INDENT_LINE');",
+      "  QUERY: SELECT 'SECRET_INDENT_QUERY';",
+      "  Command was: INSERT INTO users VALUES ('SECRET_INDENT_CMD');",
+      '\x1b[31mDETAIL:  Failing row contains (1, \'SECRET_ANSI_DETAIL\').',
+      '\x1b[1;31mSTATEMENT:  SELECT \'SECRET_ANSI_STMT\';',
+    ];
+
+    for (const vector of vectors) {
+      const sanitized = sanitizeStderr(vector, []);
+      expect(sanitized).not.toMatch(/SECRET_/);
+      expect(sanitized).toContain('[REDACTED]');
+    }
+
+    // Verify legitimate diagnostic headers following closed blocks are still preserved
+    const combined = [
+      "DETAIL:  Failing row contains (1, 'line1",
+      'WARNING:  SECRET_PII_L2',
+      "SECRET_PII_L3').",
+      'HINT:  Legitimate hint after failing row.',
+      "Command was: INSERT INTO t VALUES ('a",
+      "pg_restore: warning: SECRET_CMD');",
+      'pg_restore: error: processing of archive failed',
+    ].join('\n');
+    const cleanedCombined = sanitizeStderr(combined, []);
+    expect(cleanedCombined).not.toMatch(/SECRET_/);
+    expect(cleanedCombined).toContain('HINT:  Legitimate hint after failing row.');
+    expect(cleanedCombined).toContain('pg_restore: error: processing of archive failed');
+  });
 });
 
 describe('hardened Docker run & read-only psql execution args', () => {
@@ -592,6 +645,17 @@ describe('hardened Docker run & read-only psql execution args', () => {
     // Second -c rolls back cleanly
     const secondCIdx = args.indexOf('-c', firstCIdx + 2);
     expect(args[secondCIdx + 1]).toBe('ROLLBACK');
+
+    // Defensive 32-bit signed clamping of statement_timeout (BC-FZ-06)
+    const clampedArgs = buildReadOnlyPsqlArgs({
+      containerId: 'cid123',
+      user: 'backupcert_ro_abcd1234',
+      sql: 'SELECT 1',
+      statementTimeoutMs: 9_999_999_999,
+    });
+    expect(clampedArgs).toContain(
+      'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=2147483647',
+    );
   });
 
   it('safely quotes PostgreSQL identifiers and rejects NUL bytes', () => {
@@ -676,8 +740,70 @@ describe('TOCTOU-free FileHandle stream hashing', () => {
 
         expect(Buffer.concat(decompressed).equals(originalPayload)).toBe(true);
         expect(gzDigest).toEqual(expectedGz);
+        expect(streamer.getOutputBytes()).toBe(originalPayload.length);
       } finally {
         await gzFh.close();
+      }
+
+      // Empty-payload .sql.gz (BC-FZ-01): must report stream error and 0 output bytes
+      const emptyGzPath = path.join(tmpDir, 'empty.sql.gz');
+      await fsp.writeFile(emptyGzPath, zlib.gzipSync(Buffer.alloc(0)));
+      const emptyGzFh = await fsp.open(emptyGzPath, 'r');
+      try {
+        let capturedErr: Error | null = null;
+        const sink = new Writable({
+          write(_chunk: Buffer, _enc, cb) {
+            cb();
+          },
+        });
+        const errPromise = new Promise<void>((resolve) => {
+          void streamHandleWithSha256(emptyGzFh, sink, {
+            gzipped: true,
+            onError: (err) => {
+              capturedErr = err;
+              resolve();
+            },
+          });
+        });
+        await errPromise;
+        expect(capturedErr).not.toBeNull();
+        expect((capturedErr as Error | null)?.message).toContain('0 bytes');
+      } finally {
+        await emptyGzFh.close();
+      }
+
+      // Gzipped binary PGDMP / tar / nested gzip defense-in-depth in streamHandleWithSha256 (BC-FZ-10)
+      for (const [name, payload] of [
+        ['custom.sql.gz', zlib.gzipSync(Buffer.from('PGDMP\x01\x0e\x00' + 'x'.repeat(300), 'binary'))],
+        ['tar.sql.gz', zlib.gzipSync(Buffer.from('toc.dat\0' + 'y'.repeat(300), 'binary'))],
+        ['double.sql.gz', zlib.gzipSync(zlib.gzipSync(Buffer.from('SELECT 1;\n', 'utf8')))],
+      ] as const) {
+        const badPath = path.join(tmpDir, name);
+        await fsp.writeFile(badPath, payload);
+        const badFh = await fsp.open(badPath, 'r');
+        try {
+          const forwarded: Buffer[] = [];
+          let capturedErr: Error | null = null;
+          const sink = new Writable({
+            write(chunk: Buffer, _enc, cb) {
+              forwarded.push(Buffer.from(chunk));
+              cb();
+            },
+          });
+          await new Promise<void>((resolve) => {
+            void streamHandleWithSha256(badFh, sink, {
+              gzipped: true,
+              onError: (err) => {
+                capturedErr = err;
+                resolve();
+              },
+            });
+          });
+          expect(capturedErr).not.toBeNull();
+          expect(forwarded.length).toBe(0);
+        } finally {
+          await badFh.close();
+        }
       }
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true });

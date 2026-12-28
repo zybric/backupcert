@@ -139,7 +139,28 @@ export function evaluateRowAssertion(
   };
 }
 
-const FALSY_SQL_VALUES = new Set(['', 'f', 'false', '0', 'no', 'off', 'null']);
+const FALSY_SQL_VALUES = new Set([
+  '',
+  'f',
+  'false',
+  '0',
+  'no',
+  'off',
+  'null',
+  'nan',
+  '+nan',
+  '-nan',
+  'infinity',
+  '+infinity',
+  '-infinity',
+]);
+const NUMERIC_LITERAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function isNumericLiteralNonZero(value: string): boolean {
+  const expIdx = value.search(/[eE]/);
+  const mantissa = expIdx === -1 ? value : value.slice(0, expIdx);
+  return /[1-9]/.test(mantissa);
+}
 
 export function sanitizeScalarValue(rawValue: string): string {
   const singleLine = rawValue.replace(/[\r\n\t]+/g, ' ').trim();
@@ -154,12 +175,7 @@ export function sanitizeScalarValue(rawValue: string): string {
  * Passes when at least 1 row is returned and the first column of the first row is truthy/non-zero.
  */
 export function evaluateSqlStdout(spec: SqlAssertionSpec, stdout: string): AssertionResult {
-  const lines = stdout
-    .split(/\r?\n/)
-    .map((line) => line.trimEnd())
-    .filter((line) => line.length > 0);
-
-  if (lines.length === 0) {
+  if (stdout.length === 0) {
     return {
       type: 'sql',
       name: spec.name,
@@ -170,7 +186,15 @@ export function evaluateSqlStdout(spec: SqlAssertionSpec, stdout: string): Asser
     };
   }
 
-  const firstRow = lines[0] ?? '';
+  // Preserve leading empty/NULL first row while stripping only the single trailing row terminator.
+  const withoutTrailingNewline = stdout.endsWith('\r\n')
+    ? stdout.slice(0, -2)
+    : stdout.endsWith('\n')
+      ? stdout.slice(0, -1)
+      : stdout;
+  const rows = withoutTrailingNewline.split(/\r?\n/);
+
+  const firstRow = rows[0] ?? '';
   const firstColRaw = firstRow.split('\t')[0] ?? '';
   const trimmed = firstColRaw.trim();
   const lowered = trimmed.toLowerCase();
@@ -179,9 +203,8 @@ export function evaluateSqlStdout(spec: SqlAssertionSpec, stdout: string): Asser
   let passed: boolean;
   if (FALSY_SQL_VALUES.has(lowered)) {
     passed = false;
-  } else if (/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(trimmed)) {
-    const numeric = Number(trimmed);
-    passed = Number.isFinite(numeric) && numeric !== 0;
+  } else if (NUMERIC_LITERAL_RE.test(trimmed)) {
+    passed = isNumericLiteralNonZero(trimmed);
   } else {
     passed = true;
   }
@@ -209,6 +232,16 @@ export function evaluateRtoTarget(
     };
   }
   const rtoTargetMs = Math.round(rtoTargetSeconds * 1000);
+  if (
+    !Number.isFinite(rtoTargetSeconds) ||
+    rtoTargetSeconds <= 0 ||
+    !Number.isSafeInteger(rtoTargetMs) ||
+    rtoTargetMs < 1
+  ) {
+    throw new AssertionValidationError(
+      `Invalid rtoTargetSeconds "${rtoTargetSeconds}". Must be a positive number resolving to at least 1 ms within safe integer bounds.`,
+    );
+  }
   return {
     rtoTargetMs,
     rtoWithinTarget: rtoMs <= rtoTargetMs,

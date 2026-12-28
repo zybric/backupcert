@@ -1,11 +1,13 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { Readable, Transform } from 'node:stream';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { evaluateSqlStdout } from './assertions.js';
+import { assertSupportedDecompressedGzipPayload } from './format.js';
 import {
   AssertionResult,
   BackupFormat,
@@ -18,6 +20,11 @@ const execFileAsync = promisify(execFile);
 const PG_USER = 'postgres';
 const PG_DB = 'backupcert_verify';
 const MAX_STDERR_CHARS = 2000;
+const MAX_SET_TIMEOUT_MS = 0x7fffffff;
+
+function clampTimeoutMs(timeoutMs: number): number {
+  return Math.min(MAX_SET_TIMEOUT_MS, Math.max(1, Math.round(timeoutMs)));
+}
 
 export class DockerUnavailableError extends Error {
   constructor(message: string) {
@@ -60,9 +67,12 @@ const PG_TOOL_NESTED_SEV_RE =
   /^(ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|LOG|DEBUG[1-5]|DETAIL|HINT|CONTEXT):(?:\s{0,16}|$)/i;
 
 const MAX_HEADER_SCAN_CHARS = 512;
-const MAX_HEADER_COLONS = 8;
 const MAX_BODY_PREFIX_CHARS = 256;
 const MAX_DETAIL_SUFFIX_TAIL_CHARS = 256;
+
+// Bounded linear regexes for stripping ANSI CSI/ESC escape sequences before diagnostic parsing.
+const ANSI_CSI_RE = /\x1b\[[0-?]{0,32}[ -/]{0,4}[@-~]/g;
+const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
 
 const FAILING_ROW_PREFIX_RE = /^(?:Partition key of the\s{1,8})?Failing row contains\s{0,8}\(/i;
 const DETAIL_KEY_START_RE = /^Key\s{1,8}\(/i;
@@ -77,15 +87,22 @@ const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
   /^invalid input value for enum\s{1,4}[^:\n]{1,128}:\s{0,8}"/i,
   /^(?:date\/time|timestamp|time|interval)(?:\s{1,4}field)?\s{1,4}(?:value\s{1,4})?out of range:\s{0,8}"/i,
   /^time\s{1,4}zone\s{1,4}displacement\s{1,4}out of range:\s{0,8}"/i,
+  /^unrecognized\s{1,4}time\s{1,4}zone\s{1,4}name:?\s{0,8}"/i,
   /^malformed\s{1,4}(?:array|record|range|multirange)\s{1,4}literal:\s{0,8}"/i,
   /^value too long for type\s{1,4}[^:\n]{1,128}:\s{0,8}"/i,
   /^syntax error in\s{1,4}(?:tsquery|tsvector):\s{0,8}"/i,
-  /^invalid\s{1,4}(?:cidr|inet|mask length|macaddr8?|uuid|bytea|json|xml|money|bit|numeric|integer|boolean)\s{1,4}(?:value|syntax|literal|input):\s{0,8}"/i,
+  /^invalid\s{1,4}mask\s{1,4}length(?:\s{1,4}(?:value|syntax|literal|input))?:\s{0,8}"/i,
+  /^invalid\s{1,4}(?:cidr|inet|macaddr8?|uuid|bytea|json|xml|money|bit|numeric|integer|boolean)\s{1,4}(?:value|syntax|literal|input):\s{0,8}"/i,
   /^invalid\s{1,4}(?:hexadecimal|octal|binary)\s{1,4}digit:\s{0,8}"/i,
   /^invalid value for parameter\s{1,4}"[^"\n]{1,128}":\s{0,8}"/i,
   /^Expected\s{1,4}[^\n]{1,128}?,\s{0,4}but found\s{1,4}"/i,
-  /^(?:syntax error|trailing junk after [^:\n]{1,128}|unterminated [^\n":]{1,64}|invalid Unicode escape[^\n":]{0,64})\s{1,4}at or near\s{1,4}"/i,
-  /^(?:unrecognized|invalid)\s{1,4}unit\s{1,4}"/i,
+  /^(?:syntax error|trailing junk after [^:\n]{1,128}|unterminated [^\n":]{1,64}|invalid Unicode (?:escape[^\n":]{0,64}|surrogate\s{1,4}pair)|invalid\s{1,4}(?:hexadecimal|octal|binary)\s{1,4}integer)\s{1,4}at or near\s{1,4}"/i,
+  /^(?:unrecognized|invalid)\s{1,4}unit:?\s{0,8}"/i,
+];
+
+// Anchored prefixes for PostgreSQL messages whose trailing unquoted value echoes user input.
+const PG_TRAILING_UNQUOTED_PREFIX_RES: readonly RegExp[] = [
+  /^improper\s{1,4}qualified\s{1,4}name\s{1,4}\(too\s{1,4}many\s{1,4}dotted\s{1,4}names\):\s{0,8}/i,
 ];
 
 // Anchored prefixes for PostgreSQL messages where a double-quoted user literal precedes a fixed clause.
@@ -114,6 +131,21 @@ const PG_INLINE_QUOTED_PATTERNS: ReadonlyArray<{
     validSuffixRe: /^" not recognized\.?$/i,
   },
   {
+    prefixRe: /^time\s{1,4}zone\s{1,4}abbreviation\s{1,4}"/i,
+    suffixNeedles: ['" is not used in time zone ', '" is not recognized'],
+    validSuffixRe: /^" is not (?:used in time zone "[^"\n]{1,64}"|recognized)\.?$/i,
+  },
+  {
+    prefixRe: /^date\/time\s{1,4}value\s{1,4}"/i,
+    suffixNeedles: ['" is no longer supported'],
+    validSuffixRe: /^" is no longer supported\.?$/i,
+  },
+  {
+    prefixRe: /^invalid\s{1,4}symbol\s{1,4}"/i,
+    suffixNeedles: ['" found while decoding base64 sequence'],
+    validSuffixRe: /^" found while decoding base64 sequence\.?$/i,
+  },
+  {
     prefixRe: /^Token\s{1,4}"/i,
     suffixNeedles: ['" is invalid'],
     validSuffixRe: /^" is invalid\.?$/i,
@@ -128,9 +160,152 @@ const PG_INLINE_QUOTED_PATTERNS: ReadonlyArray<{
 ];
 
 type ParsedPgLine =
-  | { kind: 'stmt'; header: string; isCommandWas: boolean }
+  | { kind: 'stmt'; header: string; remainder: string; isCommandWas: boolean }
   | { kind: 'diagnostic'; prefix: string; tag: string; body: string }
   | { kind: 'other' };
+
+type AwaitingBlockClose = 'failing-row' | 'detail-key' | 'copy-quote' | null;
+
+interface SqlLiteralState {
+  inSingleQuote: boolean;
+  inEscapeString: boolean;
+  dollarTag: string | null;
+  blockCommentDepth: number;
+}
+
+function createSqlLiteralState(): SqlLiteralState {
+  return {
+    inSingleQuote: false,
+    inEscapeString: false,
+    dollarTag: null,
+    blockCommentDepth: 0,
+  };
+}
+
+function isInsideSqlLiteralOrComment(state: SqlLiteralState): boolean {
+  return state.inSingleQuote || state.dollarTag !== null || state.blockCommentDepth > 0;
+}
+
+function matchDollarQuoteTag(line: string, start: number): string | null {
+  if (line[start] !== '$') {
+    return null;
+  }
+  const limit = Math.min(line.length, start + 66);
+  let i = start + 1;
+  if (i < limit && line[i] === '$') {
+    return '$$';
+  }
+  if (i < limit && /[A-Za-z_\x80-\xff]/.test(line[i] ?? '')) {
+    i++;
+    while (i < limit && /[A-Za-z0-9_\x80-\xff]/.test(line[i] ?? '')) {
+      i++;
+    }
+    if (i < limit && line[i] === '$') {
+      return line.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
+/**
+ * Linear O(line.length) tracker for PostgreSQL SQL string literals ('...', E'...', $tag$...$tag$)
+ * and nested block comments inside `Command was:` blocks so embedded `pg_restore:` lines inside
+ * SQL values cannot prematurely exit `inCommandBlock`.
+ */
+function advanceSqlLiteralState(line: string, state: SqlLiteralState): void {
+  const len = line.length;
+  let i = 0;
+
+  while (i < len) {
+    if (state.blockCommentDepth > 0) {
+      if (line[i] === '/' && line[i + 1] === '*') {
+        state.blockCommentDepth++;
+        i += 2;
+        continue;
+      }
+      if (line[i] === '*' && line[i + 1] === '/') {
+        state.blockCommentDepth--;
+        i += 2;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (state.dollarTag !== null) {
+      if (line[i] === '$' && line.startsWith(state.dollarTag, i)) {
+        i += state.dollarTag.length;
+        state.dollarTag = null;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    if (state.inSingleQuote) {
+      if (state.inEscapeString && line[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (line[i] === "'") {
+        if (line[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        state.inSingleQuote = false;
+        state.inEscapeString = false;
+        i++;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    // Outside quotes and comments
+    if (line[i] === '-' && line[i + 1] === '-') {
+      // Single-line SQL comment runs to end of line
+      return;
+    }
+    if (line[i] === '/' && line[i + 1] === '*') {
+      state.blockCommentDepth = 1;
+      i += 2;
+      continue;
+    }
+    if (
+      (line[i] === 'E' || line[i] === 'e') &&
+      line[i + 1] === "'" &&
+      (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1] ?? ''))
+    ) {
+      state.inSingleQuote = true;
+      state.inEscapeString = true;
+      i += 2;
+      continue;
+    }
+    if (line[i] === "'") {
+      state.inSingleQuote = true;
+      state.inEscapeString = false;
+      i++;
+      continue;
+    }
+    if (line[i] === '$') {
+      const tag = matchDollarQuoteTag(line, i);
+      if (tag !== null) {
+        state.dollarTag = tag;
+        i += tag.length;
+        continue;
+      }
+    }
+    i++;
+  }
+}
+
+function isAsciiLetter(ch: string | undefined): boolean {
+  if (!ch) {
+    return false;
+  }
+  const code = ch.charCodeAt(0);
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
 
 function parsePgDiagnosticLine(originalLine: string, strictExit: boolean): ParsedPgLine {
   // Strictly require column-0 headers (no leading whitespace) so indented continuation
@@ -142,6 +317,7 @@ function parsePgDiagnosticLine(originalLine: string, strictExit: boolean): Parse
     return {
       kind: 'stmt',
       header: stmtMatch[0],
+      remainder: originalLine.slice(stmtMatch[0].length),
       isCommandWas: stmtMatch[0] === 'Command was:',
     };
   }
@@ -165,46 +341,67 @@ function parsePgDiagnosticLine(originalLine: string, strictExit: boolean): Parse
 
   if (matchesTool) {
     let fallback: { prefixEnd: number; tag: string } | null = null;
-    let searchFrom = head.indexOf(':');
-    let colonsSeen = 0;
+    let i = head.indexOf(':');
 
-    while (searchFrom !== -1 && colonsSeen < MAX_HEADER_COLONS) {
-      colonsSeen++;
-      let afterColon = searchFrom + 1;
+    // Scan across the bounded header prefix (<= 512 chars), skipping colons inside closed
+    // double-quoted identifiers (e.g. table "a:b:c:d:e:f:g:h") so >8 colons never truncate.
+    while (i !== -1 && i < head.length) {
+      let afterColon = i + 1;
       while (afterColon < head.length && (head[afterColon] === ' ' || head[afterColon] === '\t')) {
         afterColon++;
       }
-      const sub = head.slice(afterColon);
 
-      const nestedStmt = PG_STMT_TAG_RE.exec(sub);
-      if (nestedStmt) {
-        return {
-          kind: 'stmt',
-          header: head.slice(0, afterColon + nestedStmt[0].length),
-          isCommandWas: nestedStmt[0] === 'Command was:',
-        };
-      }
+      if (isAsciiLetter(head[afterColon])) {
+        const sub = head.slice(afterColon);
 
-      const nestedSev = PG_TOOL_NESTED_SEV_RE.exec(sub);
-      if (nestedSev) {
-        const rawTag = nestedSev[1] ?? '';
-        const upperTag = rawTag.toUpperCase();
-        const prefixEnd = afterColon + nestedSev[0].length;
-        // Prefer an inner uppercase PostgreSQL severity tag (e.g. `pg_restore: error: ...: ERROR: ...`)
-        if (rawTag === upperTag) {
+        const nestedStmt = PG_STMT_TAG_RE.exec(sub);
+        if (nestedStmt) {
+          const headerEnd = afterColon + nestedStmt[0].length;
           return {
-            kind: 'diagnostic',
-            prefix: originalLine.slice(0, prefixEnd),
-            tag: upperTag,
-            body: originalLine.slice(prefixEnd),
+            kind: 'stmt',
+            header: head.slice(0, headerEnd),
+            remainder: originalLine.slice(headerEnd),
+            isCommandWas: nestedStmt[0] === 'Command was:',
           };
         }
-        if (!fallback) {
-          fallback = { prefixEnd, tag: upperTag };
+
+        const nestedSev = PG_TOOL_NESTED_SEV_RE.exec(sub);
+        if (nestedSev) {
+          const rawTag = nestedSev[1] ?? '';
+          const upperTag = rawTag.toUpperCase();
+          const prefixEnd = afterColon + nestedSev[0].length;
+          // Prefer an inner uppercase PostgreSQL severity tag (e.g. `pg_restore: error: ...: ERROR: ...`)
+          if (rawTag === upperTag) {
+            return {
+              kind: 'diagnostic',
+              prefix: originalLine.slice(0, prefixEnd),
+              tag: upperTag,
+              body: originalLine.slice(prefixEnd),
+            };
+          }
+          if (!fallback) {
+            fallback = { prefixEnd, tag: upperTag };
+          }
         }
       }
 
-      searchFrom = head.indexOf(':', afterColon);
+      // Advance linearly to next colon outside closed double-quoted identifier spans.
+      let nextColon = -1;
+      for (let j = afterColon; j < head.length; j++) {
+        const ch = head[j];
+        if (ch === '"') {
+          const quotedEnd = scanPgIdent(head, j, head.length - j);
+          if (quotedEnd !== -1) {
+            j = quotedEnd - 1;
+            continue;
+          }
+        }
+        if (ch === ':') {
+          nextColon = j;
+          break;
+        }
+      }
+      i = nextColon;
     }
 
     if (fallback) {
@@ -229,10 +426,37 @@ function parsePgDiagnosticLine(originalLine: string, strictExit: boolean): Parse
   return { kind: 'other' };
 }
 
-function findInlineTagSplit(
-  originalLine: string,
-): { prefix: string; tag: string; body: string } | null {
+function findInlineStmtOrTagSplit(originalLine: string): ParsedPgLine | null {
   const scanHead = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
+
+  // Check indented or inline statement headers (STATEMENT:, QUERY:, Command was:, LINE N:)
+  for (const marker of ['STATEMENT:', 'QUERY:', 'Command was:'] as const) {
+    let pos = scanHead.indexOf(marker);
+    while (pos !== -1) {
+      const prevChar = pos > 0 ? scanHead[pos - 1] : ' ';
+      if (prevChar === ' ' || prevChar === '\t' || prevChar === ':') {
+        const headerEnd = pos + marker.length;
+        return {
+          kind: 'stmt',
+          header: originalLine.slice(0, headerEnd),
+          remainder: originalLine.slice(headerEnd),
+          isCommandWas: marker === 'Command was:',
+        };
+      }
+      pos = scanHead.indexOf(marker, pos + marker.length);
+    }
+  }
+
+  const indentedLineMatch = /^([ \t]{1,64}LINE\s{1,8}\d{1,10}:)/.exec(scanHead);
+  if (indentedLineMatch) {
+    const header = indentedLineMatch[1] ?? '';
+    return {
+      kind: 'stmt',
+      header,
+      remainder: originalLine.slice(header.length),
+      isCommandWas: false,
+    };
+  }
 
   for (const tag of ['DETAIL', 'CONTEXT', 'ERROR', 'FATAL', 'PANIC'] as const) {
     const marker = `${tag}:`;
@@ -245,6 +469,7 @@ function findInlineTagSplit(
           after++;
         }
         return {
+          kind: 'diagnostic',
           prefix: originalLine.slice(0, after),
           tag,
           body: originalLine.slice(after),
@@ -373,6 +598,21 @@ function parseContextCopyPrefix(
   return null;
 }
 
+function isDetailKeyClosingLine(text: string): boolean {
+  const trimmed = text.trimEnd();
+  if (trimmed.endsWith(').') || trimmed.endsWith(')')) {
+    return true;
+  }
+  const tail =
+    trimmed.length > MAX_DETAIL_SUFFIX_TAIL_CHARS
+      ? trimmed.slice(trimmed.length - MAX_DETAIL_SUFFIX_TAIL_CHARS)
+      : trimmed;
+  if (DETAIL_KEY_SAFE_SUFFIX_RE.test(tail)) {
+    return true;
+  }
+  return text.toLowerCase().includes(') conflicts');
+}
+
 function redactDiagnosticBody(
   prefix: string,
   tag: string,
@@ -380,6 +620,7 @@ function redactDiagnosticBody(
 ): {
   line: string;
   enterRedactedBlock: boolean;
+  awaitingClose: AwaitingBlockClose;
 } {
   const bodyHead = body.slice(0, MAX_BODY_PREFIX_CHARS);
 
@@ -388,9 +629,11 @@ function redactDiagnosticBody(
     const failingMatch = FAILING_ROW_PREFIX_RE.exec(bodyHead);
     if (failingMatch) {
       const beforeParen = bodyHead.slice(0, failingMatch[0].length - 1);
+      const closedOnLine = body.trimEnd().endsWith(').');
       return {
         line: `${prefix}${beforeParen}([REDACTED]).`,
         enterRedactedBlock: true,
+        awaitingClose: closedOnLine ? null : 'failing-row',
       };
     }
 
@@ -410,17 +653,20 @@ function redactDiagnosticBody(
           return {
             line: `${prefix}${keyPrefix}([REDACTED]) ${safeSuffixMatch[1]}`,
             enterRedactedBlock: true,
+            awaitingClose: null,
           };
         }
         if (rest.toLowerCase().includes(') conflicts')) {
           return {
             line: `${prefix}${keyPrefix}([REDACTED]) conflicts with existing key ([REDACTED]).`,
             enterRedactedBlock: true,
+            awaitingClose: null,
           };
         }
         return {
           line: `${prefix}${keyPrefix}([REDACTED])`,
           enterRedactedBlock: true,
+          awaitingClose: isDetailKeyClosingLine(rest) ? null : 'detail-key',
         };
       }
     }
@@ -430,11 +676,20 @@ function redactDiagnosticBody(
   if (tag === 'CONTEXT') {
     const copyParsed = parseContextCopyPrefix(body);
     if (copyParsed) {
+      let awaitingClose: AwaitingBlockClose = null;
+      if (copyParsed.hasPayload) {
+        const payload = body.slice(copyParsed.prefix.length);
+        const trimmedPayload = payload.trimEnd();
+        if (payload.startsWith('"') && (trimmedPayload.length < 2 || !trimmedPayload.endsWith('"'))) {
+          awaitingClose = 'copy-quote';
+        }
+      }
       return {
         line: copyParsed.hasPayload
           ? `${prefix}${copyParsed.prefix}[REDACTED]`
           : `${prefix}${copyParsed.prefix}`,
         enterRedactedBlock: true,
+        awaitingClose,
       };
     }
 
@@ -443,12 +698,14 @@ function redactDiagnosticBody(
       return {
         line: `${prefix}${jsonCtxMatch[0]}[REDACTED]`,
         enterRedactedBlock: true,
+        awaitingClose: null,
       };
     }
 
     return {
       line: `${prefix}[REDACTED]`,
       enterRedactedBlock: true,
+      awaitingClose: null,
     };
   }
 
@@ -462,6 +719,19 @@ function redactDiagnosticBody(
       return {
         line: `${prefix}${literalPrefix}"[REDACTED]"${trailingDot}`,
         enterRedactedBlock: true,
+        awaitingClose: null,
+      };
+    }
+  }
+
+  // Redact PostgreSQL trailing unquoted value echoes (e.g. improper qualified name).
+  for (const prefixRe of PG_TRAILING_UNQUOTED_PREFIX_RES) {
+    const m = prefixRe.exec(bodyHead);
+    if (m) {
+      return {
+        line: `${prefix}${m[0]}[REDACTED]`,
+        enterRedactedBlock: true,
+        awaitingClose: null,
       };
     }
   }
@@ -496,6 +766,7 @@ function redactDiagnosticBody(
           return {
             line: `${prefix}${literalPrefix}"[REDACTED]"${suffix}`,
             enterRedactedBlock: true,
+            awaitingClose: null,
           };
         }
       }
@@ -503,6 +774,7 @@ function redactDiagnosticBody(
       return {
         line: `${prefix}${literalPrefix}"[REDACTED]"`,
         enterRedactedBlock: true,
+        awaitingClose: null,
       };
     }
   }
@@ -512,10 +784,11 @@ function redactDiagnosticBody(
     return {
       line: `${prefix}[REDACTED]`,
       enterRedactedBlock: true,
+      awaitingClose: null,
     };
   }
 
-  return { line: `${prefix}${body}`, enterRedactedBlock: false };
+  return { line: `${prefix}${body}`, enterRedactedBlock: false, awaitingClose: null };
 }
 
 /**
@@ -531,23 +804,48 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
       clean = clean.split(secret).join('[REDACTED]');
     }
   }
+  clean = clean.replace(ANSI_CSI_RE, '').replace(ANSI_ESC_RE, '');
   clean = clean.replace(/\r\n?/g, '\n');
 
   const lines = clean.split('\n');
   const sanitizedLines: string[] = [];
   let inRedactedBlock = false;
+  let awaitingClose: AwaitingBlockClose = null;
   let inCommandBlock = false;
+  let commandSqlState = createSqlLiteralState();
 
   for (const originalLine of lines) {
-    // Once inside a pg_restore `Command was:` multiline SQL block, ONLY a structured
-    // `pg_restore:` diagnostic line may exit; bare severity tags (even with 2 spaces) stay dropped.
+    // Once inside a pg_restore `Command was:` multiline SQL block, never exit while inside an
+    // unclosed SQL string literal or block comment; once closed, ONLY a structured `pg_restore:`
+    // diagnostic line may exit.
     if (inCommandBlock) {
+      if (isInsideSqlLiteralOrComment(commandSqlState)) {
+        advanceSqlLiteralState(originalLine, commandSqlState);
+        continue;
+      }
       const head = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
       if (!PG_STRICT_PG_RESTORE_RE.test(head)) {
+        advanceSqlLiteralState(originalLine, commandSqlState);
         continue;
       }
       inCommandBlock = false;
       inRedactedBlock = false;
+      awaitingClose = null;
+      commandSqlState = createSqlLiteralState();
+    }
+
+    // While inside an unclosed multiline DETAIL/CONTEXT tuple or COPY value, no severity header
+    // (such as embedded `WARNING:  ...` inside row text) may exit the redacted block.
+    if (awaitingClose !== null) {
+      const trimmedEnd = originalLine.trimEnd();
+      if (
+        (awaitingClose === 'failing-row' && trimmedEnd.endsWith(').')) ||
+        (awaitingClose === 'detail-key' && isDetailKeyClosingLine(originalLine)) ||
+        (awaitingClose === 'copy-quote' && trimmedEnd.endsWith('"'))
+      ) {
+        awaitingClose = null;
+      }
+      continue;
     }
 
     const parsed = parsePgDiagnosticLine(originalLine, inRedactedBlock);
@@ -555,8 +853,11 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
     if (parsed.kind === 'stmt') {
       sanitizedLines.push(`${parsed.header} [REDACTED]`);
       inRedactedBlock = true;
+      awaitingClose = null;
       if (parsed.isCommandWas) {
         inCommandBlock = true;
+        commandSqlState = createSqlLiteralState();
+        advanceSqlLiteralState(parsed.remainder, commandSqlState);
       }
       continue;
     }
@@ -564,6 +865,7 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
     if (parsed.kind === 'diagnostic') {
       const redacted = redactDiagnosticBody(parsed.prefix, parsed.tag, parsed.body);
       inRedactedBlock = redacted.enterRedactedBlock;
+      awaitingClose = redacted.awaitingClose;
       sanitizedLines.push(redacted.line);
       continue;
     }
@@ -573,13 +875,31 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
       continue;
     }
 
-    // Redact standalone inline diagnostic fragments if prefixed unexpectedly
-    const inlineSplit = findInlineTagSplit(originalLine);
+    // Redact standalone indented or inline diagnostic/statement fragments if prefixed unexpectedly
+    const inlineSplit = findInlineStmtOrTagSplit(originalLine);
     if (inlineSplit) {
-      const redacted = redactDiagnosticBody(inlineSplit.prefix, inlineSplit.tag, inlineSplit.body);
-      inRedactedBlock = redacted.enterRedactedBlock;
-      sanitizedLines.push(redacted.line);
-      continue;
+      if (inlineSplit.kind === 'stmt') {
+        sanitizedLines.push(`${inlineSplit.header} [REDACTED]`);
+        inRedactedBlock = true;
+        awaitingClose = null;
+        if (inlineSplit.isCommandWas) {
+          inCommandBlock = true;
+          commandSqlState = createSqlLiteralState();
+          advanceSqlLiteralState(inlineSplit.remainder, commandSqlState);
+        }
+        continue;
+      }
+      if (inlineSplit.kind === 'diagnostic') {
+        const redacted = redactDiagnosticBody(
+          inlineSplit.prefix,
+          inlineSplit.tag,
+          inlineSplit.body,
+        );
+        inRedactedBlock = redacted.enterRedactedBlock;
+        awaitingClose = redacted.awaitingClose;
+        sanitizedLines.push(redacted.line);
+        continue;
+      }
     }
 
     sanitizedLines.push(originalLine);
@@ -629,7 +949,7 @@ async function runProcess(
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
-    }, Math.max(1, Math.round(options.timeoutMs)));
+    }, clampTimeoutMs(options.timeoutMs));
 
     child.stdout.on('data', (chunk: Buffer) => {
       if (stdoutBytes < maxOutputBytes) {
@@ -766,10 +1086,12 @@ export async function streamHandleWithSha256(
   },
 ): Promise<{
   abort: () => void;
+  getOutputBytes: () => number;
   finalize: () => Promise<{ sha256: string; sizeBytes: number }>;
 }> {
   const hash = crypto.createHash('sha256');
   let bytesHashed = 0;
+  let outputBytes = 0;
   let hashStreamFinished = false;
   let stopped = false;
 
@@ -782,6 +1104,9 @@ export async function streamHandleWithSha256(
       }
       hash.update(chunk);
       bytesHashed += chunk.length;
+      if (!options?.gzipped) {
+        outputBytes += chunk.length;
+      }
       callback(null, chunk);
     },
     flush(callback) {
@@ -793,12 +1118,79 @@ export async function streamHandleWithSha256(
   });
   const gunzipStream = options?.gzipped ? zlib.createGunzip() : null;
 
+  // For gzipped streams, inspect up to the first 262 decompressed bytes before
+  // forwarding to psql so binary archives (PGDMP/tar/nested gzip) and 0-byte
+  // decompressed payloads never reach psql or emit a false PASS.
+  let gzipGuard: Transform | null = null;
+  if (gunzipStream) {
+    const GZIP_HEAD_INSPECT_BYTES = 262;
+    let inspectedHeader = false;
+    const headChunks: Buffer[] = [];
+    let headLen = 0;
+
+    gzipGuard = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        if (stopped) {
+          callback();
+          return;
+        }
+        outputBytes += chunk.length;
+        if (inspectedHeader) {
+          callback(null, chunk);
+          return;
+        }
+        headChunks.push(chunk);
+        headLen += chunk.length;
+        if (headLen >= GZIP_HEAD_INSPECT_BYTES) {
+          const combined = Buffer.concat(headChunks);
+          headChunks.length = 0;
+          try {
+            assertSupportedDecompressedGzipPayload(combined);
+          } catch (err) {
+            callback(err instanceof Error ? err : new Error(String(err)));
+            return;
+          }
+          inspectedHeader = true;
+          callback(null, combined);
+          return;
+        }
+        callback();
+      },
+      flush(callback) {
+        if (stopped) {
+          callback();
+          return;
+        }
+        if (outputBytes === 0) {
+          callback(new Error('Gzipped SQL backup decompressed to 0 bytes (empty payload)'));
+          return;
+        }
+        if (!inspectedHeader && headChunks.length > 0) {
+          const combined = Buffer.concat(headChunks);
+          headChunks.length = 0;
+          try {
+            assertSupportedDecompressedGzipPayload(combined);
+          } catch (err) {
+            callback(err instanceof Error ? err : new Error(String(err)));
+            return;
+          }
+          inspectedHeader = true;
+          this.push(combined);
+        }
+        callback();
+      },
+    });
+  }
+
   const abort = () => {
     stopped = true;
     fileStream.destroy();
     hashingTap.destroy();
     if (gunzipStream) {
       gunzipStream.destroy();
+    }
+    if (gzipGuard) {
+      gzipGuard.destroy();
     }
   };
 
@@ -812,18 +1204,23 @@ export async function streamHandleWithSha256(
     options?.onError?.(err);
   });
 
-  if (gunzipStream) {
+  if (gunzipStream && gzipGuard) {
     gunzipStream.on('error', (err) => {
       abort();
       options?.onError?.(new Error(`Failed to decompress gzipped SQL backup: ${err.message}`));
     });
-    fileStream.pipe(hashingTap).pipe(gunzipStream).pipe(destination);
+    gzipGuard.on('error', (err) => {
+      abort();
+      options?.onError?.(err);
+    });
+    fileStream.pipe(hashingTap).pipe(gunzipStream).pipe(gzipGuard).pipe(destination);
   } else {
     fileStream.pipe(hashingTap).pipe(destination);
   }
 
   return {
     abort,
+    getOutputBytes: () => outputBytes,
     finalize: async () => {
       await waitIdle();
       if (hashStreamFinished) {
@@ -847,7 +1244,7 @@ async function streamHandleToDocker(
     timeoutMs: number;
     timeoutLabel: string;
   },
-): Promise<ExecResult & { sha256: string; sizeBytes: number }> {
+): Promise<ExecResult & { sha256: string; sizeBytes: number; outputBytes: number }> {
   if (options.timeoutMs <= 0) {
     throw new TimeoutError(`${options.timeoutLabel} exceeded remaining timeout budget`);
   }
@@ -869,7 +1266,7 @@ async function streamHandleToDocker(
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
-    }, Math.max(1, Math.round(options.timeoutMs)));
+    }, clampTimeoutMs(options.timeoutMs));
 
     child.stdout.on('data', (chunk: Buffer) => {
       if (stdoutChunks.length < 256) {
@@ -922,12 +1319,14 @@ async function streamHandleToDocker(
             return;
           }
           const digest = await streamer.finalize();
+          const outputBytes = streamer.getOutputBytes();
           if (streamError) {
             resolve({
               exitCode: code && code !== 0 ? code : 1,
               stdout: Buffer.concat(stdoutChunks).toString('utf8'),
               stderr: `${streamError.message}\n${Buffer.concat(stderrChunks).toString('utf8')}`.trim(),
               ...digest,
+              outputBytes,
             });
             return;
           }
@@ -936,6 +1335,7 @@ async function streamHandleToDocker(
             stdout: Buffer.concat(stdoutChunks).toString('utf8'),
             stderr: Buffer.concat(stderrChunks).toString('utf8'),
             ...digest,
+            outputBytes,
           });
         })
         .catch(reject);
@@ -1040,7 +1440,7 @@ export async function startEphemeralPostgres(
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return new Promise((resolve) => setTimeout(resolve, clampTimeoutMs(ms)));
 }
 
 export async function waitForPostgresReady(
@@ -1135,7 +1535,22 @@ export async function restoreBackupIntoContainer(
   timeoutMs: number,
 ): Promise<RestoreBackupResult> {
   const ownsHandle = typeof backupSource === 'string';
-  const fh = ownsHandle ? await fsp.open(backupSource, 'r') : backupSource;
+  let fh: fsp.FileHandle;
+  if (ownsHandle) {
+    const preStats = await fsp.stat(backupSource);
+    if (!preStats.isFile()) {
+      throw new Error(`Path is not a regular file: ${backupSource}`);
+    }
+    const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+    fh = await fsp.open(backupSource, openFlags);
+    const stats = await fh.stat();
+    if (!stats.isFile()) {
+      await fh.close();
+      throw new Error(`Path is not a regular file: ${backupSource}`);
+    }
+  } else {
+    fh = backupSource;
+  }
 
   try {
     const restoreDeadlineMs = performance.now() + timeoutMs;
@@ -1169,6 +1584,18 @@ export async function restoreBackupIntoContainer(
           timeoutLabel: 'Database restore',
         },
       );
+      if (res.exitCode === 0 && (res.sizeBytes === 0 || res.outputBytes === 0)) {
+        return {
+          success: false,
+          exitCode: 1,
+          errorSummary:
+            format === 'plain-gz'
+              ? 'Gzipped SQL backup decompressed to 0 bytes (empty payload)'
+              : 'Backup file is empty (0 bytes)',
+          sha256: res.sha256,
+          sizeBytes: res.sizeBytes,
+        };
+      }
       const cleanedErr = sanitizeStderr(res.stderr, getContainerSecrets(container));
       return {
         success: res.exitCode === 0,
@@ -1210,6 +1637,15 @@ export async function restoreBackupIntoContainer(
         errorSummary: `Failed to transfer backup into container: ${cleanedErr}`,
         sha256: copyRes.sha256,
         sizeBytes: copyRes.sizeBytes,
+      };
+    }
+    if (copyRes.sizeBytes === 0) {
+      return {
+        success: false,
+        exitCode: 1,
+        errorSummary: 'Backup file is empty (0 bytes)',
+        sha256: copyRes.sha256,
+        sizeBytes: 0,
       };
     }
 
@@ -1274,7 +1710,10 @@ export function buildReadOnlyPsqlArgs(params: {
   sql: string;
   statementTimeoutMs: number;
 }): string[] {
-  const effectiveStmtTimeout = Math.max(1000, Math.round(params.statementTimeoutMs));
+  const effectiveStmtTimeout = Math.min(
+    MAX_SET_TIMEOUT_MS,
+    Math.max(1000, Math.round(params.statementTimeoutMs)),
+  );
   const pgOptions = `-c default_transaction_read_only=on -c statement_timeout=${effectiveStmtTimeout}`;
   const trimmedSql = params.sql.trim();
   const queryCommand = `BEGIN TRANSACTION READ ONLY;\n${trimmedSql}`;
