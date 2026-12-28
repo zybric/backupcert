@@ -428,6 +428,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'ERROR:  value "x" is out of range for type integer alice@example.com',
       '123-45-6789" is out of range for type integer',
       'ERROR:  time zone "x" not recognized alice@example.com',
+      '123-45-6789" not recognized',
       'LOG:  column-0 uppercase log exits cleanly',
       'DEBUG1:  column-0 uppercase debug1 exits cleanly',
     ].join('\n');
@@ -1370,6 +1371,369 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     expect(perfOut).not.toContain('val_999');
     expect(perfOut).toContain('pg_restore: error: row 999 failed');
   });
+
+  it('blocks BC-R4-01: embedded spoofed psql:/pg_restore: lines across all 5 closing-block categories and fail-closed DETAIL/CONTEXT while preserving genuine secondary diagnostics', () => {
+    const piiL1 = 'PII_SSN_999_88_7777_L1';
+    const piiL2 = 'MORE_PII_SSN_999_88_7777_L2';
+
+    const closingBlockVectors: Array<{ name: string; input: string; expected: string[] }> = [
+      {
+        name: 'failing-row with spoofed psql:',
+        input: [
+          'DETAIL:  Failing row contains (1, ok)).',
+          `psql:stdin:1: NOTICE: ${piiL1}`,
+          piiL2,
+          ').',
+          'HINT:  Genuine hint after failing row.',
+        ].join('\n'),
+        expected: ['DETAIL:  Failing row contains ([REDACTED]).', 'HINT:  Genuine hint after failing row.'],
+      },
+      {
+        name: 'failing-row with spoofed pg_restore: warning:',
+        input: [
+          'DETAIL:  Failing row contains (1, ok)).',
+          `pg_restore: warning: ${piiL1}`,
+          piiL2,
+          ').',
+          'pg_restore: error: processing of archive failed',
+        ].join('\n'),
+        expected: ['DETAIL:  Failing row contains ([REDACTED]).', 'pg_restore: error: processing of archive failed'],
+      },
+      {
+        name: 'detail-key with spoofed psql: and pg_restore:',
+        input: [
+          'DETAIL:  Key (bio)=(first) already exists.',
+          `psql:stdin:1: NOTICE: ${piiL1}`,
+          `pg_restore: warning: ${piiL2}`,
+          ') already exists.',
+          'HINT:  Genuine hint after key.',
+        ].join('\n'),
+        expected: ['DETAIL:  Key (bio)=([REDACTED]) already exists.', 'HINT:  Genuine hint after key.'],
+      },
+      {
+        name: 'copy-quote with spoofed psql: and pg_restore:',
+        input: [
+          'CONTEXT:  COPY public.users, line 4: "ok"',
+          `pg_restore: warning: ${piiL1}`,
+          `psql:stdin:1: NOTICE: ${piiL2}`,
+          '"',
+          'NOTICE:  Genuine notice after COPY.',
+        ].join('\n'),
+        expected: ['CONTEXT:  COPY public.users, line 4: [REDACTED]', 'NOTICE:  Genuine notice after COPY.'],
+      },
+      {
+        name: 'trailing-quote ERROR with spoofed psql: and pg_restore:',
+        input: [
+          'ERROR:  invalid input syntax for type integer: "ok"',
+          `psql:stdin:1: NOTICE: ${piiL1}`,
+          piiL2,
+          '"',
+          'HINT:  Genuine hint after trailing quote.',
+        ].join('\n'),
+        expected: [
+          'ERROR:  invalid input syntax for type integer: "[REDACTED]"',
+          'HINT:  Genuine hint after trailing quote.',
+        ],
+      },
+      {
+        name: 'inline-pattern ERROR with spoofed pg_restore: warning:',
+        input: [
+          'ERROR:  value "123" is out of range for type integer',
+          `pg_restore: warning: ${piiL1}`,
+          piiL2,
+          '" is out of range for type integer',
+          'HINT:  Genuine hint after inline pattern.',
+        ].join('\n'),
+        expected: [
+          'ERROR:  value "[REDACTED]" is out of range for type integer',
+          'HINT:  Genuine hint after inline pattern.',
+        ],
+      },
+    ];
+
+    const failClosedVectors: Array<{ name: string; input: string; expected: string[] }> = [
+      {
+        name: 'fail-closed XML DETAIL with spoofed pg_restore: warning:',
+        input: [
+          'DETAIL:  line 1: StartTag: invalid element name',
+          `pg_restore: warning: ${piiL1}`,
+          piiL2,
+        ].join('\n'),
+        expected: ['DETAIL:  [REDACTED]'],
+      },
+      {
+        name: 'fail-closed XML DETAIL with spoofed psql: NOTICE and arbitrary ERROR',
+        input: [
+          'DETAIL:  line 1: StartTag: invalid element name',
+          `psql:stdin:1: NOTICE: ${piiL1}`,
+          `psql:<stdin>:1: ERROR:  ${piiL2}`,
+          'MORE_RAW_XML_PII',
+          'psql:<stdin>:99: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expected: ['DETAIL:  [REDACTED]', 'psql:<stdin>:99: ERROR:  current transaction is aborted'],
+      },
+      {
+        name: 'fail-closed JSON CONTEXT with spoofed pg_restore: warning: and 2-line trampoline',
+        input: [
+          'CONTEXT:  JSON data, line 1: {"user": "x',
+          `pg_restore: warning: ${piiL1}`,
+          'psql:<stdin>:1: ERROR:  current transaction is aborted',
+          `WARNING:  ${piiL2}`,
+          'MORE_RAW_JSON_PII',
+          'pg_restore: error: processing of archive failed',
+        ].join('\n'),
+        expected: [
+          'CONTEXT:  JSON data, line 1: [REDACTED]',
+          'psql:<stdin>:1: ERROR:  current transaction is aborted',
+          'pg_restore: error: processing of archive failed',
+        ],
+      },
+      {
+        name: 'fail-closed PL/pgSQL CONTEXT with spoofed psql: NOTICE:',
+        input: [
+          'CONTEXT:  PL/pgSQL function public.my_fn() line 3 at SQL statement',
+          `psql:stdin:1: NOTICE: ${piiL1}`,
+          piiL2,
+          'pg_restore: warning: errors ignored on restore: 1',
+        ].join('\n'),
+        expected: ['CONTEXT:  [REDACTED]', 'pg_restore: warning: errors ignored on restore: 1'],
+      },
+    ];
+
+    const collected: string[] = [];
+    for (const vec of [...closingBlockVectors, ...failClosedVectors]) {
+      const cleaned = sanitizeStderr(vec.input, []);
+      collected.push(cleaned);
+      expect(cleaned, vec.name).not.toContain(piiL1);
+      expect(cleaned, vec.name).not.toContain(piiL2);
+      expect(cleaned, vec.name).not.toContain('MORE_RAW_');
+      for (const expected of vec.expected) {
+        expect(cleaned, vec.name).toContain(expected);
+      }
+    }
+
+    // Positive check: genuine independent secondary diagnostics with no later matching closer stay visible
+    const genuineMultiError = [
+      'psql:<stdin>:10: ERROR:  new row for relation "users" violates check constraint "users_bio_check"',
+      'DETAIL:  Failing row contains (1, ok).',
+      'psql:<stdin>:15: ERROR:  duplicate key value violates unique constraint "users_email_key"',
+      'DETAIL:  Key (email)=(alice@example.com) already exists.',
+      'psql:<stdin>:20: ERROR:  invalid XML content',
+      'DETAIL:  line 1: StartTag: invalid element name',
+      '<secret>alice@example.com</secret>',
+      'psql:<stdin>:25: ERROR:  current transaction is aborted',
+      'pg_restore: error: processing of archive failed',
+    ].join('\n');
+    const genuineClean = sanitizeStderr(genuineMultiError, []);
+    expect(genuineClean).not.toContain('alice@example.com');
+    expect(genuineClean).not.toContain('<secret>');
+    expect(genuineClean).toContain('duplicate key value violates unique constraint "users_email_key"');
+    expect(genuineClean).toContain('invalid XML content');
+    expect(genuineClean).toContain('psql:<stdin>:25: ERROR:  current transaction is aborted');
+    expect(genuineClean).toContain('pg_restore: error: processing of archive failed');
+
+    // Verify rendered JSON, Markdown, and HTML reports contain zero PII
+    const pair = generateEd25519KeyPair();
+    const envelope = buildAndSignVerificationReport({
+      label: 'bc-r4-01-check',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'r4.sql',
+        sizeBytes: 256,
+        sha256: '4'.repeat(64),
+        detectedFormat: 'plain',
+        formatUsed: 'plain',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 200,
+        restoreDurationMs: 100,
+        verificationDurationMs: 10,
+        rtoMs: 310,
+        rtoTargetSeconds: null,
+      },
+      restore: {
+        success: false,
+        exitCode: 3,
+        errorSummary: collected.join('\n'),
+      },
+      tables: [],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+    for (const out of [JSON.stringify(envelope), renderMarkdownReport(envelope), renderHtmlReport(envelope)]) {
+      expect(out).not.toContain(piiL1);
+      expect(out).not.toContain(piiL2);
+      expect(out).toContain('[REDACTED]');
+    }
+  });
+
+  it('blocks BC-R4-02: zero-spoofing multiline exclusion constraint, quoted/hyphenated FK table names, and inline schema-qualified types', () => {
+    const vectors: Array<{ name: string; input: string; expected: string[] }> = [
+      {
+        name: 'multiline exclusion constraint closing on ).',
+        input: [
+          'DETAIL:  Key (r)=(a) conflicts with existing key (r)=(first).',
+          'WARNING:  PII_SECRET_12345',
+          ').',
+          'HINT:  Check exclusion constraint.',
+        ].join('\n'),
+        expected: [
+          'DETAIL:  Key (r)=([REDACTED]) conflicts with existing key ([REDACTED]).',
+          'HINT:  Check exclusion constraint.',
+        ],
+      },
+      {
+        name: 'multiline exclusion constraint spanning both key values',
+        input: [
+          'DETAIL:  Key (r)=(first_l1',
+          'WARNING:  PII_SECRET_12345',
+          ') conflicts with existing key (r)=(second_l1',
+          'NOTICE:  PII_SECRET_67890',
+          ').',
+          'HINT:  Safe exclusion hint.',
+        ].join('\n'),
+        expected: ['DETAIL:  Key (r)=([REDACTED])', 'HINT:  Safe exclusion hint.'],
+      },
+      {
+        name: 'multiline FK with hyphenated table name',
+        input: [
+          'DETAIL:  Key (bio)=(first) already exists.',
+          'WARNING:  PII_SECRET_12345',
+          ') is not present in table "user-accounts".',
+          'HINT:  Check foreign key.',
+        ].join('\n'),
+        expected: ['DETAIL:  Key (bio)=([REDACTED]) already exists.', 'HINT:  Check foreign key.'],
+      },
+      {
+        name: 'multiline FK with spaced, escaped-quote, and schema-qualified table names',
+        input: [
+          'DETAIL:  Key (bio)=(first) is not present in table "user accounts".',
+          'WARNING:  PII_SECRET_12345',
+          ') is still referenced from table "my-schema"."my""accounts".',
+          'HINT:  Check schema-qualified FK.',
+        ].join('\n'),
+        expected: ['HINT:  Check schema-qualified FK.'],
+      },
+      {
+        name: 'multiline inline value out of range for unquoted schema.type',
+        input: [
+          'ERROR:  value "123" is out of range for type public.my_domain',
+          'WARNING:  PII_SECRET_12345',
+          '" is out of range for type public.my_domain',
+          'HINT:  Check domain bounds.',
+        ].join('\n'),
+        expected: [
+          'ERROR:  value "[REDACTED]" is out of range for type public.my_domain',
+          'HINT:  Check domain bounds.',
+        ],
+      },
+      {
+        name: 'multiline inline value out of range for quoted schema.type',
+        input: [
+          'ERROR:  value "123" is out of range for type "my-schema"."my""domain"',
+          'WARNING:  PII_SECRET_12345',
+          '" is out of range for type "my-schema"."my""domain"',
+          'HINT:  Check quoted domain.',
+        ].join('\n'),
+        expected: [
+          'ERROR:  value "[REDACTED]" is out of range for type "my-schema"."my""domain"',
+          'HINT:  Check quoted domain.',
+        ],
+      },
+      {
+        name: 'unclosed inline pattern with needle substring but invalid suffix must NOT clear awaitingClose',
+        input: [
+          'ERROR:  value "123" is out of range for type invalid extra junk',
+          'WARNING:  PII_SECRET_12345',
+        ].join('\n'),
+        expected: ['ERROR:  value "[REDACTED]"'],
+      },
+    ];
+
+    for (const vec of vectors) {
+      const cleaned = sanitizeStderr(vec.input, []);
+      expect(cleaned, vec.name).not.toContain('PII_SECRET_12345');
+      expect(cleaned, vec.name).not.toContain('PII_SECRET_67890');
+      for (const expected of vec.expected) {
+        expect(cleaned, vec.name).toContain(expected);
+      }
+    }
+  });
+
+  it('blocks BC-R4-03: PG 16/17 error templates and >192-char valid quoted "schema"."type" identifiers without ReDoS', () => {
+    const qSchema = `"${'a""'.repeat(31)}a"`;
+    const qType = `"${'b""'.repeat(31)}b"`;
+    expect(`${qSchema}.${qType}`.length).toBeGreaterThan(192);
+
+    const worstCaseSchema = `"${'""'.repeat(63)}"`;
+    const worstCaseType = `"${'""'.repeat(63)}"`;
+
+    const vectors = [
+      'ERROR:  invalid size: "PII_SECRET_12345"',
+      'ERROR:  improper relation name (too many dotted names): a.b.c.PII_SECRET_12345',
+      'ERROR:  invalid byte sequence for encoding "UTF8": 0x80 0x81 PII_SECRET_12345',
+      'ERROR:  invalid value for parameter "my""param": "PII_SECRET_12345"',
+      `ERROR:  invalid input syntax for type ${qSchema}.${qType}: "PII_SECRET_12345"`,
+      `ERROR:  invalid input syntax for type ${worstCaseSchema}.${worstCaseType}: "PII_SECRET_12345"`,
+      `ERROR:  invalid input value for enum ${qSchema}.${qType}: "PII_SECRET_12345"`,
+    ];
+
+    for (const vec of vectors) {
+      const cleaned = sanitizeStderr(vec, []);
+      expect(cleaned, vec.slice(0, 80)).not.toContain('PII_SECRET_12345');
+      expect(cleaned, vec.slice(0, 80)).not.toContain('0x80');
+      expect(cleaned, vec.slice(0, 80)).toContain('[REDACTED]');
+    }
+
+    // Verify linear performance on adversarial long non-matching inputs
+    const startMs = performance.now();
+    sanitizeStderr(`DETAIL:  Key (a)=(x${') is not present in table "'.repeat(2000)}`, []);
+    sanitizeStderr(`ERROR:  invalid value for parameter "${'""'.repeat(5000)}`, []);
+    expect(performance.now() - startMs).toBeLessThan(50);
+  });
+
+  it('handles P2-2: truncated legacy backslash-quote + ); and >4096-char dollar-quote tags in O(N) time', () => {
+    // Truncated legacy \' + ); in Command was: and STATEMENT:
+    const truncCmd = [
+      "Command was: INSERT INTO t VALUES ('prefix \\');",
+      'pg_restore: warning: PII_SECRET_TRUNC_CMD',
+    ].join('\n');
+    expect(sanitizeStderr(truncCmd, [])).not.toContain('PII_SECRET_TRUNC_CMD');
+
+    const truncStmt = [
+      "STATEMENT:  INSERT INTO t VALUES ('prefix \\');",
+      'WARNING:  PII_SECRET_TRUNC_STMT',
+    ].join('\n');
+    expect(sanitizeStderr(truncStmt, [])).not.toContain('PII_SECRET_TRUNC_STMT');
+
+    // >4096-char dollar-quote tag (6000 chars)
+    const longTag = `$${'t'.repeat(6000)}$`;
+    const longDollarCmd = [
+      `Command was: INSERT INTO t VALUES (${longTag}line1`,
+      'pg_restore: warning: PII_SECRET_LONG_DOLLAR',
+      `${longTag});`,
+      'pg_restore: error: processing of archive failed',
+    ].join('\n');
+    const cleanLongDollar = sanitizeStderr(longDollarCmd, []);
+    expect(cleanLongDollar).not.toContain('PII_SECRET_LONG_DOLLAR');
+    expect(cleanLongDollar).toContain('Command was: [REDACTED]');
+    expect(cleanLongDollar).toContain('pg_restore: error: processing of archive failed');
+
+    // O(N) performance on repeated unterminated long dollar tags
+    const perfStart = performance.now();
+    sanitizeStderr(`Command was: SELECT ${'$' + 'a'.repeat(50000)} ${('$' + 'b'.repeat(1000)).repeat(50)}`, []);
+    expect(performance.now() - perfStart).toBeLessThan(50);
+  });
 });
 
 describe('hardened Docker run & read-only psql execution args', () => {
@@ -1596,6 +1960,73 @@ describe('TOCTOU-free FileHandle stream hashing', () => {
         } finally {
           await badFh.close();
         }
+      }
+
+      // BC-R4-05: 100 MiB zero-filled gzip decompression bomb (~101 KiB compressed, >1000x ratio)
+      // must trip the default expansion-ratio circuit breaker cleanly without streaming all 100 MiB
+      const bombPath = path.join(tmpDir, 'bomb-100m.sql.gz');
+      const bombCompressed = zlib.gzipSync(Buffer.alloc(100 * 1024 * 1024, 0));
+      expect(bombCompressed.length).toBeLessThan(200 * 1024);
+      await fsp.writeFile(bombPath, bombCompressed);
+      const expectedBombDigest = await sha256File(bombPath);
+
+      const bombFh = await fsp.open(bombPath, 'r');
+      try {
+        let forwardedBytes = 0;
+        let errorCount = 0;
+        let capturedErr: Error | null = null;
+        const sink = new Writable({
+          write(chunk: Buffer, _enc, cb) {
+            forwardedBytes += chunk.length;
+            cb();
+          },
+        });
+        let streamerRef: Awaited<ReturnType<typeof streamHandleWithSha256>> | null = null;
+        await new Promise<void>((resolve) => {
+          void streamHandleWithSha256(bombFh, sink, {
+            gzipped: true,
+            onError: (err) => {
+              errorCount++;
+              capturedErr = err;
+              resolve();
+            },
+          }).then((s) => {
+            streamerRef = s;
+          });
+        });
+        expect(errorCount).toBe(1);
+        expect(capturedErr).not.toBeNull();
+        expect((capturedErr as Error | null)?.message).toContain('expansion ratio');
+        expect(forwardedBytes).toBeLessThan(25 * 1024 * 1024);
+        const bombDigest = await streamerRef!.finalize();
+        expect(bombDigest).toEqual(expectedBombDigest);
+      } finally {
+        await bombFh.close();
+      }
+
+      // BC-R4-05: absolute decompressed byte ceiling override check
+      const capTestFh = await fsp.open(gzPath, 'r');
+      try {
+        let capturedCapErr: Error | null = null;
+        const sink = new Writable({
+          write(_chunk, _enc, cb) {
+            cb();
+          },
+        });
+        await new Promise<void>((resolve) => {
+          void streamHandleWithSha256(capTestFh, sink, {
+            gzipped: true,
+            maxDecompressedBytes: 32 * 1024,
+            onError: (err) => {
+              capturedCapErr = err;
+              resolve();
+            },
+          });
+        });
+        expect(capturedCapErr).not.toBeNull();
+        expect((capturedCapErr as Error | null)?.message).toContain('safety limit');
+      } finally {
+        await capTestFh.close();
       }
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true });

@@ -96,6 +96,28 @@ describe('canonicalizeJson', () => {
     expect(() => canonicalizeJson({ x: Number.NaN })).toThrow();
     expect(() => canonicalizeJson({ x: Number.POSITIVE_INFINITY })).toThrow();
   });
+
+  it('handles deeply nested arrays and objects iteratively without call-stack overflow and rejects circular objects (P2)', () => {
+    let deepArray: unknown = 1;
+    for (let i = 0; i < 15000; i++) {
+      deepArray = [deepArray];
+    }
+    const arrayJson = canonicalizeJson(deepArray);
+    expect(arrayJson.startsWith('['.repeat(100))).toBe(true);
+    expect(arrayJson.endsWith(']'.repeat(100))).toBe(true);
+
+    let deepObj: Record<string, unknown> = { leaf: true };
+    for (let i = 0; i < 15000; i++) {
+      deepObj = { b: i, a: deepObj };
+    }
+    const objJson = canonicalizeJson(deepObj);
+    expect(objJson.startsWith('{"a":{"a":')).toBe(true);
+    expect(objJson).toContain('"leaf":true');
+
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    expect(() => canonicalizeJson(cyclic)).toThrow('circular');
+  });
 });
 
 describe('Ed25519 signing and verification', () => {

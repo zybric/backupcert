@@ -7,6 +7,7 @@ const PGDMP_MAGIC = Buffer.from('PGDMP', 'ascii');
 const USTAR_MAGIC = Buffer.from('ustar', 'ascii');
 const TOC_DAT_PREFIX = Buffer.from('toc.dat\0', 'ascii');
 const HEADER_READ_BYTES = 4096;
+export const MAX_GZIP_HEADER_BYTES = 128 * 1024;
 const MAX_GZIP_PEEK_OUTPUT_BYTES = 64 * 1024;
 const GZIP_PEEK_SLICE_BYTES = 512;
 
@@ -61,19 +62,102 @@ function assertSupportedGzipExtension(filePath: string): void {
   }
 }
 
+type ParsedGzipHeader =
+  | { status: 'ok'; deflateOffset: number }
+  | { status: 'truncated' }
+  | { status: 'too_large' }
+  | { status: 'invalid'; reason: string };
+
 /**
- * Safely peeks up to the first 512 decompressed bytes of a gzip stream with a
- * strict output memory bound (defending against gzip bombs).
+ * Parses an RFC 1952 gzip member header (fixed 10-byte prefix plus optional
+ * FEXTRA, FNAME, FCOMMENT, and FHCRC fields) up to MAX_GZIP_HEADER_BYTES so
+ * oversized headers cannot bypass payload magic-byte inspection.
  */
-function peekGzipHeader(compressed: Buffer): Buffer | null {
-  const maxInput = Math.min(compressed.length, HEADER_READ_BYTES);
-  if (maxInput < 10) {
+function parseGzipHeaderEnd(buf: Buffer): ParsedGzipHeader {
+  if (buf.length < 10) {
+    return { status: 'truncated' };
+  }
+  if (buf[0] !== 0x1f || buf[1] !== 0x8b) {
+    return { status: 'invalid', reason: 'missing gzip magic bytes' };
+  }
+  const cm = buf[2];
+  if (cm !== 8) {
+    return { status: 'invalid', reason: `unsupported compression method ${cm}` };
+  }
+  const flg = buf[3] ?? 0;
+  if ((flg & 0xe0) !== 0) {
+    return { status: 'invalid', reason: 'reserved gzip header flags are set' };
+  }
+
+  let offset = 10;
+
+  // FEXTRA (bit 2 = 0x04): 2-byte little-endian XLEN followed by XLEN bytes
+  if ((flg & 0x04) !== 0) {
+    if (offset + 2 > buf.length) {
+      return { status: 'truncated' };
+    }
+    const xlen = (buf[offset] ?? 0) | ((buf[offset + 1] ?? 0) << 8);
+    offset += 2 + xlen;
+    if (offset > MAX_GZIP_HEADER_BYTES) {
+      return { status: 'too_large' };
+    }
+    if (offset > buf.length) {
+      return { status: 'truncated' };
+    }
+  }
+
+  // FNAME (bit 3 = 0x08): NUL-terminated original filename
+  if ((flg & 0x08) !== 0) {
+    const nulIdx = buf.indexOf(0, offset);
+    if (nulIdx === -1) {
+      return buf.length >= MAX_GZIP_HEADER_BYTES ? { status: 'too_large' } : { status: 'truncated' };
+    }
+    if (nulIdx + 1 > MAX_GZIP_HEADER_BYTES) {
+      return { status: 'too_large' };
+    }
+    offset = nulIdx + 1;
+  }
+
+  // FCOMMENT (bit 4 = 0x10): NUL-terminated file comment
+  if ((flg & 0x10) !== 0) {
+    const nulIdx = buf.indexOf(0, offset);
+    if (nulIdx === -1) {
+      return buf.length >= MAX_GZIP_HEADER_BYTES ? { status: 'too_large' } : { status: 'truncated' };
+    }
+    if (nulIdx + 1 > MAX_GZIP_HEADER_BYTES) {
+      return { status: 'too_large' };
+    }
+    offset = nulIdx + 1;
+  }
+
+  // FHCRC (bit 1 = 0x02): 2-byte CRC16 of header
+  if ((flg & 0x02) !== 0) {
+    offset += 2;
+    if (offset > MAX_GZIP_HEADER_BYTES) {
+      return { status: 'too_large' };
+    }
+    if (offset > buf.length) {
+      return { status: 'truncated' };
+    }
+  }
+
+  return { status: 'ok', deflateOffset: offset };
+}
+
+/**
+ * Safely peeks up to the first 512 decompressed bytes from a raw DEFLATE stream
+ * starting immediately after the RFC 1952 gzip header, with a strict output
+ * memory bound (defending against gzip bombs).
+ */
+function peekGzipPayloadFromDeflate(deflateSlice: Buffer): Buffer | null {
+  const maxInput = Math.min(deflateSlice.length, HEADER_READ_BYTES);
+  if (maxInput < 1) {
     return null;
   }
 
   const tryDecompress = (len: number): { ok: true; data: Buffer } | { ok: false; tooLarge: boolean } => {
     try {
-      const out = zlib.gunzipSync(compressed.subarray(0, len), {
+      const out = zlib.inflateRawSync(deflateSlice.subarray(0, len), {
         finishFlush: zlib.constants.Z_SYNC_FLUSH,
         maxOutputLength: MAX_GZIP_PEEK_OUTPUT_BYTES,
       });
@@ -93,7 +177,7 @@ function peekGzipHeader(compressed: Buffer): Buffer | null {
   }
 
   // Binary search for the largest compressed prefix whose output stays within MAX_GZIP_PEEK_OUTPUT_BYTES.
-  let lo = 10;
+  let lo = 1;
   let hi = maxInput - 1;
   let best: Buffer | null = null;
   while (lo <= hi) {
@@ -112,7 +196,8 @@ function peekGzipHeader(compressed: Buffer): Buffer | null {
 }
 
 /**
- * Pure format detection from the leading bytes (up to 4096 bytes) and file path extension.
+ * Pure format detection from the leading bytes (including variable-length RFC 1952
+ * gzip headers up to MAX_GZIP_HEADER_BYTES) and file path extension.
  */
 export function detectFormatFromBuffer(header: Buffer, filePath: string): BackupFormat {
   // 1. PostgreSQL custom format: magic bytes "PGDMP"
@@ -122,11 +207,34 @@ export function detectFormatFromBuffer(header: Buffer, filePath: string): Backup
 
   // 2. Gzip stream: magic bytes 0x1f 0x8b
   if (header.length >= 2 && header[0] === 0x1f && header[1] === 0x8b) {
-    const decompressed = peekGzipHeader(header);
+    assertSupportedGzipExtension(filePath);
+    if (header.length < 10) {
+      return 'plain-gz';
+    }
+    const parsedHeader = parseGzipHeaderEnd(header);
+    if (parsedHeader.status === 'too_large') {
+      throw new UnsupportedBackupFormatError(
+        `Unsupported gzip backup: RFC 1952 header exceeds maximum allowed size of ${MAX_GZIP_HEADER_BYTES} bytes.`,
+      );
+    }
+    if (parsedHeader.status === 'invalid') {
+      throw new UnsupportedBackupFormatError(
+        `Unsupported or malformed gzip header (${parsedHeader.reason}).`,
+      );
+    }
+    if (parsedHeader.status === 'truncated') {
+      throw new UnsupportedBackupFormatError(
+        'Unsupported or malformed gzip backup: truncated RFC 1952 header.',
+      );
+    }
+    const deflateSlice = header.subarray(
+      parsedHeader.deflateOffset,
+      parsedHeader.deflateOffset + HEADER_READ_BYTES,
+    );
+    const decompressed = peekGzipPayloadFromDeflate(deflateSlice);
     if (decompressed && decompressed.length > 0) {
       assertSupportedDecompressedGzipPayload(decompressed);
     }
-    assertSupportedGzipExtension(filePath);
     return 'plain-gz';
   }
 
@@ -161,9 +269,57 @@ export async function detectBackupFormatFromHandle(
   fh: fsp.FileHandle,
   filePath: string,
 ): Promise<BackupFormat> {
-  const buffer = Buffer.alloc(HEADER_READ_BYTES);
-  const { bytesRead } = await fh.read(buffer, 0, HEADER_READ_BYTES, 0);
-  return detectFormatFromBuffer(buffer.subarray(0, bytesRead), filePath);
+  const initialBuf = Buffer.alloc(HEADER_READ_BYTES);
+  const { bytesRead: initialRead } = await fh.read(initialBuf, 0, HEADER_READ_BYTES, 0);
+  const initial = initialBuf.subarray(0, initialRead);
+
+  if (initialRead >= 2 && initial[0] === 0x1f && initial[1] === 0x8b) {
+    assertSupportedGzipExtension(filePath);
+    if (initialRead < 10) {
+      throw new UnsupportedBackupFormatError(
+        'Unsupported or malformed gzip backup: truncated RFC 1952 header.',
+      );
+    }
+
+    const initialHeader = parseGzipHeaderEnd(initial);
+    if (
+      initialHeader.status === 'too_large' ||
+      initialHeader.status === 'invalid' ||
+      (initialHeader.status === 'ok' && initialHeader.deflateOffset + HEADER_READ_BYTES <= initialRead)
+    ) {
+      return detectFormatFromBuffer(initial, filePath);
+    }
+
+    // Gzip header spans past the initial read or leaves fewer than HEADER_READ_BYTES of
+    // compressed payload; read up to MAX_GZIP_HEADER_BYTES + HEADER_READ_BYTES total.
+    const maxTotalBytes = MAX_GZIP_HEADER_BYTES + HEADER_READ_BYTES;
+    const chunks: Buffer[] = [initial];
+    let totalRead = initialRead;
+    while (totalRead < maxTotalBytes) {
+      const remaining = maxTotalBytes - totalRead;
+      const chunkLen = Math.min(16 * 1024, remaining);
+      const chunk = Buffer.allocUnsafe(chunkLen);
+      const { bytesRead } = await fh.read(chunk, 0, chunkLen, totalRead);
+      if (bytesRead === 0) {
+        break;
+      }
+      chunks.push(chunk.subarray(0, bytesRead));
+      totalRead += bytesRead;
+
+      const combined = Buffer.concat(chunks, totalRead);
+      const parsed = parseGzipHeaderEnd(combined);
+      if (parsed.status === 'too_large' || parsed.status === 'invalid') {
+        return detectFormatFromBuffer(combined, filePath);
+      }
+      if (parsed.status === 'ok' && parsed.deflateOffset + HEADER_READ_BYTES <= totalRead) {
+        return detectFormatFromBuffer(combined, filePath);
+      }
+    }
+
+    return detectFormatFromBuffer(Buffer.concat(chunks, totalRead), filePath);
+  }
+
+  return detectFormatFromBuffer(initial, filePath);
 }
 
 export async function detectBackupFormat(filePath: string): Promise<BackupFormat> {

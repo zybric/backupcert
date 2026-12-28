@@ -227,6 +227,115 @@ export interface VerifyWorkflowResult {
   exitCode: 0 | 1;
 }
 
+const DARWIN_SYSTEM_ROOT_SYMLINKS = new Map<string, string>([
+  ['/tmp', '/private/tmp'],
+  ['/var', '/private/var'],
+  ['/etc', '/private/etc'],
+]);
+
+async function isAllowedSystemRootSymlink(segmentPath: string, depth: number): Promise<boolean> {
+  if (process.platform !== 'darwin' || depth !== 0) {
+    return false;
+  }
+  const expectedReal = DARWIN_SYSTEM_ROOT_SYMLINKS.get(segmentPath);
+  if (!expectedReal) {
+    return false;
+  }
+  try {
+    return (await fsp.realpath(segmentPath)) === expectedReal;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeExpectedRealPath(absPath: string): string {
+  if (process.platform !== 'darwin') {
+    return absPath;
+  }
+  for (const [linkPrefix, realPrefix] of DARWIN_SYSTEM_ROOT_SYMLINKS) {
+    if (absPath === linkPrefix) {
+      return realPrefix;
+    }
+    if (absPath.startsWith(`${linkPrefix}/`)) {
+      return `${realPrefix}${absPath.slice(linkPrefix.length)}`;
+    }
+  }
+  return absPath;
+}
+
+/**
+ * Verifies that `outDir` and every existing ancestor component along its resolved path
+ * are real directories and not symbolic links (while allowing macOS OS-level root
+ * symlinks `/tmp -> /private/tmp`, `/var -> /private/var`, and `/etc -> /private/etc`).
+ * When the directory exists (or `mustExist` is true), also confirms `realpath(outDir)`
+ * matches the expected non-symlinked canonical path to mitigate TOCTOU races.
+ */
+export async function assertSafeOutputDirectory(
+  outDir: string,
+  options?: { mustExist?: boolean },
+): Promise<string> {
+  const outDirAbs = path.resolve(outDir);
+  const parsed = path.parse(outDirAbs);
+  const root = parsed.root;
+  const rel = outDirAbs.slice(root.length);
+  const segments = rel.split(path.sep).filter((s) => s.length > 0);
+
+  let current = root;
+  let allExisted = true;
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i] ?? '';
+    current = path.join(current, seg);
+    let stats: fs.Stats;
+    try {
+      stats = await fsp.lstat(current);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        allExisted = false;
+        break;
+      }
+      if (code === 'ENOTDIR') {
+        throw new Error(`Output directory path has a non-directory ancestor: ${current}`);
+      }
+      throw err;
+    }
+
+    if (stats.isSymbolicLink()) {
+      if (await isAllowedSystemRootSymlink(current, i)) {
+        continue;
+      }
+      throw new Error(`Refusing to use output directory through symbolic link: ${current}`);
+    }
+
+    if (!stats.isDirectory()) {
+      throw new Error(`Output directory path is not a directory: ${current}`);
+    }
+  }
+
+  if (options?.mustExist || allExisted) {
+    let realOutDir: string;
+    try {
+      realOutDir = await fsp.realpath(outDirAbs);
+    } catch (err) {
+      if (!options?.mustExist && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return outDirAbs;
+      }
+      throw err;
+    }
+    const expectedReal = normalizeExpectedRealPath(outDirAbs);
+    const samePath =
+      process.platform === 'darwin' || process.platform === 'win32'
+        ? realOutDir.toLowerCase() === expectedReal.toLowerCase()
+        : realOutDir === expectedReal;
+    if (!samePath) {
+      throw new Error(`Refusing to use output directory through symbolic link: ${outDirAbs}`);
+    }
+  }
+
+  return outDirAbs;
+}
+
 export async function assertSafeOutputDestination(
   targetPath: string,
   label: string,
@@ -259,10 +368,12 @@ export async function writeOutputFileSafely(
   mode: number,
   label: string,
 ): Promise<void> {
+  const parentDir = path.dirname(targetPath);
+  await assertSafeOutputDirectory(parentDir, { mustExist: true });
   await assertSafeOutputDestination(targetPath, label);
 
   const tmpPath = path.join(
-    path.dirname(targetPath),
+    parentDir,
     `.${path.basename(targetPath)}.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`,
   );
   const openFlags =
@@ -282,7 +393,8 @@ export async function writeOutputFileSafely(
   await fh.close();
 
   try {
-    // Re-check destination is not a symlink or directory immediately before atomic rename.
+    // Re-check directory hierarchy and destination immediately before atomic rename.
+    await assertSafeOutputDirectory(parentDir, { mustExist: true });
     await assertSafeOutputDestination(targetPath, label);
     await fsp.rename(tmpPath, targetPath);
   } catch (err) {
@@ -342,8 +454,8 @@ export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyW
       keyMode = 'ephemeral';
     }
 
-    // 4. Pre-flight check output paths for symlinks/directories before launching Docker
-    const outDirAbs = path.resolve(options.outDir);
+    // 4. Pre-flight check output directory hierarchy and target files for symlinks before launching Docker
+    const outDirAbs = await assertSafeOutputDirectory(options.outDir);
     const reportJsonPath = path.join(outDirAbs, 'backupcert-report.json');
     const reportMdPath = path.join(outDirAbs, 'backupcert-report.md');
     const reportHtmlPath = path.join(outDirAbs, 'backupcert-report.html');
@@ -360,8 +472,9 @@ export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyW
     // 5. Check Docker daemon availability
     await checkDockerAvailable();
 
-    // 6. Ensure output directory exists
+    // 6. Ensure output directory exists and re-verify non-symlink realpath
     await fsp.mkdir(outDirAbs, { recursive: true });
+    await assertSafeOutputDirectory(outDirAbs, { mustExist: true });
 
     const totalTimeoutMs = options.timeoutSeconds * 1000;
     const rtoStart = performance.now();

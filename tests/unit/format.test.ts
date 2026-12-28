@@ -1,6 +1,45 @@
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import zlib from 'node:zlib';
 import { describe, expect, it } from 'vitest';
-import { detectFormatFromBuffer, UnsupportedBackupFormatError } from '../../src/format.js';
+import {
+  detectBackupFormatFromHandle,
+  detectFormatFromBuffer,
+  MAX_GZIP_HEADER_BYTES,
+  UnsupportedBackupFormatError,
+} from '../../src/format.js';
+
+function buildGzipWithHeaderFields(
+  payload: Buffer,
+  fields: { extra?: Buffer; fname?: string; fcomment?: string; fhcrc?: boolean },
+): Buffer {
+  const rawDeflate = zlib.deflateRawSync(payload);
+  let flg = 0;
+  const parts: Buffer[] = [];
+  if (fields.extra) {
+    flg |= 0x04;
+    const xlenBuf = Buffer.alloc(2);
+    xlenBuf.writeUInt16LE(fields.extra.length, 0);
+    parts.push(xlenBuf, fields.extra);
+  }
+  if (fields.fname !== undefined) {
+    flg |= 0x08;
+    parts.push(Buffer.from(fields.fname, 'latin1'), Buffer.from([0x00]));
+  }
+  if (fields.fcomment !== undefined) {
+    flg |= 0x10;
+    parts.push(Buffer.from(fields.fcomment, 'latin1'), Buffer.from([0x00]));
+  }
+  const fixedHeader = Buffer.from([0x1f, 0x8b, 0x08, flg, 0, 0, 0, 0, 0, 0xff]);
+  const headerPrefix = Buffer.concat([fixedHeader, ...parts]);
+  const hcrcBuf = fields.fhcrc ? Buffer.from([0x00, 0x00]) : Buffer.alloc(0);
+  if (fields.fhcrc) {
+    headerPrefix[3] = (headerPrefix[3] ?? 0) | 0x02;
+  }
+  const trailer = Buffer.alloc(8, 0);
+  return Buffer.concat([headerPrefix, hcrcBuf, rawDeflate, trailer]);
+}
 
 describe('detectFormatFromBuffer', () => {
   it('detects PostgreSQL custom format from PGDMP magic bytes', () => {
@@ -106,5 +145,117 @@ describe('detectFormatFromBuffer', () => {
     expect(() => detectFormatFromBuffer(gzTarBomb.subarray(0, 512), 'bomb.sql.gz')).toThrow(
       UnsupportedBackupFormatError,
     );
+  });
+
+  it('parses variable-length RFC 1952 gzip headers (>4096 B FCOMMENT/FEXTRA/FNAME/FHCRC) and rejects unsupported payloads or oversized/malformed headers at preflight (BC-R4-05)', async () => {
+    const largeComment = 'c'.repeat(4500);
+    const largeExtra = Buffer.alloc(4500, 0x41);
+    const largeFname = 'f'.repeat(4500);
+
+    const pgdmpPayload = Buffer.from('PGDMP\x01\x0e\x00' + 'payload', 'binary');
+    const tarTocPayload = Buffer.from('toc.dat\0payload', 'binary');
+    const ustarPayload = Buffer.alloc(512, 0);
+    ustarPayload.write('archive.sql', 0, 'ascii');
+    ustarPayload.write('ustar', 257, 'ascii');
+    const innerGzPayload = zlib.gzipSync(Buffer.from('SELECT 1;\n', 'utf8'));
+    const validSqlPayload = Buffer.from('-- PostgreSQL database dump\nSELECT 1;\n', 'utf8');
+
+    // Valid plain SQL with >4096 B FCOMMENT + FEXTRA + FNAME + FHCRC is accepted as plain-gz
+    const validLargeHeader = buildGzipWithHeaderFields(validSqlPayload, {
+      extra: Buffer.alloc(2000, 0x20),
+      fname: 'n'.repeat(2000),
+      fcomment: 'm'.repeat(2000),
+      fhcrc: true,
+    });
+    expect(detectFormatFromBuffer(validLargeHeader, 'backup.sql.gz')).toBe('plain-gz');
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-fmt-r4-'));
+    try {
+      const validFile = path.join(tmpDir, 'valid-large-hdr.sql.gz');
+      await fsp.writeFile(validFile, validLargeHeader);
+      const validFh = await fsp.open(validFile, 'r');
+      try {
+        expect(await detectBackupFormatFromHandle(validFh, validFile)).toBe('plain-gz');
+      } finally {
+        await validFh.close();
+      }
+
+      // Disguised PGDMP / tar / double-gzip behind >4096 B FCOMMENT, FEXTRA, or FNAME must be rejected
+      const badCases: Array<{ name: string; buf: Buffer }> = [
+        { name: 'pgdmp-fcomment.sql.gz', buf: buildGzipWithHeaderFields(pgdmpPayload, { fcomment: largeComment }) },
+        { name: 'pgdmp-fextra.sql.gz', buf: buildGzipWithHeaderFields(pgdmpPayload, { extra: largeExtra }) },
+        { name: 'pgdmp-fname.sql.gz', buf: buildGzipWithHeaderFields(pgdmpPayload, { fname: largeFname }) },
+        {
+          name: 'tar-toc-combined.sql.gz',
+          buf: buildGzipWithHeaderFields(tarTocPayload, {
+            extra: Buffer.alloc(1800, 0x42),
+            fname: 'a'.repeat(1800),
+            fcomment: 'b'.repeat(1800),
+            fhcrc: true,
+          }),
+        },
+        { name: 'tar-ustar-fcomment.sql.gz', buf: buildGzipWithHeaderFields(ustarPayload, { fcomment: largeComment }) },
+        { name: 'double-gz-fcomment.sql.gz', buf: buildGzipWithHeaderFields(innerGzPayload, { fcomment: largeComment }) },
+      ];
+
+      for (const { name, buf } of badCases) {
+        expect(() => detectFormatFromBuffer(buf, name), name).toThrow(UnsupportedBackupFormatError);
+        const filePath = path.join(tmpDir, name);
+        await fsp.writeFile(filePath, buf);
+        const fh = await fsp.open(filePath, 'r');
+        try {
+          await expect(detectBackupFormatFromHandle(fh, filePath), name).rejects.toThrow(
+            UnsupportedBackupFormatError,
+          );
+        } finally {
+          await fh.close();
+        }
+      }
+
+      // Oversized RFC 1952 header (>128 KiB) must be rejected cleanly
+      const oversizedHeader = buildGzipWithHeaderFields(validSqlPayload, {
+        fcomment: 'x'.repeat(MAX_GZIP_HEADER_BYTES + 1024),
+      });
+      expect(() => detectFormatFromBuffer(oversizedHeader, 'oversized.sql.gz')).toThrow(
+        UnsupportedBackupFormatError,
+      );
+      const oversizedFile = path.join(tmpDir, 'oversized.sql.gz');
+      await fsp.writeFile(oversizedFile, oversizedHeader);
+      const oversizedFh = await fsp.open(oversizedFile, 'r');
+      try {
+        await expect(detectBackupFormatFromHandle(oversizedFh, oversizedFile)).rejects.toThrow(
+          UnsupportedBackupFormatError,
+        );
+      } finally {
+        await oversizedFh.close();
+      }
+
+      // Truncated/unterminated FCOMMENT header and reserved FLG bits must be rejected cleanly
+      const truncatedComment = Buffer.concat([
+        Buffer.from([0x1f, 0x8b, 0x08, 0x10, 0, 0, 0, 0, 0, 0xff]),
+        Buffer.from('unterminated-comment-without-nul'),
+      ]);
+      expect(() => detectFormatFromBuffer(truncatedComment, 'trunc.sql.gz')).toThrow(
+        UnsupportedBackupFormatError,
+      );
+
+      const reservedFlags = Buffer.from([0x1f, 0x8b, 0x08, 0xe0, 0, 0, 0, 0, 0, 0xff, 0x03, 0x00]);
+      expect(() => detectFormatFromBuffer(reservedFlags, 'reserved.sql.gz')).toThrow(
+        UnsupportedBackupFormatError,
+      );
+
+      const truncFile = path.join(tmpDir, 'short.sql.gz');
+      await fsp.writeFile(truncFile, Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00]));
+      const shortFh = await fsp.open(truncFile, 'r');
+      try {
+        await expect(detectBackupFormatFromHandle(shortFh, truncFile)).rejects.toThrow(
+          UnsupportedBackupFormatError,
+        );
+      } finally {
+        await shortFh.close();
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

@@ -6,6 +6,7 @@ import {
   evaluateSqlStdout,
   parseRowAssertion,
   parseSqlAssertion,
+  sanitizeScalarValue,
 } from '../../src/assertions.js';
 import { generateEd25519KeyPair, verifySignedReport } from '../../src/crypto.js';
 import { TableInventoryEntry } from '../../src/types.js';
@@ -47,6 +48,13 @@ describe('parseRowAssertion', () => {
       table: 'temp_rows',
       operator: '<',
       expectedCount: 10,
+    });
+    // Unquoted PostgreSQL identifiers fold ASCII uppercase to lowercase (P2)
+    expect(parseRowAssertion('PUBLIC.Users>=5')).toMatchObject({
+      schema: 'public',
+      table: 'users',
+      operator: '>=',
+      expectedCount: 5,
     });
   });
 
@@ -147,6 +155,29 @@ describe('parseSqlAssertion & evaluateSqlStdout', () => {
     expect(evaluateSqlStdout(spec, highPrecisionDecimal).passed).toBe(true);
     expect(evaluateSqlStdout(spec, '1e309\n').passed).toBe(true);
     expect(evaluateSqlStdout(spec, '-42.5\n').passed).toBe(true);
+  });
+
+  it('hardens sanitizeScalarValue with surrogate-pair-safe truncation and strips BiDi/ANSI/NUL controls (P2)', () => {
+    // Strip BiDi controls, ANSI CSI/OSC escapes, and NUL bytes
+    const dirty = '\x1b[31m\x1b]0;title\x07ok\u202e\u2066\x00value\u2069\x1b[0m';
+    expect(sanitizeScalarValue(dirty)).toBe('okvalue');
+
+    // Surrogate-pair-safe truncation: 60 ASCII chars + 2-code-unit emoji + extra chars
+    // Naive slice(0, 61) would split the emoji and emit a lone high surrogate!
+    const withSurrogateAtBoundary = `${'a'.repeat(60)}\u{1F600}trailing_text`;
+    const truncated = sanitizeScalarValue(withSurrogateAtBoundary);
+    expect(truncated).toBe(`${'a'.repeat(60)}...`);
+    expect(truncated.length).toBeLessThanOrEqual(64);
+    // Verify no lone surrogate code units exist
+    for (let i = 0; i < truncated.length; i++) {
+      const code = truncated.charCodeAt(i);
+      expect(code >= 0xd800 && code <= 0xdfff).toBe(false);
+    }
+
+    // Emoji strictly before boundary is preserved intact
+    const withEarlyEmoji = `${'a'.repeat(58)}\u{1F600}bbbbb`;
+    const kept = sanitizeScalarValue(withEarlyEmoji);
+    expect(kept).toBe(`${'a'.repeat(58)}\u{1F600}b...`);
   });
 });
 
