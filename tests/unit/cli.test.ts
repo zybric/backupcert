@@ -552,24 +552,69 @@ describe('CLI commands: keygen and verify-sig', () => {
     }
   });
 
-  it('rejects FIFO named pipes and symlinks to FIFOs immediately without blocking (BC-FZ-07)', async () => {
+  it('rejects FIFO named pipes and symlinks to FIFOs immediately across verify, verify --key, verify-sig, and verify-sig --pubkey (BC-FZ-07)', async () => {
     const fifoPath = path.join(tmpDir, 'test.fifo');
     const fifoLinkPath = path.join(tmpDir, 'link-to.fifo');
     execFileSync('mkfifo', [fifoPath]);
     await fsp.symlink(fifoPath, fifoLinkPath);
 
-    for (const target of [fifoPath, fifoLinkPath]) {
-      const cap = createMemoryIo();
-      const start = performance.now();
-      const code = await runCli(
-        ['verify', target, '--timeout', '1', '--out-dir', path.join(tmpDir, 'out-fifo')],
-        cap.io,
-      );
-      const elapsedMs = performance.now() - start;
+    const validSql = path.join(tmpDir, 'valid.sql');
+    await fsp.writeFile(validSql, 'CREATE TABLE t(id INT);\n', 'utf8');
 
-      expect(code).toBe(2);
-      expect(elapsedMs).toBeLessThan(500);
-      expect(cap.stderr).toContain('not a regular file');
+    const pair = generateEd25519KeyPair();
+    const reportPath = path.join(tmpDir, 'valid-report.json');
+    const envelope = buildAndSignVerificationReport({
+      label: 'fifo-test',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'valid.sql',
+        sizeBytes: 24,
+        sha256: 'a'.repeat(64),
+        detectedFormat: 'plain',
+        formatUsed: 'plain',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 100,
+        restoreDurationMs: 50,
+        verificationDurationMs: 20,
+        rtoMs: 170,
+        rtoTargetSeconds: null,
+      },
+      restore: { success: true, exitCode: 0, errorSummary: null },
+      tables: [],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+    await fsp.writeFile(reportPath, JSON.stringify(envelope, null, 2), 'utf8');
+
+    for (const target of [fifoPath, fifoLinkPath]) {
+      const invocations: string[][] = [
+        ['verify', target, '--timeout', '1', '--out-dir', path.join(tmpDir, 'out-fifo')],
+        ['verify', validSql, '--key', target, '--timeout', '1', '--out-dir', path.join(tmpDir, 'out-fifo-key')],
+        ['verify-sig', target],
+        ['verify-sig', reportPath, '--pubkey', target],
+      ];
+
+      for (const argv of invocations) {
+        const cap = createMemoryIo();
+        const start = performance.now();
+        const code = await runCli(argv, cap.io);
+        const elapsedMs = performance.now() - start;
+
+        expect(code).toBe(2);
+        expect(elapsedMs).toBeLessThan(500);
+        expect(cap.stderr).toContain('not a regular file');
+      }
     }
   });
 });

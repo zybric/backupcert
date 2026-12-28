@@ -580,6 +580,85 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     expect(cleanedCombined).toContain('HINT:  Legitimate hint after failing row.');
     expect(cleanedCombined).toContain('pg_restore: error: processing of archive failed');
   });
+
+  it('blocks Round 2 BC-FZ-03 vectors: multiline STATEMENT/LINE/QUERY/ERROR escapes, double-quoted identifiers and UTF-8 dollar tags, premature block closure, and OSC/C1 CSI/control escapes', () => {
+    const vectors = [
+      // Finding 1: multiline STATEMENT / LINE / QUERY and multiline quoted ERROR escapes
+      "STATEMENT:  INSERT INTO t VALUES ('line1\nWARNING:  SECRET_STMT_WARN\n');",
+      "LINE 1: INSERT INTO t VALUES ('line1\nWARNING:  SECRET_LINE_WARN\n');",
+      "QUERY:  SELECT 'line1\nERROR:  SECRET_QUERY_ERR\n';",
+      'ERROR:  invalid input syntax for type integer: "line1\nWARNING:  SECRET_ERR_WARN\n"',
+      'ERROR:  value "line1\nINFO:  SECRET_VAL_INFO\n" is out of range for type integer',
+      // Finding 2: double-quoted identifiers with apostrophe/double-dash and UTF-8/long dollar-quote tags
+      'Command was: INSERT INTO "my\'table" VALUES (\'line1\npg_restore: warning: SECRET_CMD_DQUOTE\n\');',
+      'Command was: SELECT "col--x", \'line1\npg_restore: warning: SECRET_CMD_DASH\n\';',
+      'Command was: INSERT INTO t VALUES ($α$line1\npg_restore: warning: SECRET_CMD_UTF8_TAG\n$α$);',
+      `Command was: INSERT INTO t VALUES ($${'tag'.repeat(30)}$line1\npg_restore: warning: SECRET_CMD_LONG_TAG\n$${'tag'.repeat(30)}$);`,
+      // Finding 3: premature awaitingClose termination on Failing row / Key / COPY
+      "DETAIL:  Failing row contains (1, 'See note (a).\nWARNING:  SECRET_PREMATURE_FR1\n').",
+      'DETAIL:  Failing row contains (1, See note (a).\nWARNING:  SECRET_PREMATURE_FR2\n).',
+      'DETAIL:  Key (bio)=(val)\nWARNING:  SECRET_PREMATURE_KEY1\n) already exists.',
+      'CONTEXT:  COPY public.users, line 4: "He said "hi"\nWARNING:  SECRET_PREMATURE_COPY1\n"',
+      // Finding 3: OSC, 8-bit C1 CSI, long CSI, and C0/C1 control sequences
+      "\x1b]0;title\x07DETAIL:  Failing row contains (1, 'SECRET_OSC').",
+      `\x1b]0;${'t'.repeat(5000)}\x07DETAIL:  Failing row contains (1, 'SECRET_LONG_OSC').`,
+      "\x1b]0;title\x1b\\DETAIL:  Failing row contains (1, 'SECRET_OSC_ST').",
+      "\x9b31mDETAIL:  Failing row contains (1, 'SECRET_C1_CSI').",
+      `\x1b[${'0;'.repeat(100)}31mDETAIL:  Failing row contains (1, 'SECRET_LONG_CSI').`,
+      "\x00\x07\x08DETAIL:  Failing row contains (1, 'SECRET_C0_CTRL').",
+    ];
+
+    for (const vector of vectors) {
+      const sanitized = sanitizeStderr(vector, []);
+      expect(sanitized).not.toMatch(/SECRET_/);
+      expect(sanitized).toContain('[REDACTED]');
+    }
+
+    // Legitimate diagnostics following properly closed blocks must still be retained
+    const withFollowups = [
+      "STATEMENT:  INSERT INTO t VALUES ('line1",
+      'WARNING:  SECRET_STMT_WARN',
+      "');",
+      'HINT:  Legitimate hint after STATEMENT.',
+      'ERROR:  value "line1',
+      'INFO:  SECRET_VAL_INFO',
+      '" is out of range for type integer',
+      'LOG:  Legitimate log after inline ERROR.',
+      "DETAIL:  Failing row contains (1, 'See note (a).",
+      'WARNING:  SECRET_PREMATURE_FR1',
+      "').",
+      'HINT:  Legitimate hint after nested paren row.',
+      'DETAIL:  Key (bio)=(val)',
+      'WARNING:  SECRET_PREMATURE_KEY1',
+      ') already exists.',
+      'WARNING:  Legitimate warning after key conflict.',
+      'CONTEXT:  COPY public.users, line 4: "He said "hi"',
+      'WARNING:  SECRET_PREMATURE_COPY1',
+      '"',
+      'NOTICE:  Legitimate notice after COPY.',
+      'Command was: INSERT INTO "my\'table" VALUES ($α$line1',
+      'pg_restore: warning: SECRET_CMD_UTF8_TAG',
+      '$α$);',
+      'pg_restore: error: processing of archive failed',
+    ].join('\n');
+
+    const cleanedFollowups = sanitizeStderr(withFollowups, []);
+    expect(cleanedFollowups).not.toMatch(/SECRET_/);
+    expect(cleanedFollowups).toContain('HINT:  Legitimate hint after STATEMENT.');
+    expect(cleanedFollowups).toContain('LOG:  Legitimate log after inline ERROR.');
+    expect(cleanedFollowups).toContain('HINT:  Legitimate hint after nested paren row.');
+    expect(cleanedFollowups).toContain('WARNING:  Legitimate warning after key conflict.');
+    expect(cleanedFollowups).toContain('NOTICE:  Legitimate notice after COPY.');
+    expect(cleanedFollowups).toContain('pg_restore: error: processing of archive failed');
+
+    // Linear performance check on long OSC (terminated & unterminated) / CSI / dollar-tag payloads
+    const startMs = performance.now();
+    sanitizeStderr(`\x1b]0;${'x'.repeat(20000)}\x07DETAIL:  Failing row contains (1).`, []);
+    sanitizeStderr(`${'\x1b]'.repeat(10000)}${'\x9d'.repeat(10000)}`, []);
+    sanitizeStderr(`\x1b[${'0;'.repeat(20000)}31mDETAIL:  Failing row contains (1).`, []);
+    sanitizeStderr(`Command was: SELECT $${'a'.repeat(50000)}`, []);
+    expect(performance.now() - startMs).toBeLessThan(50);
+  });
 });
 
 describe('hardened Docker run & read-only psql execution args', () => {

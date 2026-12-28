@@ -211,31 +211,59 @@ export function sha256Hex(data: Buffer | string): string {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
 
-export async function sha256File(filePath: string): Promise<{ sha256: string; sizeBytes: number }> {
-  const stats = await fsp.stat(filePath);
-  if (!stats.isFile()) {
+/**
+ * Reads a UTF-8 regular file without blocking on POSIX FIFOs or special device files.
+ * Follows symlinks to regular files while rejecting FIFOs, sockets, devices, directories,
+ * and symlinks targeting non-regular files.
+ */
+export async function readRegularFileUtf8(filePath: string): Promise<string> {
+  const preStats = await fsp.stat(filePath);
+  if (!preStats.isFile()) {
     throw new Error(`Path is not a regular file: ${filePath}`);
   }
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  const fh = await fsp.open(filePath, openFlags);
+  try {
+    const stats = await fh.stat();
+    if (!stats.isFile()) {
+      throw new Error(`Path is not a regular file: ${filePath}`);
+    }
+    return await fh.readFile({ encoding: 'utf8' });
+  } finally {
+    await fh.close();
+  }
+}
 
-  return new Promise((resolve, reject) => {
+export async function sha256File(filePath: string): Promise<{ sha256: string; sizeBytes: number }> {
+  const preStats = await fsp.stat(filePath);
+  if (!preStats.isFile()) {
+    throw new Error(`Path is not a regular file: ${filePath}`);
+  }
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
+  const fh = await fsp.open(filePath, openFlags);
+  try {
+    const stats = await fh.stat();
+    if (!stats.isFile()) {
+      throw new Error(`Path is not a regular file: ${filePath}`);
+    }
     const hash = crypto.createHash('sha256');
-    const stream = fs.createReadStream(filePath);
+    const buf = Buffer.allocUnsafe(64 * 1024);
     let sizeBytes = 0;
-
-    stream.on('data', (chunk: Buffer | string) => {
-      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
-      sizeBytes += buf.length;
-      hash.update(buf);
-    });
-
-    stream.on('error', (err) => reject(err));
-    stream.on('end', () => {
-      resolve({
-        sha256: hash.digest('hex'),
-        sizeBytes,
-      });
-    });
-  });
+    while (true) {
+      const { bytesRead } = await fh.read(buf, 0, buf.length, sizeBytes);
+      if (bytesRead === 0) {
+        break;
+      }
+      hash.update(buf.subarray(0, bytesRead));
+      sizeBytes += bytesRead;
+    }
+    return {
+      sha256: hash.digest('hex'),
+      sizeBytes,
+    };
+  } finally {
+    await fh.close();
+  }
 }
 
 const STRICT_SPKI_PEM_RE =
@@ -314,7 +342,7 @@ export async function loadPrivateKey(keyPath: string): Promise<{
 }> {
   let pem: string;
   try {
-    pem = await fsp.readFile(keyPath, 'utf8');
+    pem = await readRegularFileUtf8(keyPath);
   } catch (err) {
     throw new KeyError(`Failed to read private key file "${keyPath}": ${(err as Error).message}`);
   }
@@ -351,7 +379,7 @@ export async function loadPublicKey(pubKeyPath: string): Promise<{
 }> {
   let pem: string;
   try {
-    pem = await fsp.readFile(pubKeyPath, 'utf8');
+    pem = await readRegularFileUtf8(pubKeyPath);
   } catch (err) {
     throw new KeyError(`Failed to read public key file "${pubKeyPath}": ${(err as Error).message}`);
   }

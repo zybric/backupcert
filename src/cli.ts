@@ -18,6 +18,7 @@ import {
   KeyError,
   loadPublicKey,
   parseJsonNoDuplicateKeys,
+  readRegularFileUtf8,
   ReportFormatError,
   verifySignedReport,
 } from './crypto.js';
@@ -129,7 +130,7 @@ async function handleKeygen(options: KeygenOptions, io: CliIo): Promise<number> 
 async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<number> {
   let rawJson: string;
   try {
-    rawJson = await fsp.readFile(path.resolve(options.reportPath), 'utf8');
+    rawJson = await readRegularFileUtf8(path.resolve(options.reportPath));
   } catch (err) {
     io.stderr(`Error: Failed to read report file "${options.reportPath}": ${(err as Error).message}`);
     return 2;
