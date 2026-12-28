@@ -58,9 +58,10 @@ const PG_SEVERITY_TAG_RE =
 // When exiting a redacted multiline block, strictly require libpq's canonical 2+ spaces after the tag.
 const PG_STRICT_SEVERITY_TAG_RE =
   /^(ERROR|FATAL|PANIC|WARNING|NOTICE|INFO|LOG|DEBUG[1-5]|DETAIL|HINT|CONTEXT):\s{2,16}/;
-// Subsequent PostgreSQL diagnostic sections allowed to terminate fail-closed DETAIL: / CONTEXT: blocks
-// per libpq pqBuildErrorMessage3 ordering (ERROR -> DETAIL -> HINT -> CONTEXT -> LINE -> STATEMENT/QUERY).
-const PG_STRICT_POST_DETAIL_SECTION_RE = /^(DETAIL|HINT|CONTEXT):\s{2,16}/;
+// Subsequent PostgreSQL diagnostic sections allowed to terminate fail-closed DETAIL: / CONTEXT: blocks.
+// Only similarly fail-closed DETAIL:/CONTEXT: (plus stmt/tool boundaries) may terminate fail-closed DETAIL:,
+// never unredacted HINT:/WARNING:/ERROR: lines.
+const PG_STRICT_POST_DETAIL_SECTION_RE = /^(DETAIL|CONTEXT):\s{2,16}/;
 const PG_STRICT_POST_CONTEXT_SECTION_RE = /^(CONTEXT):\s{2,16}/;
 const PG_STMT_TAG_RE = /^(?:LINE\s{1,8}\d{1,10}|STATEMENT|QUERY|Command was):/;
 const PG_TOOL_PREFIX_RE = /^(?:psql|pg_restore):/;
@@ -236,7 +237,7 @@ interface SqlLiteralState {
 interface DualSqlLiteralState {
   std: SqlLiteralState;
   legacy: SqlLiteralState;
-  ambiguousEolBackslashQuote: boolean;
+  ambiguousBackslashQuote: boolean;
 }
 
 const MAX_DOLLAR_TAG_LEN = 4096;
@@ -260,7 +261,7 @@ function createDualSqlLiteralState(): DualSqlLiteralState {
   return {
     std: createSqlLiteralState(),
     legacy: createSqlLiteralState(),
-    ambiguousEolBackslashQuote: false,
+    ambiguousBackslashQuote: false,
   };
 }
 
@@ -315,8 +316,9 @@ function matchDollarQuoteTag(line: string, start: number): string | null {
  *
  * When `legacyEscapeStrings` is true (modeling `standard_conforming_strings = off`), backslashes
  * inside plain `'...'` literals escape the following character (e.g. `\'`).
- * Returns true in standard mode when a plain `'...'` literal closed right on an odd-backslash `\'`
- * with only trailing whitespace on the line (signaling an ambiguous legacy multiline continuation).
+ * Returns true in standard mode when a plain `'...'` literal closed on an odd-backslash `\'`
+ * and the line did NOT finish with a complete top-level statement terminator `;` at `parenDepth === 0`
+ * (signaling an ambiguous legacy multiline or truncated continuation).
  */
 function advanceSqlLiteralState(
   line: string,
@@ -325,7 +327,8 @@ function advanceSqlLiteralState(
 ): boolean {
   const len = line.length;
   let i = 0;
-  let closedOnEolBackslashQuote = false;
+  let sawOddBackslashQuoteClose = false;
+  let endedWithTopLevelSemicolon = false;
 
   while (i < len) {
     if (state.blockCommentDepth > 0) {
@@ -385,8 +388,8 @@ function advanceSqlLiteralState(
           for (let k = i - 1; k >= 0 && line[k] === '\\'; k--) {
             bs++;
           }
-          if (bs % 2 === 1 && line.slice(i + 1).trim().length === 0) {
-            closedOnEolBackslashQuote = true;
+          if (bs % 2 === 1) {
+            sawOddBackslashQuoteClose = true;
           }
         }
         i++;
@@ -397,63 +400,76 @@ function advanceSqlLiteralState(
     }
 
     // Outside quotes and comments
-    if (line[i] === '-' && line[i + 1] === '-') {
+    const ch = line[i];
+    if (ch === '-' && line[i + 1] === '-') {
       // Single-line SQL comment runs to end of line
-      return closedOnEolBackslashQuote;
+      return sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon);
     }
-    if (line[i] === '/' && line[i + 1] === '*') {
+    if (ch === '/' && line[i + 1] === '*') {
       state.blockCommentDepth = 1;
       i += 2;
       continue;
     }
-    if (line[i] === '(') {
+    if (ch === '(') {
       state.parenDepth++;
+      endedWithTopLevelSemicolon = false;
       i++;
       continue;
     }
-    if (line[i] === ')') {
+    if (ch === ')') {
       if (state.parenDepth > 0) {
         state.parenDepth--;
       }
+      endedWithTopLevelSemicolon = false;
       i++;
       continue;
     }
     if (
-      (line[i] === 'E' || line[i] === 'e') &&
+      (ch === 'E' || ch === 'e') &&
       line[i + 1] === "'" &&
       (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1] ?? ''))
     ) {
       state.inSingleQuote = true;
       state.inEscapeString = true;
+      endedWithTopLevelSemicolon = false;
       i += 2;
       continue;
     }
-    if (line[i] === "'") {
+    if (ch === "'") {
       state.inSingleQuote = true;
       state.inEscapeString = false;
+      endedWithTopLevelSemicolon = false;
       i++;
       continue;
     }
-    if (line[i] === '"') {
+    if (ch === '"') {
       state.inDoubleQuote = true;
+      endedWithTopLevelSemicolon = false;
       i++;
       continue;
     }
-    if (line[i] === '$') {
+    if (ch === '$') {
       const tag = matchDollarQuoteTag(line, i);
       if (tag !== null) {
         state.dollarTag = tag;
+        endedWithTopLevelSemicolon = false;
         i += tag.length;
         continue;
       }
     }
+    if (ch === ';') {
+      endedWithTopLevelSemicolon = state.parenDepth === 0;
+    } else if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+      endedWithTopLevelSemicolon = false;
+    }
     i++;
   }
 
-  return closedOnEolBackslashQuote;
+  return sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon);
 }
 
-function hasClosingSingleQuote(line: string): boolean {
+function countUnescapedSingleQuotes(line: string): number {
+  let count = 0;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (ch === '\\') {
@@ -465,10 +481,10 @@ function hasClosingSingleQuote(line: string): boolean {
         i++;
         continue;
       }
-      return true;
+      count++;
     }
   }
-  return false;
+  return count;
 }
 
 function isDualSqlStateLocked(
@@ -479,7 +495,7 @@ function isDualSqlStateLocked(
     return true;
   }
   if (isInsideSqlLiteralOrComment(dual.legacy)) {
-    return hasLaterSingleQuote || dual.std.parenDepth > 0 || dual.ambiguousEolBackslashQuote;
+    return hasLaterSingleQuote || dual.std.parenDepth > 0 || dual.ambiguousBackslashQuote;
   }
   return false;
 }
@@ -495,7 +511,7 @@ function advanceDualSqlState(line: string, dual: DualSqlLiteralState, locked: bo
     advanceSqlLiteralState(line, dual.legacy, true);
     if (!isInsideSqlLiteralOrComment(dual.legacy)) {
       dual.std = cloneSqlLiteralState(dual.legacy);
-      dual.ambiguousEolBackslashQuote = false;
+      dual.ambiguousBackslashQuote = false;
     }
     return;
   }
@@ -504,15 +520,15 @@ function advanceDualSqlState(line: string, dual: DualSqlLiteralState, locked: bo
   // `'C:\path\');` with no later closing quote), resync legacy state to standard before advancing.
   if (!locked && !stdInside && legacyInside) {
     dual.legacy = cloneSqlLiteralState(dual.std);
-    dual.ambiguousEolBackslashQuote = false;
+    dual.ambiguousBackslashQuote = false;
   }
 
-  const closedOnEolBsQuote = advanceSqlLiteralState(line, dual.std, false);
+  const closedAmbiguousBsQuote = advanceSqlLiteralState(line, dual.std, false);
   advanceSqlLiteralState(line, dual.legacy, true);
   if (!isInsideSqlLiteralOrComment(dual.legacy)) {
-    dual.ambiguousEolBackslashQuote = false;
-  } else if (closedOnEolBsQuote) {
-    dual.ambiguousEolBackslashQuote = true;
+    dual.ambiguousBackslashQuote = false;
+  } else if (closedAmbiguousBsQuote) {
+    dual.ambiguousBackslashQuote = true;
   }
 }
 
@@ -1279,31 +1295,127 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
     const head = line.slice(0, MAX_HEADER_SCAN_CHARS);
 
     if (PG_STRICT_PSQL_RE.test(head) || PG_STRICT_PG_RESTORE_RE.test(head)) {
-      const lineHasSingleQuote = hasClosingSingleQuote(line);
+      const lineHasSingleQuote = countUnescapedSingleQuotes(line) > 0;
       hasClosingSingleQuoteFrom[i] = seenClosingSingleQuote || lineHasSingleQuote ? 1 : 0;
       if (lineHasSingleQuote) {
         seenClosingSingleQuote = true;
       }
+
+      // Reset close indices from lines AFTER `i` so standalone diagnostics after this hard
+      // tool boundary do not bleed into blocks before `i`, then check if line `i` itself
+      // carries an outer closing delimiter (e.g. `pg_restore: warning: ...).`).
       seenFailingRowClose = -1;
       seenDetailKeyClose = -1;
       seenCopyQuoteClose = -1;
       seenTrailingQuoteClose = -1;
       seenInlineClose.fill(-1);
+
+      const trimmedEnd = line.trimEnd();
+      const parsedToolLine = parsePgDiagnosticLine(line, 'none');
+      const toolBodyHead =
+        parsedToolLine.kind === 'diagnostic'
+          ? parsedToolLine.body.slice(0, MAX_BODY_PREFIX_CHARS)
+          : '';
+      const isToolFailingRowOpener =
+        parsedToolLine.kind === 'diagnostic' &&
+        parsedToolLine.tag === 'DETAIL' &&
+        FAILING_ROW_PREFIX_RE.test(toolBodyHead);
+      const isToolDetailKeyOpener =
+        parsedToolLine.kind === 'diagnostic' &&
+        parsedToolLine.tag === 'DETAIL' &&
+        DETAIL_KEY_START_RE.test(toolBodyHead) &&
+        parsedToolLine.body.indexOf(')=(') !== -1 &&
+        parsedToolLine.body.indexOf(')=(') <= MAX_HEADER_SCAN_CHARS;
+      const isToolCopyOpener =
+        parsedToolLine.kind === 'diagnostic' &&
+        parsedToolLine.tag === 'CONTEXT' &&
+        parseContextCopyPrefix(parsedToolLine.body) !== null;
+      const isToolTrailingQuoteOpener =
+        parsedToolLine.kind === 'diagnostic' && matchTrailingQuotedPrefix(toolBodyHead) !== -1;
+
+      if (!isToolFailingRowOpener && trimmedEnd.endsWith(').')) {
+        seenFailingRowClose = i;
+      }
+      if (!isToolDetailKeyOpener && isDetailKeyClosingLine(line)) {
+        seenDetailKeyClose = i;
+      }
+      const isPrimaryErrorToolLine =
+        parsedToolLine.kind === 'diagnostic' &&
+        (parsedToolLine.tag === 'ERROR' ||
+          parsedToolLine.tag === 'FATAL' ||
+          parsedToolLine.tag === 'PANIC');
+      const doubleQuoteCount = countChar(trimmedEnd, '"');
+      const hasOuterQuoteClose =
+        !isToolTrailingQuoteOpener &&
+        !isToolCopyOpener &&
+        (trimmedEnd.endsWith('"') || trimmedEnd.endsWith('".')) &&
+        (!isPrimaryErrorToolLine || doubleQuoteCount % 2 === 1);
+      if (hasOuterQuoteClose) {
+        if (trimmedEnd.endsWith('"')) {
+          seenCopyQuoteClose = i;
+        }
+        seenTrailingQuoteClose = i;
+      }
+      for (let p = 0; p < patternCount; p++) {
+        const pat = PG_INLINE_QUOTED_PATTERNS[p];
+        if (!pat) {
+          continue;
+        }
+        if (
+          parsedToolLine.kind === 'diagnostic' &&
+          (!pat.detailOnly || parsedToolLine.tag === 'DETAIL') &&
+          pat.prefixRe.test(toolBodyHead)
+        ) {
+          continue;
+        }
+        if (matchesInlinePatternClosingLine(line, pat)) {
+          seenInlineClose[p] = i;
+        }
+      }
       continue;
     }
 
     if (PG_STMT_TAG_RE.test(head)) {
-      hasClosingSingleQuoteFrom[i] = 0;
-      seenClosingSingleQuote = false;
-      seenFailingRowClose = -1;
-      seenDetailKeyClose = -1;
-      seenCopyQuoteClose = -1;
-      seenTrailingQuoteClose = -1;
-      seenInlineClose.fill(-1);
+      // Do NOT clear outer `seen*Close` indices or `seenClosingSingleQuote`: an embedded
+      // `LINE 1:` / `STATEMENT:` / `QUERY:` / `Command was:` line inside a multiline value
+      // must never erase a later closing delimiter or closing single quote.
+      const singleQuoteCount = countUnescapedSingleQuotes(line);
+      const lineHasSingleQuote = singleQuoteCount % 2 === 1;
+      hasClosingSingleQuoteFrom[i] = seenClosingSingleQuote || lineHasSingleQuote ? 1 : 0;
+      if (lineHasSingleQuote) {
+        seenClosingSingleQuote = true;
+      }
+      const trimmedEnd = line.trimEnd();
+      if (seenFailingRowClose === -1 && trimmedEnd.endsWith(').')) {
+        seenFailingRowClose = i;
+      }
+      if (seenDetailKeyClose === -1 && isDetailKeyClosingLine(line)) {
+        seenDetailKeyClose = i;
+      }
+      if (
+        countChar(trimmedEnd, '"') % 2 === 1 &&
+        (trimmedEnd.endsWith('"') || trimmedEnd.endsWith('".'))
+      ) {
+        if (seenCopyQuoteClose === -1 && trimmedEnd.endsWith('"')) {
+          seenCopyQuoteClose = i;
+        }
+        if (seenTrailingQuoteClose === -1) {
+          seenTrailingQuoteClose = i;
+        }
+      }
+      for (let p = 0; p < patternCount; p++) {
+        if (seenInlineClose[p] !== -1) {
+          continue;
+        }
+        const pat = PG_INLINE_QUOTED_PATTERNS[p];
+        if (pat && matchesInlinePatternClosingLine(line, pat)) {
+          seenInlineClose[p] = i;
+        }
+      }
       continue;
     }
 
-    const lineHasSingleQuote = hasClosingSingleQuote(line);
+    const lineHasSingleQuote = countUnescapedSingleQuotes(line) > 0;
     hasClosingSingleQuoteFrom[i] = seenClosingSingleQuote || lineHasSingleQuote ? 1 : 0;
     if (lineHasSingleQuote) {
       seenClosingSingleQuote = true;
@@ -1351,33 +1463,27 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
       }
     }
 
+    // Only reset the matching openerKind's close index; never clear other block kinds' close indices.
     if (openerKind === 'failing-row') {
       seenFailingRowClose = -1;
       continue;
     }
     if (openerKind === 'detail-key') {
       seenDetailKeyClose = -1;
-      seenFailingRowClose = -1;
-      seenTrailingQuoteClose = -1;
-      seenCopyQuoteClose = -1;
       continue;
     }
     if (openerKind === 'copy-quote') {
       seenCopyQuoteClose = -1;
-      seenTrailingQuoteClose = -1;
       continue;
     }
     if (openerKind === 'trailing-quote') {
       seenTrailingQuoteClose = -1;
-      seenCopyQuoteClose = -1;
       continue;
     }
     if (openerKind === 'inline-pattern') {
       if (openerInlineIdx >= 0) {
         seenInlineClose[openerInlineIdx] = -1;
       }
-      seenTrailingQuoteClose = -1;
-      seenCopyQuoteClose = -1;
       continue;
     }
 
@@ -1567,10 +1673,15 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
     }
 
     const parsed = parsePgDiagnosticLine(originalLine, redactedBlockKind);
+    const prevFailClosed: boolean =
+      redactedBlockKind === 'fail-closed-detail' || redactedBlockKind === 'fail-closed-context';
+    const lineHead = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
+    const isHardToolBoundary =
+      PG_STRICT_PSQL_RE.test(lineHead) || PG_STRICT_PG_RESTORE_RE.test(lineHead);
 
     if (parsed.kind === 'stmt') {
       sanitizedLines.push(`${parsed.header} [REDACTED]`);
-      redactedBlockKind = 'normal';
+      redactedBlockKind = prevFailClosed && !isHardToolBoundary ? redactedBlockKind : 'normal';
       awaitingClose = null;
       if (parsed.isCommandWas) {
         inCommandBlock = true;
@@ -1586,7 +1697,14 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
 
     if (parsed.kind === 'diagnostic') {
       const redacted = redactDiagnosticBody(parsed.prefix, parsed.tag, parsed.body);
-      redactedBlockKind = redacted.enterRedactedBlock ? redacted.blockKind : 'none';
+      if (prevFailClosed && !isHardToolBoundary) {
+        redactedBlockKind =
+          redacted.blockKind === 'fail-closed-context' || parsed.tag === 'CONTEXT'
+            ? 'fail-closed-context'
+            : 'fail-closed-detail';
+      } else {
+        redactedBlockKind = redacted.enterRedactedBlock ? redacted.blockKind : 'none';
+      }
       awaitingClose = resolveAwaitingClose(
         redacted.awaitingClose,
         redacted.closedBlockHint,
