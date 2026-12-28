@@ -1039,39 +1039,32 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
     }
 
     // While inside an unclosed multiline DETAIL/CONTEXT tuple, COPY value, or quoted ERROR literal,
-    // no severity header (such as embedded `WARNING:  ...` inside data) may exit the redacted block,
-    // though strong structured external tool headers (`psql:<file>:<line>:` / `pg_restore:`) may unlock.
+    // no severity or tool header embedded inside data may exit the redacted block.
     if (awaitingClose !== null) {
-      const head = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
-      if (PG_STRICT_PSQL_RE.test(head) || PG_STRICT_PG_RESTORE_RE.test(head)) {
-        awaitingClose = null;
-        inRedactedBlock = false;
-      } else {
-        const trimmedEnd = originalLine.trimEnd();
-        if (awaitingClose.kind === 'failing-row') {
-          if (advanceFailingRowTupleState(originalLine, awaitingClose.state)) {
-            awaitingClose = null;
-          }
-        } else if (awaitingClose.kind === 'detail-key') {
-          if (isDetailKeyClosingLine(originalLine)) {
-            awaitingClose = null;
-          }
-        } else if (awaitingClose.kind === 'copy-quote') {
-          awaitingClose.quoteCount += countChar(trimmedEnd, '"');
-          if (awaitingClose.quoteCount % 2 === 0 && trimmedEnd.endsWith('"')) {
-            awaitingClose = null;
-          }
-        } else if (awaitingClose.kind === 'trailing-quote') {
-          if (trimmedEnd.endsWith('"') || trimmedEnd.endsWith('".')) {
-            awaitingClose = null;
-          }
-        } else if (awaitingClose.kind === 'inline-pattern') {
-          if (matchesInlinePatternClosingLine(originalLine, awaitingClose.pattern)) {
-            awaitingClose = null;
-          }
+      const trimmedEnd = originalLine.trimEnd();
+      if (awaitingClose.kind === 'failing-row') {
+        if (advanceFailingRowTupleState(originalLine, awaitingClose.state)) {
+          awaitingClose = null;
         }
-        continue;
+      } else if (awaitingClose.kind === 'detail-key') {
+        if (isDetailKeyClosingLine(originalLine)) {
+          awaitingClose = null;
+        }
+      } else if (awaitingClose.kind === 'copy-quote') {
+        awaitingClose.quoteCount += countChar(trimmedEnd, '"');
+        if (awaitingClose.quoteCount % 2 === 0 && trimmedEnd.endsWith('"')) {
+          awaitingClose = null;
+        }
+      } else if (awaitingClose.kind === 'trailing-quote') {
+        if (trimmedEnd.endsWith('"') || trimmedEnd.endsWith('".')) {
+          awaitingClose = null;
+        }
+      } else if (awaitingClose.kind === 'inline-pattern') {
+        if (matchesInlinePatternClosingLine(originalLine, awaitingClose.pattern)) {
+          awaitingClose = null;
+        }
       }
+      continue;
     }
 
     const parsed = parsePgDiagnosticLine(originalLine, inRedactedBlock);

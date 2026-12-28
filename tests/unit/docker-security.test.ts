@@ -669,6 +669,13 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'ERROR:  time zone "foo" not recognized extra\nWARNING:  SECRET_INLINE_TZ_NEEDLE\n" not recognized',
       // Crafted multiline COPY with ERROR: inside must also remain redacted
       'CONTEXT:  COPY public.users, line 4: "He said "hi"\nERROR:  SECRET_COPY_ERR_IN_MULTILINE\n"',
+      // Embedded pg_restore:/psql: headers inside unclosed multiline blocks must never unlock awaitingClose
+      "DETAIL:  Failing row contains (1, 'line1\npg_restore: warning: SECRET_UNLOCK_1\nSECRET_UNLOCK_1_L3').",
+      "DETAIL:  Failing row contains (1, 'line1\npsql:a:1: WARNING:  SECRET_UNLOCK_2\nSECRET_UNLOCK_2_L3').",
+      'DETAIL:  Key (bio)=(line1\npg_restore: warning: SECRET_UNLOCK_3\nSECRET_UNLOCK_3_L3) already exists.',
+      'CONTEXT:  COPY public.users, line 4: "line1\npg_restore: warning: SECRET_UNLOCK_4\nSECRET_UNLOCK_4_L3"',
+      'ERROR:  invalid input syntax for type integer: "line1\npg_restore: warning: SECRET_UNLOCK_5\nSECRET_UNLOCK_5_L3"',
+      'ERROR:  invalid value "line1\npg_restore: warning: SECRET_UNLOCK_6\nSECRET_UNLOCK_6_L3" for "YYYY"',
     ];
     for (const vector of inlineSpoofVectors) {
       const sanitized = sanitizeStderr(vector, []);
