@@ -86,6 +86,10 @@ describe('report renderers', () => {
     // Zero script or external link tags
     expect(html).not.toMatch(/<script\b/i);
     expect(html).not.toMatch(/<link\b/i);
+    // Strict offline Content-Security-Policy header
+    expect(html).toContain(
+      `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'none';">`,
+    );
     // Printable CSS rules present
     expect(html).toContain('@media print');
     // Escapes XSS payload in label
