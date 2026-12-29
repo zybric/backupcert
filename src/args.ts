@@ -65,7 +65,7 @@ export type ParsedCommand =
   | VersionOptions;
 
 const VALID_FORMATS = new Set<FormatOption>(['auto', 'custom', 'tar', 'plain', 'plain-gz']);
-const SAFE_KEY_PREFIX = /^[a-zA-Z0-9._-]+$/;
+const SAFE_KEY_PREFIX = /^[a-zA-Z0-9._][a-zA-Z0-9._-]*$/;
 const STRICT_DECIMAL_NUMBER_RE = /^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 // Max timeout that fits within Node.js 32-bit signed setTimeout limit (2_147_483_647 ms).
 export const MAX_TIMEOUT_SECONDS = 2_147_483;
@@ -156,7 +156,7 @@ function parseKeygenArgs(argv: string[]): KeygenOptions | HelpOptions {
 
   if (!SAFE_KEY_PREFIX.test(name) || name === '.' || name === '..') {
     throw new CliUsageError(
-      `Invalid --name "${name}". Use only letters, numbers, dots, hyphens, and underscores (no path separators).`,
+      `Invalid --name "${name}". Use only letters, numbers, dots, hyphens, and underscores (must not start with "-" or contain path separators).`,
     );
   }
 

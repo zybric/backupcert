@@ -4,7 +4,9 @@ import zlib from 'node:zlib';
 import { BackupFormat, FormatOption } from './types.js';
 
 const PGDMP_MAGIC = Buffer.from('PGDMP', 'ascii');
-const USTAR_MAGIC = Buffer.from('ustar', 'ascii');
+// POSIX ustar/PAX ("ustar\000") and GNU oldgnu ("ustar  \0") 8-byte tar magic at offset 257..264.
+const POSIX_USTAR_MAGIC = Buffer.from([0x75, 0x73, 0x74, 0x61, 0x72, 0x00, 0x30, 0x30]);
+const GNU_USTAR_MAGIC = Buffer.from([0x75, 0x73, 0x74, 0x61, 0x72, 0x20, 0x20, 0x00]);
 const TOC_DAT_PREFIX = Buffer.from('toc.dat\0', 'ascii');
 const HEADER_READ_BYTES = 4096;
 export const MAX_GZIP_HEADER_BYTES = 128 * 1024;
@@ -12,8 +14,75 @@ export const MAX_GZIP_PREFLIGHT_MEMBERS = 64;
 export const MAX_GZIP_PREFLIGHT_DEFLATE_BYTES = 64 * 1024;
 const MAX_GZIP_PEEK_OUTPUT_BYTES = 64 * 1024;
 const GZIP_PEEK_SLICE_BYTES = 512;
-const GZIP_MIN_MAGIC_INSPECT_BYTES = 262;
+const GZIP_MIN_MAGIC_INSPECT_BYTES = 512;
 const GZIP_TRAILER_BYTES = 8;
+
+function parseTarOctalField(buf: Buffer, start: number, end: number): number | null {
+  let i = start;
+  while (i < end && buf[i] === 0x20) {
+    i++;
+  }
+  let value = 0;
+  let digitCount = 0;
+  while (i < end) {
+    const b = buf[i] ?? 0;
+    if (b >= 0x30 && b <= 0x37) {
+      value = value * 8 + (b - 0x30);
+      digitCount++;
+      i++;
+      continue;
+    }
+    break;
+  }
+  if (digitCount === 0) {
+    return null;
+  }
+  while (i < end) {
+    const b = buf[i] ?? 0;
+    if (b !== 0x00 && b !== 0x20) {
+      return null;
+    }
+    i++;
+  }
+  return value;
+}
+
+/**
+ * Verifies whether `header` begins with a real POSIX ustar/PAX, GNU tar, or
+ * pg_dump tar (`toc.dat\0`) header, checking the full 8-byte magic at [257..264],
+ * non-empty entry name, octal checksum syntax, and (when >= 512 bytes are present)
+ * the 512-byte tar header checksum at [148..155].
+ */
+export function isTarArchiveHeader(header: Buffer): boolean {
+  if (header.length >= 8 && header.subarray(0, 8).equals(TOC_DAT_PREFIX)) {
+    return true;
+  }
+  if (header.length < 265) {
+    return false;
+  }
+  const magic = header.subarray(257, 265);
+  if (!magic.equals(POSIX_USTAR_MAGIC) && !magic.equals(GNU_USTAR_MAGIC)) {
+    return false;
+  }
+  if ((header[0] ?? 0) === 0) {
+    return false;
+  }
+  const expectedChecksum = parseTarOctalField(header, 148, 156);
+  if (expectedChecksum === null) {
+    return false;
+  }
+  if (header.length >= 512) {
+    let unsignedSum = 0;
+    let signedSum = 0;
+    for (let i = 0; i < 512; i++) {
+      const b = i >= 148 && i < 156 ? 0x20 : (header[i] ?? 0);
+      unsignedSum += b;
+      signedSum += b >= 128 ? b - 256 : b;
+    }
+    return expectedChecksum === unsignedSum || expectedChecksum === signedSum;
+  }
+  return true;
+}
 
 export class UnsupportedBackupFormatError extends Error {
   constructor(message: string) {
@@ -37,10 +106,7 @@ export function assertSupportedDecompressedGzipPayload(header: Buffer): void {
       'Unsupported nested gzip archive (double-gzipped stream detected). Decompress the outer gzip layer before running backupcert verify.',
     );
   }
-  if (
-    (header.length >= 262 && header.subarray(257, 262).equals(USTAR_MAGIC)) ||
-    (header.length >= 8 && header.subarray(0, 8).equals(TOC_DAT_PREFIX))
-  ) {
+  if (isTarArchiveHeader(header)) {
     throw new UnsupportedBackupFormatError(
       'Unsupported compressed backup format: gzipped tar archive. Decompress it first (e.g. gunzip) and pass the .tar file to backupcert verify.',
     );
@@ -422,7 +488,9 @@ export function detectFormatFromBuffer(header: Buffer, filePath: string): Backup
   if (header.length >= 2 && header[0] === 0x1f && header[1] === 0x8b) {
     assertSupportedGzipExtension(filePath);
     if (header.length < 10) {
-      return 'plain-gz';
+      throw new UnsupportedBackupFormatError(
+        'Unsupported or malformed gzip backup: truncated RFC 1952 header.',
+      );
     }
     const inspected = inspectGzipMembers(header, false);
     if (inspected.status === 'error') {
@@ -434,11 +502,8 @@ export function detectFormatFromBuffer(header: Buffer, filePath: string): Backup
     return 'plain-gz';
   }
 
-  // 3. POSIX tar archive: "ustar" at offset 257, or pg_dump tar archive starting with "toc.dat\0"
-  if (header.length >= 262 && header.subarray(257, 262).equals(USTAR_MAGIC)) {
-    return 'tar';
-  }
-  if (header.length >= 8 && header.subarray(0, 8).equals(TOC_DAT_PREFIX)) {
+  // 3. POSIX/GNU tar archive (8-byte magic + 512-byte header checksum) or pg_dump tar ("toc.dat\0")
+  if (isTarArchiveHeader(header)) {
     return 'tar';
   }
 

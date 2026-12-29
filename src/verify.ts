@@ -134,13 +134,27 @@ export function buildAndSignVerificationReport(input: ReportBuildInput): SignedR
     detail: stripUnsafeControlAndBidi(a.detail),
   }));
   const emptyTableCount = sanitizedTables.filter((t) => t.rowCount === 0).length;
-  const totalRows = sanitizedTables.reduce((acc, t) => acc + t.rowCount, 0);
+  let totalRows = 0;
+  for (const t of sanitizedTables) {
+    if (!Number.isSafeInteger(t.rowCount) || t.rowCount < 0) {
+      throw new RangeError(`Invalid rowCount for table ${t.schema}.${t.table}: ${t.rowCount}`);
+    }
+    if (totalRows > Number.MAX_SAFE_INTEGER - t.rowCount) {
+      throw new RangeError('Total restored row count exceeds Number.MAX_SAFE_INTEGER');
+    }
+    totalRows += t.rowCount;
+  }
   const defaultSpec = buildRestoreInvocationSpec(input.backup.formatUsed);
 
   const allAssertionsPassed = sanitizedAssertions.every((a) => a.passed);
   const rtoPassed = rtoWithinTarget === null ? true : rtoWithinTarget;
   const status: 'PASS' | 'FAIL' =
-    input.restore.success && allAssertionsPassed && rtoPassed ? 'PASS' : 'FAIL';
+    input.restore.success &&
+    input.restore.exitCode === 0 &&
+    allAssertionsPassed &&
+    rtoPassed
+      ? 'PASS'
+      : 'FAIL';
 
   const report: BackupCertReport = {
     tool: {

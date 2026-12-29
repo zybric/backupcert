@@ -4,13 +4,42 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
+  assertSupportedDecompressedGzipPayload,
+  detectBackupFormat,
   detectBackupFormatFromHandle,
   detectFormatFromBuffer,
   MAX_GZIP_HEADER_BYTES,
   MAX_GZIP_PREFLIGHT_DEFLATE_BYTES,
   MAX_GZIP_PREFLIGHT_MEMBERS,
+  resolveBackupFormat,
   UnsupportedBackupFormatError,
 } from '../../src/format.js';
+
+function buildValidTarHeader(
+  name: string,
+  options?: { gnu?: boolean; typeflag?: string },
+): Buffer {
+  const header = Buffer.alloc(512, 0);
+  header.write(name, 0, 'ascii');
+  header.write('0000644\0', 100, 'ascii');
+  header.write('0000000\0', 108, 'ascii');
+  header.write('0000000\0', 116, 'ascii');
+  header.write('00000000000\0', 124, 'ascii');
+  header.write('00000000000\0', 136, 'ascii');
+  header.fill(0x20, 148, 156);
+  header[156] = (options?.typeflag ?? '0').charCodeAt(0);
+  if (options?.gnu) {
+    header.write('ustar  \0', 257, 'ascii');
+  } else {
+    header.write('ustar\x0000', 257, 'ascii');
+  }
+  let sum = 0;
+  for (let i = 0; i < 512; i++) {
+    sum += header[i] ?? 0;
+  }
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+  return header;
+}
 
 function buildGzipWithHeaderFields(
   payload: Buffer,
@@ -52,15 +81,13 @@ describe('detectFormatFromBuffer', () => {
   });
 
   it('detects gzipped plain SQL from gzip magic bytes (1f 8b)', () => {
-    const header = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00]);
+    const header = zlib.gzipSync(Buffer.from('SELECT 1;\n', 'utf8'));
     expect(detectFormatFromBuffer(header, 'backup.sql.gz')).toBe('plain-gz');
     expect(detectFormatFromBuffer(header, 'backup.bin')).toBe('plain-gz');
   });
 
-  it('detects POSIX ustar tar format from offset 257 magic bytes', () => {
-    const header = Buffer.alloc(512, 0);
-    header.write('toc.dat', 0, 'ascii');
-    header.write('ustar', 257, 'ascii');
+  it('detects POSIX ustar tar format from offset 257 magic bytes and valid header checksum', () => {
+    const header = buildValidTarHeader('toc.dat');
     expect(detectFormatFromBuffer(header, 'backup.tar')).toBe('tar');
     expect(detectFormatFromBuffer(header, 'archive.bin')).toBe('tar');
   });
@@ -107,9 +134,7 @@ describe('detectFormatFromBuffer', () => {
       UnsupportedBackupFormatError,
     );
 
-    const ustarHeader = Buffer.alloc(512, 0);
-    ustarHeader.write('archive.sql', 0, 'ascii');
-    ustarHeader.write('ustar', 257, 'ascii');
+    const ustarHeader = buildValidTarHeader('archive.sql');
     const gzUstar = zlib.gzipSync(ustarHeader);
     expect(() => detectFormatFromBuffer(gzUstar, 'backup.tgz')).toThrow(
       UnsupportedBackupFormatError,
@@ -156,9 +181,7 @@ describe('detectFormatFromBuffer', () => {
 
     const pgdmpPayload = Buffer.from('PGDMP\x01\x0e\x00' + 'payload', 'binary');
     const tarTocPayload = Buffer.from('toc.dat\0payload', 'binary');
-    const ustarPayload = Buffer.alloc(512, 0);
-    ustarPayload.write('archive.sql', 0, 'ascii');
-    ustarPayload.write('ustar', 257, 'ascii');
+    const ustarPayload = buildValidTarHeader('archive.sql');
     const innerGzPayload = zlib.gzipSync(Buffer.from('SELECT 1;\n', 'utf8'));
     const validSqlPayload = Buffer.from('-- PostgreSQL database dump\nSELECT 1;\n', 'utf8');
 
@@ -265,9 +288,7 @@ describe('detectFormatFromBuffer', () => {
     const emptyMember = zlib.gzipSync(Buffer.alloc(0));
     const pgdmpMember = zlib.gzipSync(Buffer.from('PGDMP\x01\x0e\x00rest', 'binary'));
 
-    const ustarPayload = Buffer.alloc(512, 0);
-    ustarPayload.write('archive.sql', 0, 'ascii');
-    ustarPayload.write('ustar', 257, 'ascii');
+    const ustarPayload = buildValidTarHeader('archive.sql');
     const ustarMember = zlib.gzipSync(ustarPayload);
 
     const doubleGzMember = zlib.gzipSync(zlib.gzipSync(Buffer.from('SELECT 1;\n', 'utf8')));
@@ -513,12 +534,8 @@ describe('detectFormatFromBuffer', () => {
   });
 
   it('detects POSIX PAX tar archives (pax_global_header) and large multi-member pigz-style .sql.gz streams', async () => {
-    // PAX global header (typeflag 'g' at offset 156, ustar magic at offset 257)
-    const paxHeader = Buffer.alloc(512, 0);
-    paxHeader.write('pax_global_header', 0, 'ascii');
-    paxHeader[156] = 'g'.charCodeAt(0);
-    paxHeader.write('ustar\0', 257, 'ascii');
-    paxHeader.write('00', 263, 'ascii');
+    // PAX global header (typeflag 'g' at offset 156, ustar\000 magic at offset 257, valid checksum)
+    const paxHeader = buildValidTarHeader('pax_global_header', { typeflag: 'g' });
     expect(detectFormatFromBuffer(paxHeader, 'pg-backup.tar')).toBe('tar');
     expect(detectFormatFromBuffer(paxHeader, 'archive.bin')).toBe('tar');
 
@@ -538,6 +555,84 @@ describe('detectFormatFromBuffer', () => {
         expect(await detectBackupFormatFromHandle(fh, pigzPath)).toBe('plain-gz');
       } finally {
         await fh.close();
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not misclassify plain SQL or .sql.gz containing "ustar"/"mustard_orders" at offset 257 while still rejecting real POSIX/GNU tar archives (BC-R10-03)', async () => {
+    const mustardSql = Buffer.from(
+      `-- ${'x'.repeat(253)}mustard_orders\nCREATE TABLE public.mustard_orders(id int);\n${'INSERT INTO public.mustard_orders VALUES (1);\n'.repeat(15)}`,
+      'utf8',
+    );
+    expect(mustardSql.subarray(257, 262).toString('ascii')).toBe('ustar');
+    const mustardGz = zlib.gzipSync(mustardSql);
+
+    // 1. Plain SQL and gzipped SQL with "mustard_orders" at offset 257 must be detected as plain/plain-gz
+    expect(detectFormatFromBuffer(mustardSql, 'mustard.sql')).toBe('plain');
+    expect(detectFormatFromBuffer(mustardSql, 'mustard.bin')).toBe('plain');
+    expect(detectFormatFromBuffer(mustardGz, 'mustard.sql.gz')).toBe('plain-gz');
+    expect(() => assertSupportedDecompressedGzipPayload(mustardSql)).not.toThrow();
+
+    // 2. Spoofed 8-byte "ustar\000" at offset 257 without a valid 512-byte tar checksum must NOT match tar
+    const badChecksumTar = buildValidTarHeader('fake.sql');
+    badChecksumTar[500] = 0x41; // invalidate checksum
+    expect(detectFormatFromBuffer(badChecksumTar, 'fake.bin')).toBe('plain');
+
+    // 3. Real POSIX ustar and GNU tar headers (both raw and disguised .sql.gz) MUST still be detected/rejected
+    const posixTar = buildValidTarHeader('data.sql');
+    const gnuTar = buildValidTarHeader('data.sql', { gnu: true });
+    expect(detectFormatFromBuffer(posixTar, 'archive.bin')).toBe('tar');
+    expect(detectFormatFromBuffer(gnuTar, 'archive.bin')).toBe('tar');
+    expect(() => detectFormatFromBuffer(zlib.gzipSync(posixTar), 'disguised-posix.sql.gz')).toThrow(
+      UnsupportedBackupFormatError,
+    );
+    expect(() => detectFormatFromBuffer(zlib.gzipSync(gnuTar), 'disguised-gnu.sql.gz')).toThrow(
+      UnsupportedBackupFormatError,
+    );
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-r10-03-'));
+    try {
+      const sqlPath = path.join(tmpDir, 'mustard.sql');
+      const gzPath = path.join(tmpDir, 'mustard.sql.gz');
+      const disguisedTarGz = path.join(tmpDir, 'disguised.sql.gz');
+      await fsp.writeFile(sqlPath, mustardSql);
+      await fsp.writeFile(gzPath, mustardGz);
+      await fsp.writeFile(disguisedTarGz, zlib.gzipSync(gnuTar));
+
+      expect(await detectBackupFormat(sqlPath)).toBe('plain');
+      expect(await detectBackupFormat(gzPath)).toBe('plain-gz');
+      expect(await resolveBackupFormat(gzPath, 'plain-gz')).toEqual({
+        detectedFormat: 'plain-gz',
+        formatUsed: 'plain-gz',
+      });
+      await expect(resolveBackupFormat(disguisedTarGz, 'plain-gz')).rejects.toThrow(
+        UnsupportedBackupFormatError,
+      );
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles truncated 2-byte and 6-byte gzip headers consistently across detectFormatFromBuffer and detectBackupFormatFromHandle (P2 #5)', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-p2-05-'));
+    try {
+      for (const [name, buf] of [
+        ['two-byte.sql.gz', Buffer.from([0x1f, 0x8b])],
+        ['six-byte.sql.gz', Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00])],
+      ] as const) {
+        expect(() => detectFormatFromBuffer(buf, name), name).toThrow(UnsupportedBackupFormatError);
+        const filePath = path.join(tmpDir, name);
+        await fsp.writeFile(filePath, buf);
+        const fh = await fsp.open(filePath, 'r');
+        try {
+          await expect(detectBackupFormatFromHandle(fh, filePath), name).rejects.toThrow(
+            UnsupportedBackupFormatError,
+          );
+        } finally {
+          await fh.close();
+        }
       }
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true });

@@ -116,9 +116,9 @@ const MAX_BODY_PREFIX_CHARS = 384;
 const MAX_DETAIL_SUFFIX_TAIL_CHARS = 384;
 
 // Linear O(N) regex for matching URI authority segments (e.g. postgres://user:p@ss@host:5432/db).
-// Redaction splits on the LAST `@` within the authority segment so passwords containing unencoded `@`
-// characters are fully redacted without crossing path/query/fragment or whitespace delimiters.
-const URL_AUTHORITY_RE = /([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)([^\s/?#"'<>]+)/g;
+// Redaction splits on the LAST `@` within the authority segment so passwords containing unencoded `@`,
+// quotes, or angle brackets are redacted cleanly without crossing path/query/fragment or wrapper delimiters.
+const URL_AUTHORITY_RE = /([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)([^\s/?#]+)/g;
 
 function redactSecretsAndUrlCredentials(input: string, secrets: string[]): string {
   let out = input;
@@ -128,18 +128,34 @@ function redactSecretsAndUrlCredentials(input: string, secrets: string[]): strin
     }
   }
   if (out.includes('://')) {
-    out = out.replace(URL_AUTHORITY_RE, (match, scheme: string, authority: string) => {
-      const lastAt = authority.lastIndexOf('@');
-      if (lastAt <= 0) {
-        return match;
-      }
-      const userInfo = authority.slice(0, lastAt);
-      const colonIdx = userInfo.indexOf(':');
-      if (colonIdx <= 0 || colonIdx >= userInfo.length - 1) {
-        return match;
-      }
-      return `${scheme}[REDACTED]${authority.slice(lastAt)}`;
-    });
+    out = out.replace(
+      URL_AUTHORITY_RE,
+      (match, scheme: string, authority: string, offset: number, full: string) => {
+        // When the URI is wrapped in quotes or angle brackets, stop the authority at the
+        // matching closing delimiter so adjacent non-URI text (e.g. HTML/JSON attributes) is untouched.
+        const opener = offset > 0 ? full[offset - 1] : '';
+        const closer = opener === '"' ? '"' : opener === "'" ? "'" : opener === '<' ? '>' : '';
+        let activeAuthority = authority;
+        let suffix = '';
+        if (closer) {
+          const closeIdx = authority.indexOf(closer);
+          if (closeIdx !== -1) {
+            activeAuthority = authority.slice(0, closeIdx);
+            suffix = authority.slice(closeIdx);
+          }
+        }
+        const lastAt = activeAuthority.lastIndexOf('@');
+        if (lastAt <= 0) {
+          return match;
+        }
+        const userInfo = activeAuthority.slice(0, lastAt);
+        const colonIdx = userInfo.indexOf(':');
+        if (colonIdx <= 0 || colonIdx >= userInfo.length - 1) {
+          return match;
+        }
+        return `${scheme}[REDACTED]${activeAuthority.slice(lastAt)}${suffix}`;
+      },
+    );
   }
   return out;
 }
@@ -171,6 +187,7 @@ const PG_COLON_OPEN_QUOTE_RE = /^:\s{0,8}"/;
 const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
   /^(?:date(?:\/time)?|timestamp|time|interval)(?:\s{1,4}field)?\s{1,4}(?:value\s{1,4})?out of range:\s{0,8}"/i,
   /^time\s{1,4}zone\s{1,4}displacement\s{1,4}out of range:\s{0,8}"/i,
+  /^invalid\s{1,4}time\s{1,4}zone\s{1,4}displacement\s{1,4}value:\s{0,8}"/i,
   /^unrecognized\s{1,4}time\s{1,4}zone\s{1,4}name:?\s{0,8}"/i,
   /^malformed\s{1,4}(?:array|record|range|multirange)\s{1,4}literal:\s{0,8}"/i,
   /^syntax error in\s{1,4}(?:tsquery|tsvector):\s{0,8}"/i,
@@ -2360,14 +2377,14 @@ export async function streamHandleWithSha256(
     },
   });
 
-  // For gzipped streams, inspect up to the first 262 decompressed bytes before
-  // forwarding to psql so binary archives (PGDMP/tar/nested gzip) and 0-byte
-  // decompressed payloads never reach psql or emit a false PASS, and enforce
+  // For gzipped streams, inspect up to the first 512 decompressed bytes before
+  // forwarding to psql so binary archives (PGDMP/tar with full 512-byte header checksum/nested gzip)
+  // and 0-byte decompressed payloads never reach psql or emit a false PASS, and enforce
   // bounded decompressed output + extreme expansion-ratio circuit breaking against
   // gzip decompression bombs.
   let gzipGuard: Transform | null = null;
   if (gunzipStream) {
-    const GZIP_HEAD_INSPECT_BYTES = 262;
+    const GZIP_HEAD_INSPECT_BYTES = 512;
     let inspectedHeader = false;
     const headChunks: Buffer[] = [];
     let headLen = 0;

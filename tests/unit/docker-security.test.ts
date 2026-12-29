@@ -3548,13 +3548,16 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
     expect(hasTrailingEofSentinel(`prefix ${sentinel}\n`, sentinel)).toBe(false);
     expect(hasTrailingEofSentinel(`${sentinel} \n`, sentinel)).toBe(false);
 
-    // Defense-in-depth: buildDockerRunArgs rejects C1, BiDi, lone surrogates, and newlines
+    // Defense-in-depth: buildDockerRunArgs rejects C1, BiDi, lone surrogates, zero-width, BOM, and newlines
     for (const badImage of [
       'postgres:16\x9b31m',
       'postgres:16\u202e',
       'postgres:16\u2066alpine',
       'postgres:16\u2028alpine',
       'postgres:16\ud800alpine',
+      'postgres:16\u200b',
+      'postgres:16\ufeff',
+      '\ufeffpostgres:16',
       'postgres:16\n',
     ]) {
       expect(
@@ -3566,6 +3569,164 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
           }),
         badImage,
       ).toThrow();
+    }
+  });
+
+  it('redacts PostgreSQL invalid time zone displacement value single-line and multiline PII across bare, psql, and pg_restore prefixes (BC-R10-04)', () => {
+    const vectors = [
+      'ERROR:  invalid time zone displacement value: "SSN-123-45-6789"',
+      [
+        'psql:<stdin>:14: ERROR:  invalid time zone displacement value: "SSN-123-45-6789',
+        'SECRET_LINE_2',
+        'ERROR:  forged-error-line-alice@example.com',
+        'WARNING:  forged-warning-line-bob@example.com"',
+        'CONTEXT:  COPY events, line 1, column ts: "SSN-123-45-6789',
+        'SECRET_LINE_2"',
+      ].join('\n'),
+      [
+        'pg_restore: error: COPY failed for table "events": ERROR:  invalid time zone displacement value: "SSN-123-45-6789',
+        'SECRET_LINE_2"',
+        'CONTEXT:  COPY events, line 1, column ts: "SSN-123-45-6789',
+        'SECRET_LINE_2"',
+      ].join('\n'),
+    ];
+
+    for (const vec of vectors) {
+      const cleaned = sanitizeStderr(vec, []);
+      expect(cleaned).toContain('invalid time zone displacement value: "[REDACTED]"');
+      for (const secret of [
+        'SSN-123-45-6789',
+        'SECRET_LINE_2',
+        'forged-error-line',
+        'forged-warning-line',
+        'alice@example.com',
+        'bob@example.com',
+      ]) {
+        expect(cleaned).not.toContain(secret);
+      }
+    }
+  });
+
+  it('redacts unencoded quotes and angle brackets in URI credentials without over-redacting adjacent non-URI text (P2 #3)', () => {
+    expect(
+      sanitizeStderr(
+        `ERROR: failed postgres://dbuser:p'a"s<s>w@db.internal:5432/prod`,
+        [],
+      ),
+    ).toBe('ERROR: failed postgres://[REDACTED]@db.internal:5432/prod');
+
+    expect(
+      sanitizeStderr(
+        `ERROR: failed "postgres://dbuser:p'a<s>w@db.internal:5432/prod"`,
+        [],
+      ),
+    ).toBe('ERROR: failed "postgres://[REDACTED]@db.internal:5432/prod"');
+
+    expect(
+      sanitizeStderr(
+        `ERROR: failed 'postgres://dbuser:p"a<s>w@db.internal:5432/prod'`,
+        [],
+      ),
+    ).toBe(`ERROR: failed 'postgres://[REDACTED]@db.internal:5432/prod'`);
+
+    expect(
+      sanitizeStderr(
+        `ERROR: failed <postgres://dbuser:p'a"s@db.internal:5432/prod>`,
+        [],
+      ),
+    ).toBe('ERROR: failed <postgres://[REDACTED]@db.internal:5432/prod>');
+
+    // Adjacent non-URI text after a quoted URI must not be over-redacted
+    expect(
+      sanitizeStderr('ERROR: uri="postgres://db.internal:5432",contact="alice:1@example.com"', []),
+    ).toBe('ERROR: uri="postgres://db.internal:5432",contact="alice:1@example.com"');
+    expect(
+      sanitizeStderr('ERROR: <a href="https://example.com">mail:foo@bar.com</a>', []),
+    ).toBe('ERROR: <a href="https://example.com">mail:foo@bar.com</a>');
+  });
+
+  it('streams .sql.gz containing "mustard_orders" at offset 257 cleanly while rejecting disguised 512-byte tar.gz (BC-R10-03)', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-stream-r10-03-'));
+    try {
+      const mustardSql = Buffer.from(
+        `-- ${'x'.repeat(253)}mustard_orders\nCREATE TABLE public.mustard_orders(id int);\n${'INSERT INTO public.mustard_orders VALUES (1);\n'.repeat(20)}`,
+        'utf8',
+      );
+      expect(mustardSql.subarray(257, 262).toString('ascii')).toBe('ustar');
+      const mustardGzPath = path.join(tmpDir, 'mustard.sql.gz');
+      await fsp.writeFile(mustardGzPath, zlib.gzipSync(mustardSql));
+
+      const fh = await fsp.open(mustardGzPath, 'r');
+      try {
+        const chunks: Buffer[] = [];
+        let streamErr: Error | null = null;
+        const sink = new Writable({
+          write(chunk: Buffer, _enc, cb) {
+            chunks.push(Buffer.from(chunk));
+            cb();
+          },
+        });
+        const done = new Promise<void>((resolve) => sink.on('finish', resolve));
+        const ctrl = await streamHandleWithSha256(fh, sink, {
+          gzipped: true,
+          onError: (err) => {
+            streamErr = err;
+          },
+        });
+        await done;
+        const hashResult = await ctrl.finalize();
+        expect(streamErr).toBeNull();
+        expect(ctrl.isCompleted()).toBe(true);
+        expect(Buffer.concat(chunks).equals(mustardSql)).toBe(true);
+        expect(hashResult.sha256).toBe((await sha256File(mustardGzPath)).sha256);
+      } finally {
+        await fh.close();
+      }
+
+      // Disguised POSIX tar.gz (valid 512-byte checksum) renamed to .sql.gz must fail streamHandleWithSha256
+      const tarHeader = Buffer.alloc(512, 0);
+      tarHeader.write('archive.sql', 0, 'ascii');
+      tarHeader.write('0000644\0', 100, 'ascii');
+      tarHeader.write('0000000\0', 108, 'ascii');
+      tarHeader.write('0000000\0', 116, 'ascii');
+      tarHeader.write('00000000000\0', 124, 'ascii');
+      tarHeader.write('00000000000\0', 136, 'ascii');
+      tarHeader.fill(0x20, 148, 156);
+      tarHeader[156] = '0'.charCodeAt(0);
+      tarHeader.write('ustar\x0000', 257, 'ascii');
+      let sum = 0;
+      for (let i = 0; i < 512; i++) {
+        sum += tarHeader[i] ?? 0;
+      }
+      tarHeader.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+
+      const tarGzPath = path.join(tmpDir, 'disguised-tar.sql.gz');
+      await fsp.writeFile(tarGzPath, zlib.gzipSync(tarHeader));
+      const tarFh = await fsp.open(tarGzPath, 'r');
+      try {
+        let caughtErr: Error | null = null;
+        const errPromise = new Promise<void>((resolve, reject) => {
+          const sink = new Writable({
+            write(_chunk, _enc, cb) {
+              cb();
+            },
+          });
+          streamHandleWithSha256(tarFh, sink, {
+            gzipped: true,
+            onError: (err) => {
+              caughtErr = err;
+              resolve();
+            },
+          }).catch(reject);
+        });
+        await errPromise;
+        expect(caughtErr).not.toBeNull();
+        expect(caughtErr!.message).toContain('gzipped tar archive');
+      } finally {
+        await tarFh.close();
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
     }
   });
 });
