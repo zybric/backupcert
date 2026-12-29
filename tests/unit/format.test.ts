@@ -7,6 +7,7 @@ import {
   detectBackupFormatFromHandle,
   detectFormatFromBuffer,
   MAX_GZIP_HEADER_BYTES,
+  MAX_GZIP_PREFLIGHT_DEFLATE_BYTES,
   MAX_GZIP_PREFLIGHT_MEMBERS,
   UnsupportedBackupFormatError,
 } from '../../src/format.js';
@@ -383,6 +384,125 @@ describe('detectFormatFromBuffer', () => {
         const fh = await fsp.open(filePath, 'r');
         try {
           expect(await detectBackupFormatFromHandle(fh, filePath)).toBe('plain-gz');
+        } finally {
+          await fh.close();
+        }
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects RFC 1951 empty DEFLATE stored-block padding hiding >64 KiB PGDMP or exceeding bounded preflight budget while accepting valid padded SQL (BC-29R2-05)', async () => {
+    const buildGzipWithEmptyStoredBlocks = (
+      emptyBlockCount: number,
+      payload: Buffer,
+      midChunks?: Array<{ literal: Buffer; emptyBlocksAfter: number }>,
+    ): Buffer => {
+      const emptyStoredBlock = Buffer.from([0x00, 0x00, 0x00, 0xff, 0xff]);
+      const deflateParts: Buffer[] = [];
+      for (let i = 0; i < emptyBlockCount; i++) {
+        deflateParts.push(emptyStoredBlock);
+      }
+      let fullPayload = Buffer.alloc(0);
+      if (midChunks) {
+        for (const chunk of midChunks) {
+          const len = chunk.literal.length;
+          const nlen = (~len) & 0xffff;
+          const hdr = Buffer.alloc(5);
+          hdr[0] = 0x00; // non-final stored block
+          hdr.writeUInt16LE(len, 1);
+          hdr.writeUInt16LE(nlen, 3);
+          deflateParts.push(hdr, chunk.literal);
+          for (let i = 0; i < chunk.emptyBlocksAfter; i++) {
+            deflateParts.push(emptyStoredBlock);
+          }
+          fullPayload = Buffer.concat([fullPayload, chunk.literal]);
+        }
+      }
+      deflateParts.push(zlib.deflateRawSync(payload));
+      fullPayload = Buffer.concat([fullPayload, payload]);
+
+      const gzipHeader = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff]);
+      const trailer = Buffer.alloc(8);
+      trailer.writeUInt32LE(zlib.crc32(fullPayload) >>> 0, 0);
+      trailer.writeUInt32LE(fullPayload.length >>> 0, 4);
+      return Buffer.concat([gzipHeader, ...deflateParts, trailer]);
+    };
+
+    const largePgdmp = Buffer.concat([
+      Buffer.from('PGDMP\x01\x0e\x00', 'binary'),
+      Buffer.alloc(72 * 1024, 0x41),
+    ]);
+    const padded900Pgdmp = buildGzipWithEmptyStoredBlocks(900, largePgdmp);
+    // Confirm the synthesized archive is a valid RFC 1952 gzip stream decompressing to PGDMP
+    expect(zlib.gunzipSync(padded900Pgdmp).subarray(0, 5).toString('ascii')).toBe('PGDMP');
+
+    // Split magic across empty stored blocks ("PG" inside first 4096 B, then 900 empty blocks, then "DMP...")
+    const splitMagicStoredBlocks = buildGzipWithEmptyStoredBlocks(
+      800,
+      Buffer.concat([Buffer.from('DMP\x01\x0e\x00', 'binary'), Buffer.alloc(72 * 1024, 0x42)]),
+      [{ literal: Buffer.from('PG', 'binary'), emptyBlocksAfter: 900 }],
+    );
+    expect(zlib.gunzipSync(splitMagicStoredBlocks).subarray(0, 5).toString('ascii')).toBe('PGDMP');
+
+    // Excessive empty stored blocks exceeding MAX_GZIP_PREFLIGHT_DEFLATE_BYTES (64 KiB)
+    const excessiveBlocks = Math.ceil(MAX_GZIP_PREFLIGHT_DEFLATE_BYTES / 5) + 50;
+    const excessivePaddedSql = buildGzipWithEmptyStoredBlocks(
+      excessiveBlocks,
+      Buffer.from('-- PostgreSQL database dump\nSELECT 1;\n', 'utf8'),
+    );
+
+    // Valid SQL with a modest number of empty stored blocks (both <4096 B and >4096 B within 64 KiB budget)
+    const validPaddedSmall = buildGzipWithEmptyStoredBlocks(
+      100,
+      Buffer.from('-- PostgreSQL database dump\nSELECT 1;\n'.repeat(20), 'utf8'),
+    );
+    const validPadded900Sql = buildGzipWithEmptyStoredBlocks(
+      900,
+      Buffer.from('-- PostgreSQL database dump\nSELECT 1;\n'.repeat(2000), 'utf8'),
+    );
+
+    expect(detectFormatFromBuffer(validPaddedSmall, 'valid-small.sql.gz')).toBe('plain-gz');
+    expect(detectFormatFromBuffer(validPadded900Sql, 'valid-900.sql.gz')).toBe('plain-gz');
+    expect(() => detectFormatFromBuffer(padded900Pgdmp, 'padded-pgdmp.sql.gz')).toThrow(
+      UnsupportedBackupFormatError,
+    );
+    expect(() => detectFormatFromBuffer(splitMagicStoredBlocks, 'split-pgdmp.sql.gz')).toThrow(
+      UnsupportedBackupFormatError,
+    );
+    expect(() => detectFormatFromBuffer(excessivePaddedSql, 'excessive.sql.gz')).toThrow(
+      UnsupportedBackupFormatError,
+    );
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-fmt-r2-05-'));
+    try {
+      for (const [name, buf] of [
+        ['valid-small.sql.gz', validPaddedSmall],
+        ['valid-900.sql.gz', validPadded900Sql],
+      ] as const) {
+        const p = path.join(tmpDir, name);
+        await fsp.writeFile(p, buf);
+        const fh = await fsp.open(p, 'r');
+        try {
+          expect(await detectBackupFormatFromHandle(fh, p), name).toBe('plain-gz');
+        } finally {
+          await fh.close();
+        }
+      }
+
+      for (const [name, buf] of [
+        ['padded-900-pgdmp.sql.gz', padded900Pgdmp],
+        ['split-stored-pgdmp.sql.gz', splitMagicStoredBlocks],
+        ['excessive-stored-blocks.sql.gz', excessivePaddedSql],
+      ] as const) {
+        const p = path.join(tmpDir, name);
+        await fsp.writeFile(p, buf);
+        const fh = await fsp.open(p, 'r');
+        try {
+          await expect(detectBackupFormatFromHandle(fh, p), name).rejects.toThrow(
+            UnsupportedBackupFormatError,
+          );
         } finally {
           await fh.close();
         }

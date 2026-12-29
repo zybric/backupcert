@@ -7,7 +7,10 @@ const FRAMEWORK_DESCRIPTIONS = new Map<string, string>([
     'SOC 2 Availability Criterion A1.2 — Environmental protections, software, data backup processes, and recovery infrastructure',
   ],
   ['ISO27001-8.13', 'ISO/IEC 27001:2022 Annex A 8.13 — Information backup & periodic restore testing'],
-  ['DORA-Art12', 'EU DORA Article 12 — ICT backup policies, restoration, and recovery procedures'],
+  [
+    'DORA-Art12',
+    'EU DORA Article 12(1)–(3) — ICT backup restoration and recovery procedure testing evidence (distinct from Art. 12(4) physical/geographical separation)',
+  ],
   ['HIPAA-164.308', 'HIPAA Security Rule 164.308(a)(7) — Contingency plan data backup & testing'],
   ['PCI-DSS-12.10', 'PCI DSS 12.10 — Incident response and periodic recovery verification'],
 ]);

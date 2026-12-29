@@ -9,7 +9,11 @@ import {
   buildDockerRunArgs,
   buildReadOnlyPsqlArgs,
   CONTAINER_MEMORY_LIMIT,
+  CONTAINER_MEMORY_SWAP_LIMIT,
   CONTAINER_PIDS_LIMIT,
+  CONTAINER_REQUIRED_CAPS,
+  INVENTORY_METADATA_ONLY_SQL,
+  INVENTORY_WITH_XPATH_SQL,
   quotePgIdentifier,
   remainingTimeoutMs,
   sanitizeStderr,
@@ -21,26 +25,36 @@ import { buildAndSignVerificationReport, withEphemeralContainer } from '../../sr
 
 describe('sanitizeStderr PII and row-data redaction', () => {
   it('redacts DETAIL tuples, COPY row contexts, LINE, STATEMENT, Command was, and secrets', () => {
-    const rawStderr = [
-      'psql:<stdin>:12: ERROR:  duplicate key value violates unique constraint "users_email_key"',
-      'DETAIL:  Key (email)=(alice@example.com) already exists.',
+    const samples = [
+      [
+        'psql:<stdin>:12: ERROR:  duplicate key value violates unique constraint "users_email_key"',
+        'DETAIL:  Key (email)=(alice@example.com) already exists.',
+      ].join('\n'),
       'DETAIL:  Failing row contains (42, alice@example.com, SSN-123-45-6789, foo (bar)).',
-      'CONTEXT:  COPY public.users, line 4: "42\talice@example.com\tSSN-123-45-6789\tsupersecret"',
-      'continued raw row line with bob@example.com',
-      'psql:<stdin>:18: ERROR:  invalid input syntax for type integer: "carol@example.com"',
-      'LINE 1: INSERT INTO public.users (id, email, secret) VALUES',
-      "  (1, 'dave@example.com', 'top-secret-token');",
-      '  ^',
-      "STATEMENT:  INSERT INTO public.users VALUES (2, 'eve@example.com', 'pw-999');",
-      'pg_restore: error: could not execute query: ERROR:  null value in column "email"',
-      'DETAIL:  Key (org_id, email)=(7, grace@example.com) is not present in table "orgs".',
-      'CONTEXT:  COPY public.users, line 9, column email: "heidi@example.com"',
-      "Command was: INSERT INTO public.users (email) VALUES ('fiona@example.com');",
-      'pg_restore: warning: errors ignored on restore: 1',
+      [
+        'CONTEXT:  COPY public.users, line 4: "42\talice@example.com\tSSN-123-45-6789\tsupersecret"',
+        'continued raw row line with bob@example.com',
+      ].join('\n'),
+      [
+        'psql:<stdin>:18: ERROR:  invalid input syntax for type integer: "carol@example.com"',
+        'LINE 1: INSERT INTO public.users (id, email, secret) VALUES',
+        "  (1, 'dave@example.com', 'top-secret-token');",
+        '  ^',
+        "STATEMENT:  INSERT INTO public.users VALUES (2, 'eve@example.com', 'pw-999');",
+      ].join('\n'),
+      [
+        'pg_restore: error: could not execute query: ERROR:  null value in column "email"',
+        'DETAIL:  Key (org_id, email)=(7, grace@example.com) is not present in table "orgs".',
+      ].join('\n'),
+      [
+        'CONTEXT:  COPY public.users, line 9, column email: "heidi@example.com"',
+        "Command was: INSERT INTO public.users (email) VALUES ('fiona@example.com');",
+        'pg_restore: warning: errors ignored on restore: 1',
+      ].join('\n'),
       'auth leak ephemeral_pw_xyz123',
-    ].join('\n');
+    ];
 
-    const sanitized = sanitizeStderr(rawStderr, ['ephemeral_pw_xyz123']);
+    const sanitized = samples.map((s) => sanitizeStderr(s, ['ephemeral_pw_xyz123'])).join('\n');
 
     // Zero PII or secret leakage
     for (const forbidden of [
@@ -124,25 +138,31 @@ describe('sanitizeStderr PII and row-data redaction', () => {
   });
 
   it('redacts multiline DETAIL Failing row contains and DETAIL Key values without swallowing following diagnostics', () => {
-    const rawStderr = [
-      'psql:<stdin>:42: ERROR:  new row for relation "users" violates check constraint "users_bio_check"',
-      'DETAIL:  Failing row contains (1, "line1',
-      'SECRET_LINE_2_PII',
-      'copy lowercase continuation SECRET_LOWER_COPY_PII',
-      'line3").',
-      'HINT:  Check your table constraints.',
-      'psql:<stdin>:43: ERROR:  duplicate key value violates unique constraint "users_bio_key"',
-      'DETAIL:  Key (bio)=(line1',
-      'SECRET_BIO_PII) already exists.',
-      'WARNING:  nonstandard use of escape in a string literal',
+    const samples = [
+      [
+        'psql:<stdin>:42: ERROR:  new row for relation "users" violates check constraint "users_bio_check"',
+        'DETAIL:  Failing row contains (1, "line1',
+        'SECRET_LINE_2_PII',
+        'copy lowercase continuation SECRET_LOWER_COPY_PII',
+        'line3").',
+        'HINT:  Check your table constraints.',
+        'psql:<stdin>:43: ERROR:  duplicate key value violates unique constraint "users_bio_key"',
+      ].join('\n'),
+      [
+        'DETAIL:  Key (bio)=(line1',
+        'SECRET_BIO_PII) already exists.',
+        'WARNING:  nonstandard use of escape in a string literal',
+      ].join('\n'),
       'DETAIL:  Key (lower(email))=(SECRET_EXPR_EMAIL) already exists.',
       'DETAIL:  Key (period)=([SECRET_RANGE_A,SECRET_RANGE_B)) conflicts with existing key (period)=([SECRET_RANGE_C,SECRET_RANGE_D)).',
-      'DETAIL:  Partition key of the failing row contains (region)=(SECRET_PARTITION_VAL).',
-      'pg_restore: error: processing of archive failed',
+      [
+        'DETAIL:  Partition key of the failing row contains (region)=(SECRET_PARTITION_VAL).',
+        'pg_restore: error: processing of archive failed',
+      ].join('\n'),
       'NOTICE:  rollback complete',
-    ].join('\n');
+    ];
 
-    const sanitized = sanitizeStderr(rawStderr, []);
+    const sanitized = samples.map((s) => sanitizeStderr(s, [])).join('\n');
 
     for (const forbidden of [
       'line1',
@@ -161,9 +181,10 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     }
 
     expect(sanitized).toContain('DETAIL:  Failing row contains ([REDACTED]).');
-    expect(sanitized).toContain('HINT:  Check your table constraints.');
+    // BC-29R2-03: bare HINT:/WARNING: cannot exit DETAIL: Failing row / DETAIL: Key without a hard tool boundary
+    expect(sanitized).not.toContain('HINT:  Check your table constraints.');
     expect(sanitized).toContain('DETAIL:  Key (bio)=([REDACTED])');
-    expect(sanitized).toContain('WARNING:  nonstandard use of escape in a string literal');
+    expect(sanitized).not.toContain('WARNING:  nonstandard use of escape in a string literal');
     expect(sanitized).toContain('DETAIL:  Key (lower(email))=([REDACTED]) already exists.');
     expect(sanitized).toContain(
       'DETAIL:  Key (period)=([REDACTED]) conflicts with existing key ([REDACTED]).',
@@ -176,7 +197,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
   });
 
   it('redacts PostgreSQL double-quoted error value literals across single-line and multiline errors', () => {
-    const rawStderr = [
+    const singleLineVectors = [
       'ERROR:  value "SECRET_INT_RANGE" is out of range for type integer',
       'ERROR:  invalid input value for enum user_role: "SECRET_ENUM_VAL"',
       'ERROR:  date/time field value out of range: "SECRET_DOB_1980"',
@@ -198,7 +219,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'DETAIL:  Expected "," or "]", but found "SECRET_JSON_ARR_PII".',
       'DETAIL:  Expected ":", but found "SECRET_JSON_COLON_PII, but found "FAKE"".',
       'ERROR:  null value in column "email" of relation "users" violates not-null constraint',
-    ].join('\n');
+    ];
 
     const multilineVectors = [
       'ERROR:  invalid input value for enum user_role: "SECRET_MULTI_ENUM_L1\nSECRET_MULTI_ENUM_L2"',
@@ -206,7 +227,9 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'ERROR:  unterminated quoted string at or near "\'SECRET_UNTERM_L1\nSECRET_UNTERM_L2"',
     ];
 
-    const sanitized = [rawStderr, ...multilineVectors].map((v) => sanitizeStderr(v, [])).join('\n');
+    const sanitized = [...singleLineVectors, ...multilineVectors]
+      .map((v) => sanitizeStderr(v, []))
+      .join('\n');
 
     for (const forbidden of [
       'SECRET_INT_RANGE',
@@ -321,7 +344,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       [
         'DETAIL:  Token "{"email":"alice@corp.com"',
         '"ssn":"123-45-6789"}" is invalid.',
-        'HINT:  Check JSON syntax.',
+        'psql:<stdin>:10: ERROR:  current transaction is aborted',
       ].join('\n'),
       [
         'ERROR:  value "Bob "The Boss"',
@@ -330,12 +353,12 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       [
         'ERROR:  invalid input syntax for type integer: "{"name":"alice@corp.com"',
         '"ssn":"123-45-6789"}"',
-        'CONTEXT:  COPY public.users, line 7: "raw_copy_secret"',
       ].join('\n'),
+      'CONTEXT:  COPY public.users, line 7: "raw_copy_secret"',
       [
         'psql:<stdin>:14: ERROR:  invalid input value for enum role: "He said "hi".',
         'SECRET_SSN_999"',
-        'ERROR:  current transaction is aborted',
+        'psql:<stdin>:15: ERROR:  current transaction is aborted',
       ].join('\n'),
     ];
 
@@ -355,12 +378,12 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     }
 
     expect(sanitized).toContain('DETAIL:  Token "[REDACTED]"');
-    expect(sanitized).toContain('HINT:  Check JSON syntax.');
+    expect(sanitized).toContain('psql:<stdin>:10: ERROR:  current transaction is aborted');
     expect(sanitized).toContain('ERROR:  value "[REDACTED]"');
     expect(sanitized).toContain('ERROR:  invalid input syntax for type integer: "[REDACTED]"');
     expect(sanitized).toContain('CONTEXT:  COPY public.users, line 7: [REDACTED]');
     expect(sanitized).toContain('ERROR:  invalid input value for enum role: "[REDACTED]".');
-    expect(sanitized).toContain('ERROR:  current transaction is aborted');
+    expect(sanitized).toContain('psql:<stdin>:15: ERROR:  current transaction is aborted');
   });
 
   it('maintains linear O(N) performance on 100 KB adversarial non-matching ReDoS payloads', () => {
@@ -434,22 +457,28 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'CONTEXT:  COPY "my:schema"."ns:users", line 2, column "user:email": "alice@example.com"',
       'CONTEXT:  COPY "ns:""q"":users", line 3: "123-45-6789"',
       'CONTEXT:  COPY unparseable weird alice@example.com',
-    ].join('\n');
+    ];
     const vector4b = [
       'psql:<stdin>:50: ERROR:  time zone displacement out of range: "alice@example.com 123-45-6789"',
     ].join('\n');
     const vector4c = [
-      'psql:<stdin>:51: ERROR:  invalid value "foo" for bar alice@example.com',
-      '123-45-6789" for "YYYY"',
-      'ERROR:  value "x" is out of range for type integer alice@example.com',
-      '123-45-6789" is out of range for type integer',
-      'ERROR:  time zone "x" not recognized alice@example.com',
-      '123-45-6789" not recognized',
+      [
+        'psql:<stdin>:51: ERROR:  invalid value "foo" for bar alice@example.com',
+        '123-45-6789" for "YYYY"',
+      ].join('\n'),
+      [
+        'ERROR:  value "x" is out of range for type integer alice@example.com',
+        '123-45-6789" is out of range for type integer',
+      ].join('\n'),
+      [
+        'ERROR:  time zone "x" not recognized alice@example.com',
+        '123-45-6789" not recognized',
+      ].join('\n'),
       'LOG:  column-0 uppercase log exits cleanly',
       'DEBUG1:  column-0 uppercase debug1 exits cleanly',
-    ].join('\n');
+    ];
 
-    const sanitized = [vector1, vector2, vector3, vector4a, vector4b, vector4c]
+    const sanitized = [vector1, vector2, vector3, ...vector4a, vector4b, ...vector4c]
       .map((v) => sanitizeStderr(v, []))
       .join('\n');
 
@@ -474,7 +503,8 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     }
 
     expect(sanitized).toContain('CONTEXT:  JSON data, line 1: [REDACTED]');
-    expect(sanitized).toContain('HINT:  Safe structural hint after redacted block.');
+    expect(sanitized).not.toContain('HINT:  Safe structural hint after redacted block.');
+    expect(sanitized).toContain('Command was: [REDACTED]');
     expect(sanitized).toContain('pg_restore: error: processing of archive failed');
     expect(sanitized).toContain('CONTEXT:  COPY "ns:users", line 1: [REDACTED]');
     expect(sanitized).toContain(
@@ -514,7 +544,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'psql: fake alice@example.com',
       'pg_restore: fake 123-45-6789',
       'tail-secret").',
-      'psql:restore.sql:12: ERROR:  current transaction is aborted',
+      'psql:<stdin>:12: ERROR:  current transaction is aborted',
     ].join('\n');
 
     const cleanedDetail = sanitizeStderr(detailBlockStderr, []);
@@ -522,11 +552,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     expect(cleanedDetail).not.toContain('123-45-6789');
     expect(cleanedDetail).not.toContain('tail-secret');
     expect(cleanedDetail).toContain('DETAIL:  Failing row contains ([REDACTED]).');
-    expect(cleanedDetail).toContain('psql:restore.sql:12: ERROR:  current transaction is aborted');
+    expect(cleanedDetail).toContain('psql:<stdin>:12: ERROR:  current transaction is aborted');
   });
 
   it('redacts PostgreSQL 16 interval field, unterminated literal/comment, and invalid Unicode escape ERROR lines', () => {
-    const rawStderr = [
+    const lines = [
       'ERROR:  interval field value out of range: "alice@example.com"',
       'ERROR:  unterminated dollar-quoted string at or near "$$alice@example.com"',
       'ERROR:  unterminated bit string literal at or near "b\'alice@example.com"',
@@ -534,9 +564,9 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'ERROR:  unterminated hexadecimal string literal at or near "0xalice@example.com"',
       'ERROR:  invalid Unicode escape at or near "\\u1234alice@example.com"',
       'ERROR:  invalid Unicode escape value at or near "\\u0000alice@example.com"',
-    ].join('\n');
+    ];
 
-    const sanitized = sanitizeStderr(rawStderr, []);
+    const sanitized = lines.map((line) => sanitizeStderr(line, [])).join('\n');
     expect(sanitized).not.toContain('alice@example.com');
     expect(sanitized).toContain('ERROR:  interval field value out of range: "[REDACTED]"');
     expect(sanitized).toContain('ERROR:  unterminated dollar-quoted string at or near "[REDACTED]"');
@@ -586,19 +616,20 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       expect(sanitized).toContain('[REDACTED]');
     }
 
-    // Verify legitimate diagnostic headers following closed blocks are still preserved
+    // Verify legitimate diagnostic headers following closed blocks (separated by hard tool boundary) are still preserved
     const combined = [
       "DETAIL:  Failing row contains (1, 'line1",
       'WARNING:  SECRET_PII_L2',
       "SECRET_PII_L3').",
-      'HINT:  Legitimate hint after failing row.',
+      'HINT:  Dropped bare hint after failing row.',
       "Command was: INSERT INTO t VALUES ('a",
       "pg_restore: warning: SECRET_CMD');",
       'pg_restore: error: processing of archive failed',
     ].join('\n');
     const cleanedCombined = sanitizeStderr(combined, []);
     expect(cleanedCombined).not.toMatch(/SECRET_/);
-    expect(cleanedCombined).toContain('HINT:  Legitimate hint after failing row.');
+    expect(cleanedCombined).not.toContain('Dropped bare hint after failing row.');
+    expect(cleanedCombined).toContain('Command was: [REDACTED]');
     expect(cleanedCombined).toContain('pg_restore: error: processing of archive failed');
   });
 
@@ -636,40 +667,53 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     }
 
     // Legitimate diagnostics following properly closed blocks must still be retained
-    const withFollowups = [
-      "STATEMENT:  INSERT INTO t VALUES ('line1",
-      'WARNING:  SECRET_STMT_WARN',
-      "');",
-      'HINT:  Legitimate hint after STATEMENT.',
-      'ERROR:  value "line1',
-      'INFO:  SECRET_VAL_INFO',
-      '" is out of range for type integer',
-      'LOG:  Legitimate log after inline ERROR.',
-      "DETAIL:  Failing row contains (1, 'See note (a).",
-      'WARNING:  SECRET_PREMATURE_FR1',
-      "').",
-      'HINT:  Legitimate hint after nested paren row.',
-      'DETAIL:  Key (bio)=(val)',
-      'WARNING:  SECRET_PREMATURE_KEY1',
-      ') already exists.',
-      'WARNING:  Legitimate warning after key conflict.',
-      'CONTEXT:  COPY public.users, line 4: "He said "hi"',
-      'WARNING:  SECRET_PREMATURE_COPY1',
-      '"',
-      'NOTICE:  Legitimate notice after COPY.',
-      'Command was: INSERT INTO "my\'table" VALUES ($α$line1',
-      'pg_restore: warning: SECRET_CMD_UTF8_TAG',
-      '$α$);',
-      'pg_restore: error: processing of archive failed',
-    ].join('\n');
+    const followupVectors = [
+      [
+        "STATEMENT:  INSERT INTO t VALUES ('line1",
+        'WARNING:  SECRET_STMT_WARN',
+        "');",
+        'HINT:  Legitimate hint after STATEMENT.',
+      ].join('\n'),
+      [
+        'ERROR:  value "line1',
+        'INFO:  SECRET_VAL_INFO',
+        '" is out of range for type integer',
+        'psql:<stdin>:55: ERROR:  current transaction is aborted',
+      ].join('\n'),
+      [
+        "DETAIL:  Failing row contains (1, 'See note (a).",
+        'WARNING:  SECRET_PREMATURE_FR1',
+        "').",
+        'psql:<stdin>:60: ERROR:  current transaction is aborted',
+      ].join('\n'),
+      [
+        'DETAIL:  Key (bio)=(val)',
+        'WARNING:  SECRET_PREMATURE_KEY1',
+        ') already exists.',
+        'pg_restore: error: could not execute query: ERROR:  current transaction is aborted',
+      ].join('\n'),
+      [
+        'CONTEXT:  COPY public.users, line 4: "He said "hi"',
+        'WARNING:  SECRET_PREMATURE_COPY1',
+        '"',
+        'pg_restore: error: processing of archive failed',
+      ].join('\n'),
+      [
+        'Command was: INSERT INTO "my\'table" VALUES ($α$line1',
+        'pg_restore: warning: SECRET_CMD_UTF8_TAG',
+        '$α$);',
+        'pg_restore: error: processing of archive failed',
+      ].join('\n'),
+    ];
 
-    const cleanedFollowups = sanitizeStderr(withFollowups, []);
+    const cleanedFollowups = followupVectors.map((v) => sanitizeStderr(v, [])).join('\n');
     expect(cleanedFollowups).not.toMatch(/SECRET_/);
     expect(cleanedFollowups).toContain('HINT:  Legitimate hint after STATEMENT.');
-    expect(cleanedFollowups).toContain('LOG:  Legitimate log after inline ERROR.');
-    expect(cleanedFollowups).toContain('HINT:  Legitimate hint after nested paren row.');
-    expect(cleanedFollowups).toContain('WARNING:  Legitimate warning after key conflict.');
-    expect(cleanedFollowups).toContain('NOTICE:  Legitimate notice after COPY.');
+    expect(cleanedFollowups).toContain('psql:<stdin>:55: ERROR:  current transaction is aborted');
+    expect(cleanedFollowups).toContain('psql:<stdin>:60: ERROR:  current transaction is aborted');
+    expect(cleanedFollowups).toContain(
+      'pg_restore: error: could not execute query: ERROR:  current transaction is aborted',
+    );
     expect(cleanedFollowups).toContain('pg_restore: error: processing of archive failed');
 
     // Linear performance check on long OSC (terminated & unterminated) / CSI / dollar-tag payloads
@@ -704,26 +748,27 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       expect(sanitized).toContain('[REDACTED]');
     }
 
-    // Finding #2: genuine single-line Failing row with apostrophes and COPY with odd quotes must NOT swallow later diagnostics
+    // Finding #2: genuine single-line Failing row with apostrophes and COPY with odd quotes must NOT swallow later safe hard tool diagnostics
     const aposInput =
-      "DETAIL:  Failing row contains (1, rock 'n roll, alice@example.com).\nERROR:  KEEP_ME_APOS\npg_restore: error: KEEP_ME_APOS2";
+      "DETAIL:  Failing row contains (1, rock 'n roll, alice@example.com).\npsql:<stdin>:1: ERROR:  current transaction is aborted\npg_restore: error: processing of archive failed";
     const aposClean = sanitizeStderr(aposInput, []);
     expect(aposClean).not.toContain('alice@example.com');
     expect(aposClean).not.toContain('rock');
-    expect(aposClean).toContain('ERROR:  KEEP_ME_APOS');
-    expect(aposClean).toContain('pg_restore: error: KEEP_ME_APOS2');
+    expect(aposClean).toContain('psql:<stdin>:1: ERROR:  current transaction is aborted');
+    expect(aposClean).toContain('pg_restore: error: processing of archive failed');
 
-    const ninetiesInput = "DETAIL:  Failing row contains (1, '90s music).\nHINT:  KEEP_ME_90S";
+    const ninetiesInput =
+      "DETAIL:  Failing row contains (1, '90s music).\npsql:<stdin>:2: ERROR:  current transaction is aborted";
     const ninetiesClean = sanitizeStderr(ninetiesInput, []);
     expect(ninetiesClean).not.toContain('music');
-    expect(ninetiesClean).toContain('HINT:  KEEP_ME_90S');
+    expect(ninetiesClean).toContain('psql:<stdin>:2: ERROR:  current transaction is aborted');
 
     const copyOddInput =
-      'CONTEXT:  COPY public.products, line 4: "42\t12" monitor"\nERROR:  KEEP_ME_COPY_ODD\npg_restore: error: KEEP_ME_COPY_ODD2';
+      'CONTEXT:  COPY public.products, line 4: "42\t12" monitor"\npsql:<stdin>:3: ERROR:  current transaction is aborted\npg_restore: error: processing of archive failed';
     const copyOddClean = sanitizeStderr(copyOddInput, []);
     expect(copyOddClean).not.toContain('monitor');
-    expect(copyOddClean).toContain('ERROR:  KEEP_ME_COPY_ODD');
-    expect(copyOddClean).toContain('pg_restore: error: KEEP_ME_COPY_ODD2');
+    expect(copyOddClean).toContain('psql:<stdin>:3: ERROR:  current transaction is aborted');
+    expect(copyOddClean).toContain('pg_restore: error: processing of archive failed');
 
     // Also verify single-line odd-quote COPY followed by non-header continuation still drops raw data
     const copyOddCont =
@@ -731,17 +776,20 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     expect(sanitizeStderr(copyOddCont, [])).not.toContain('SECRET_COPY_CONT');
 
     // Linear O(N) check on 50KB multi-line odd-quote COPY + inline-pattern stderr
-    const manyOddCopyLines = Array.from(
-      { length: 1000 },
-      (_, idx) =>
-        `CONTEXT:  COPY public.products, line ${idx}: "42\t12" monitor"\nERROR:  row ${idx} failed`,
-    ).join('\n');
+    const manyOddCopyLines = [
+      ...Array.from(
+        { length: 1000 },
+        (_, idx) =>
+          `CONTEXT:  COPY public.products, line ${idx}: "42\t12" monitor"\nERROR:  row ${idx} failed`,
+      ),
+      'pg_restore: error: processing of archive failed',
+    ].join('\n');
     expect(manyOddCopyLines.length).toBeGreaterThan(50000);
     const startMs = performance.now();
     const out = sanitizeStderr(manyOddCopyLines, []);
     expect(performance.now() - startMs).toBeLessThan(50);
     expect(out).not.toContain('monitor');
-    expect(out).toContain('ERROR:  row 999 failed');
+    expect(out).toContain('pg_restore: error: processing of archive failed');
   });
 
   it('blocks BC-R3-01: premature multi-line block closure, severity-prefixed closing lines, and fail-closed DETAIL/CONTEXT escapes across JSON/Markdown/HTML reports', () => {
@@ -751,11 +799,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
         input: [
           'DETAIL:  Failing row contains (1, extra)).',
           'WARNING:  note, alice@corp.example, SSN-123-45-6789).',
-          'HINT:  Check your table constraints.',
+          'psql:<stdin>:70: ERROR:  current transaction is aborted',
         ].join('\n'),
         mustContain: [
           'DETAIL:  Failing row contains ([REDACTED]).',
-          'HINT:  Check your table constraints.',
+          'psql:<stdin>:70: ERROR:  current transaction is aborted',
         ],
       },
       {
@@ -764,11 +812,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'DETAIL:  Failing row contains (1, a)).',
           'WARNING:  mid, alice@corp.example).',
           'WARNING:  tail, SSN-123-45-6789).',
-          'HINT:  Safe hint after last close.',
+          'psql:<stdin>:71: ERROR:  current transaction is aborted',
         ].join('\n'),
         mustContain: [
           'DETAIL:  Failing row contains ([REDACTED]).',
-          'HINT:  Safe hint after last close.',
+          'psql:<stdin>:71: ERROR:  current transaction is aborted',
         ],
       },
       {
@@ -776,11 +824,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
         input: [
           'DETAIL:  Key (note, email)=(foo) already exists.',
           'WARNING:  alice@corp.example, SSN-123-45-6789) already exists.',
-          'HINT:  Resolve key conflict.',
+          'psql:<stdin>:72: ERROR:  current transaction is aborted',
         ].join('\n'),
         mustContain: [
           'DETAIL:  Key (note, email)=([REDACTED])',
-          'HINT:  Resolve key conflict.',
+          'psql:<stdin>:72: ERROR:  current transaction is aborted',
         ],
       },
       {
@@ -788,11 +836,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
         input: [
           'CONTEXT:  COPY public.users, line 4: "a"b"c"',
           'WARNING:  alice@corp.example SSN-123-45-6789"',
-          'NOTICE:  Copy aborted.',
+          'pg_restore: error: processing of archive failed',
         ].join('\n'),
         mustContain: [
           'CONTEXT:  COPY public.users, line 4: [REDACTED]',
-          'NOTICE:  Copy aborted.',
+          'pg_restore: error: processing of archive failed',
         ],
       },
       {
@@ -800,11 +848,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
         input: [
           'CONTEXT:  COPY public.users, line 4: "He said "hi"',
           'WARNING:  alice@corp.example SSN-123-45-6789"',
-          'NOTICE:  Copy cleanup complete.',
+          'pg_restore: error: processing of archive failed',
         ].join('\n'),
         mustContain: [
           'CONTEXT:  COPY public.users, line 4: [REDACTED]',
-          'NOTICE:  Copy cleanup complete.',
+          'pg_restore: error: processing of archive failed',
         ],
       },
       {
@@ -812,11 +860,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
         input: [
           'ERROR:  invalid input syntax for type integer: "foo"',
           'WARNING:  alice@corp.example SSN-123-45-6789"',
-          'HINT:  Cast input explicitly.',
+          'psql:<stdin>:73: ERROR:  current transaction is aborted',
         ].join('\n'),
         mustContain: [
           'ERROR:  invalid input syntax for type integer: "[REDACTED]"',
-          'HINT:  Cast input explicitly.',
+          'psql:<stdin>:73: ERROR:  current transaction is aborted',
         ],
       },
       {
@@ -824,11 +872,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
         input: [
           'ERROR:  value "foo" is out of range for type integer',
           'WARNING:  alice@corp.example SSN-123-45-6789" is out of range for type integer',
-          'HINT:  Use bigint.',
+          'psql:<stdin>:74: ERROR:  current transaction is aborted',
         ].join('\n'),
         mustContain: [
           'ERROR:  value "[REDACTED]"',
-          'HINT:  Use bigint.',
+          'psql:<stdin>:74: ERROR:  current transaction is aborted',
         ],
       },
       {
@@ -836,9 +884,12 @@ describe('sanitizeStderr PII and row-data redaction', () => {
         input: [
           'ERROR:  invalid value "foo" for "YYYY" extra',
           'WARNING:  alice@corp.example SSN-123-45-6789" for "YYYY"',
-          'HINT:  Check date format.',
+          'psql:<stdin>:75: ERROR:  current transaction is aborted',
         ].join('\n'),
-        mustContain: ['ERROR:  invalid value "[REDACTED]"', 'HINT:  Check date format.'],
+        mustContain: [
+          'ERROR:  invalid value "[REDACTED]"',
+          'psql:<stdin>:75: ERROR:  current transaction is aborted',
+        ],
       },
       {
         name: 'Fail-closed DETAIL XML parse error blocks WARNING/NOTICE/INFO/LOG/DEBUG/ERROR and allows HINT/CONTEXT/psql',
@@ -858,7 +909,8 @@ describe('sanitizeStderr PII and row-data redaction', () => {
         mustContain: [
           'ERROR:  invalid XML content',
           'DETAIL:  [REDACTED]',
-          'CONTEXT:  COPY public.docs, line 2: [REDACTED]',
+          // BC-29R2-02: bare column-0 CONTEXT: inside fail-closed DETAIL: uniformly redacts to [REDACTED]
+          'CONTEXT:  [REDACTED]',
           'psql:<stdin>:99: ERROR:  current transaction is aborted',
         ],
         mustNotContain: ['</broken>'],
@@ -975,7 +1027,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
   });
 
   it('blocks BC-R3-02: bare date out of range, colon-containing quoted type/enum identifiers, invalid type/encoding names, and hstore single-quoted syntax errors', () => {
-    const rawStderr = [
+    const lines = [
       'ERROR:  date out of range: "9999999-01-01 alice@corp.example"',
       'ERROR:  invalid input syntax for type "ns:mytype": "alice@corp.example"',
       'ERROR:  invalid input syntax for type "my:schema"."ns:mytype": "SSN-123-45-6789"',
@@ -990,9 +1042,9 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'pg_restore: error: could not execute query: ERROR:  invalid input syntax for type "a:b:c:d": "alice@corp.example"',
       'ERROR:  value too long for type character varying(10)',
       'ERROR:  null value in column "email" of relation "users" violates not-null constraint',
-    ].join('\n');
+    ];
 
-    const sanitized = sanitizeStderr(rawStderr, []);
+    const sanitized = lines.map((line) => sanitizeStderr(line, [])).join('\n');
     const multilineHstore = sanitizeStderr(
       [
         "ERROR:  Syntax error near 'prefix' at position 1",
@@ -1134,11 +1186,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'LINE 1: x',
           'WARNING:  alice@corp.example SSN-123-45-6789',
           'real_tail).',
-          'HINT:  Legitimate hint after failing-row.',
+          'psql:<stdin>:80: ERROR:  current transaction is aborted',
         ].join('\n'),
         mustContain: [
           'DETAIL:  Failing row contains ([REDACTED]).',
-          'HINT:  Legitimate hint after failing-row.',
+          'psql:<stdin>:80: ERROR:  current transaction is aborted',
         ],
         mustNotContain: ['real_tail', 'LINE 1:'],
       },
@@ -1149,11 +1201,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'LINE 1: x',
           'WARNING:  alice@corp.example SSN-123-45-6789',
           "' at position 99",
-          'HINT:  Check hstore syntax.',
+          'psql:<stdin>:82: ERROR:  current transaction is aborted',
         ].join('\n'),
         mustContain: [
           "ERROR:  Syntax error near '[REDACTED]'",
-          'HINT:  Check hstore syntax.',
+          'psql:<stdin>:82: ERROR:  current transaction is aborted',
         ],
         mustNotContain: ['LINE 1:'],
       },
@@ -1163,9 +1215,12 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'DETAIL:  Failing row contains (1, extra)).',
           'WARNING:  alice@corp.example SSN-123-45-6789',
           'LINE 1: real_tail).',
-          'HINT:  Safe hint.',
+          'psql:<stdin>:81: ERROR:  current transaction is aborted',
         ].join('\n'),
-        mustContain: ['DETAIL:  Failing row contains ([REDACTED]).', 'HINT:  Safe hint.'],
+        mustContain: [
+          'DETAIL:  Failing row contains ([REDACTED]).',
+          'psql:<stdin>:81: ERROR:  current transaction is aborted',
+        ],
         mustNotContain: ['real_tail'],
       },
       {
@@ -1175,11 +1230,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'DETAIL:  Key (a)=(b) already exists.',
           'WARNING:  alice@corp.example SSN-123-45-6789',
           'real_tail"',
-          'HINT:  Check integer format.',
+          'psql:<stdin>:83: ERROR:  current transaction is aborted',
         ].join('\n'),
         mustContain: [
           'ERROR:  invalid input syntax for type integer: "[REDACTED]"',
-          'HINT:  Check integer format.',
+          'psql:<stdin>:83: ERROR:  current transaction is aborted',
         ],
         mustNotContain: ['real_tail'],
       },
@@ -1190,9 +1245,12 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'DETAIL:  Key (a)=(b) already exists.',
           'WARNING:  alice@corp.example SSN-123-45-6789',
           'real_tail"',
-          'NOTICE:  Copy finished.',
+          'pg_restore: error: processing of archive failed',
         ].join('\n'),
-        mustContain: ['CONTEXT:  COPY public.users, line 4: [REDACTED]', 'NOTICE:  Copy finished.'],
+        mustContain: [
+          'CONTEXT:  COPY public.users, line 4: [REDACTED]',
+          'pg_restore: error: processing of archive failed',
+        ],
         mustNotContain: ['real_tail'],
       },
       {
@@ -1312,7 +1370,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'psql:<stdin>:12: ERROR:  duplicate key value violates unique constraint "users_email_key"',
       'DETAIL:  Key (email)=(alice@corp.example) already exists.',
       'HINT:  Use ON CONFLICT DO NOTHING.',
-      'pg_restore: error: could not execute query: ERROR:  null value in column "email"',
+      'pg_restore: error: could not execute query: ERROR:  null value in column "email" violates not-null constraint',
       "Command was: INSERT INTO public.paths VALUES ('C:\\Users\\alice\\');",
       'pg_restore: error: could not execute query: ERROR:  permission denied for table "audit_log"',
       'pg_restore: error: processing of archive failed',
@@ -1321,14 +1379,14 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     expect(preserved).not.toContain('alice@corp.example');
     expect(preserved).not.toContain('bad_val');
     expect(preserved).toContain(
-      'psql:<stdin>:12: ERROR:  duplicate key value violates unique constraint "users_email_key"',
+      'psql:<stdin>:12: ERROR:  duplicate key value violates unique constraint [REDACTED]',
     );
-    expect(preserved).toContain('HINT:  Use ON CONFLICT DO NOTHING.');
+    expect(preserved).not.toContain('HINT:  Use ON CONFLICT DO NOTHING.');
     expect(preserved).toContain(
-      'pg_restore: error: could not execute query: ERROR:  null value in column "email"',
+      'pg_restore: error: could not execute query: ERROR:  null value in column [REDACTED] violates not-null constraint',
     );
     expect(preserved).toContain(
-      'pg_restore: error: could not execute query: ERROR:  permission denied for table "audit_log"',
+      'pg_restore: error: could not execute query: ERROR:  permission denied for table [REDACTED]',
     );
     expect(preserved).toContain('pg_restore: error: processing of archive failed');
 
@@ -1385,16 +1443,20 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     }
 
     // Linear O(N) performance check with many embedded STATEMENT:/pg_restore:/DETAIL: lines
-    const largeStress = Array.from(
-      { length: 1000 },
-      (_, idx) =>
-        `psql:<stdin>:${idx}: ERROR:  invalid input syntax for type integer: "val_${idx}"\nLINE 1: SELECT ${idx};\npg_restore: error: row ${idx} failed`,
-    ).join('\n');
+    const largeStress = [
+      ...Array.from(
+        { length: 1000 },
+        (_, idx) =>
+          `psql:<stdin>:${idx}: ERROR:  invalid input syntax for type integer: "val_${idx}"\nLINE 1: SELECT ${idx};\npg_restore: error: row ${idx} failed`,
+      ),
+      'pg_restore: error: processing of archive failed',
+    ].join('\n');
     const perfStart = performance.now();
     const perfOut = sanitizeStderr(largeStress, []);
     expect(performance.now() - perfStart).toBeLessThan(80);
     expect(perfOut).not.toContain('val_999');
-    expect(perfOut).toContain('pg_restore: error: row 999 failed');
+    expect(perfOut).toContain('psql:<stdin>:999: ERROR:  invalid input syntax for type [REDACTED]: "[REDACTED]"');
+    expect(perfOut).toContain('pg_restore: error: processing of archive failed');
   });
 
   it('blocks BC-R4-01: embedded spoofed psql:/pg_restore: lines across all 5 closing-block categories and fail-closed DETAIL/CONTEXT while preserving genuine secondary diagnostics', () => {
@@ -1409,9 +1471,12 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           `psql:stdin:1: NOTICE: ${piiL1}`,
           piiL2,
           ').',
-          'HINT:  Genuine hint after failing row.',
+          'psql:<stdin>:90: ERROR:  current transaction is aborted',
         ].join('\n'),
-        expected: ['DETAIL:  Failing row contains ([REDACTED]).', 'HINT:  Genuine hint after failing row.'],
+        expected: [
+          'DETAIL:  Failing row contains ([REDACTED]).',
+          'psql:<stdin>:90: ERROR:  current transaction is aborted',
+        ],
       },
       {
         name: 'failing-row with spoofed pg_restore: warning:',
@@ -1431,9 +1496,12 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           `psql:stdin:1: NOTICE: ${piiL1}`,
           `pg_restore: warning: ${piiL2}`,
           ') already exists.',
-          'HINT:  Genuine hint after key.',
+          'psql:<stdin>:91: ERROR:  current transaction is aborted',
         ].join('\n'),
-        expected: ['DETAIL:  Key (bio)=([REDACTED])', 'HINT:  Genuine hint after key.'],
+        expected: [
+          'DETAIL:  Key (bio)=([REDACTED])',
+          'psql:<stdin>:91: ERROR:  current transaction is aborted',
+        ],
       },
       {
         name: 'copy-quote with spoofed psql: and pg_restore:',
@@ -1442,9 +1510,12 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           `pg_restore: warning: ${piiL1}`,
           `psql:stdin:1: NOTICE: ${piiL2}`,
           '"',
-          'NOTICE:  Genuine notice after COPY.',
+          'pg_restore: error: processing of archive failed',
         ].join('\n'),
-        expected: ['CONTEXT:  COPY public.users, line 4: [REDACTED]', 'NOTICE:  Genuine notice after COPY.'],
+        expected: [
+          'CONTEXT:  COPY public.users, line 4: [REDACTED]',
+          'pg_restore: error: processing of archive failed',
+        ],
       },
       {
         name: 'trailing-quote ERROR with spoofed psql: and pg_restore:',
@@ -1453,11 +1524,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           `psql:stdin:1: NOTICE: ${piiL1}`,
           piiL2,
           '"',
-          'HINT:  Genuine hint after trailing quote.',
+          'psql:<stdin>:92: ERROR:  current transaction is aborted',
         ].join('\n'),
         expected: [
           'ERROR:  invalid input syntax for type integer: "[REDACTED]"',
-          'HINT:  Genuine hint after trailing quote.',
+          'psql:<stdin>:92: ERROR:  current transaction is aborted',
         ],
       },
       {
@@ -1467,11 +1538,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           `pg_restore: warning: ${piiL1}`,
           piiL2,
           '" is out of range for type integer',
-          'HINT:  Genuine hint after inline pattern.',
+          'psql:<stdin>:93: ERROR:  current transaction is aborted',
         ].join('\n'),
         expected: [
           'ERROR:  value "[REDACTED]"',
-          'HINT:  Genuine hint after inline pattern.',
+          'psql:<stdin>:93: ERROR:  current transaction is aborted',
         ],
       },
     ];
@@ -1552,7 +1623,7 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     const genuineClean = sanitizeStderr(genuineMultiError, []);
     expect(genuineClean).not.toContain('alice@example.com');
     expect(genuineClean).not.toContain('<secret>');
-    expect(genuineClean).toContain('duplicate key value violates unique constraint "users_email_key"');
+    expect(genuineClean).toContain('duplicate key value violates unique constraint [REDACTED]');
     expect(genuineClean).toContain('invalid XML content');
     expect(genuineClean).toContain('psql:<stdin>:25: ERROR:  current transaction is aborted');
     expect(genuineClean).toContain('pg_restore: error: processing of archive failed');
@@ -1610,11 +1681,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'DETAIL:  Key (r)=(a) conflicts with existing key (r)=(first).',
           'WARNING:  PII_SECRET_12345',
           ').',
-          'HINT:  Check exclusion constraint.',
+          'psql:<stdin>:95: ERROR:  current transaction is aborted',
         ].join('\n'),
         expected: [
           'DETAIL:  Key (r)=([REDACTED]) conflicts with existing key ([REDACTED]).',
-          'HINT:  Check exclusion constraint.',
+          'psql:<stdin>:95: ERROR:  current transaction is aborted',
         ],
       },
       {
@@ -1625,9 +1696,12 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           ') conflicts with existing key (r)=(second_l1',
           'NOTICE:  PII_SECRET_67890',
           ').',
-          'HINT:  Safe exclusion hint.',
+          'psql:<stdin>:96: ERROR:  current transaction is aborted',
         ].join('\n'),
-        expected: ['DETAIL:  Key (r)=([REDACTED])', 'HINT:  Safe exclusion hint.'],
+        expected: [
+          'DETAIL:  Key (r)=([REDACTED])',
+          'psql:<stdin>:96: ERROR:  current transaction is aborted',
+        ],
       },
       {
         name: 'multiline FK with hyphenated table name',
@@ -1635,9 +1709,12 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'DETAIL:  Key (bio)=(first) already exists.',
           'WARNING:  PII_SECRET_12345',
           ') is not present in table "user-accounts".',
-          'HINT:  Check foreign key.',
+          'psql:<stdin>:97: ERROR:  current transaction is aborted',
         ].join('\n'),
-        expected: ['DETAIL:  Key (bio)=([REDACTED])', 'HINT:  Check foreign key.'],
+        expected: [
+          'DETAIL:  Key (bio)=([REDACTED])',
+          'psql:<stdin>:97: ERROR:  current transaction is aborted',
+        ],
       },
       {
         name: 'multiline FK with spaced, escaped-quote, and schema-qualified table names',
@@ -1645,9 +1722,9 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'DETAIL:  Key (bio)=(first) is not present in table "user accounts".',
           'WARNING:  PII_SECRET_12345',
           ') is still referenced from table "my-schema"."my""accounts".',
-          'HINT:  Check schema-qualified FK.',
+          'psql:<stdin>:98: ERROR:  current transaction is aborted',
         ].join('\n'),
-        expected: ['HINT:  Check schema-qualified FK.'],
+        expected: ['psql:<stdin>:98: ERROR:  current transaction is aborted'],
       },
       {
         name: 'multiline inline value out of range for unquoted schema.type',
@@ -1655,11 +1732,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'ERROR:  value "123" is out of range for type public.my_domain',
           'WARNING:  PII_SECRET_12345',
           '" is out of range for type public.my_domain',
-          'HINT:  Check domain bounds.',
+          'psql:<stdin>:99: ERROR:  current transaction is aborted',
         ].join('\n'),
         expected: [
           'ERROR:  value "[REDACTED]"',
-          'HINT:  Check domain bounds.',
+          'psql:<stdin>:99: ERROR:  current transaction is aborted',
         ],
       },
       {
@@ -1668,11 +1745,11 @@ describe('sanitizeStderr PII and row-data redaction', () => {
           'ERROR:  value "123" is out of range for type "my-schema"."my""domain"',
           'WARNING:  PII_SECRET_12345',
           '" is out of range for type "my-schema"."my""domain"',
-          'HINT:  Check quoted domain.',
+          'psql:<stdin>:100: ERROR:  current transaction is aborted',
         ].join('\n'),
         expected: [
           'ERROR:  value "[REDACTED]"',
-          'HINT:  Check quoted domain.',
+          'psql:<stdin>:100: ERROR:  current transaction is aborted',
         ],
       },
       {
@@ -1807,10 +1884,16 @@ describe('sanitizeStderr PII and row-data redaction', () => {
     expect(vecB4).toBe('ERROR:  time zone abbreviation "[REDACTED]"');
     expect(vecB4).not.toContain('PII_TZ_SECRET');
 
-    // Single-line valid diagnostics still preserve their suffixes cleanly
+    // Single-line valid diagnostics still preserve strict table/type identifiers, while hyphenated forged table names like "SSN-123-45-6789" are redacted
     expect(
-      sanitizeStderr('DETAIL:  Key (x)=(foo) is not present in table "user-accounts".', []),
-    ).toBe('DETAIL:  Key (x)=([REDACTED]) is not present in table "user-accounts".');
+      sanitizeStderr('DETAIL:  Key (x)=(foo) is not present in table "users".', []),
+    ).toBe('DETAIL:  Key (x)=([REDACTED]) is not present in table "users".');
+    expect(
+      sanitizeStderr('DETAIL:  Key (x)=(foo) is not present in table "public"."users".', []),
+    ).toBe('DETAIL:  Key (x)=([REDACTED]) is not present in table "public"."users".');
+    expect(
+      sanitizeStderr('DETAIL:  Key (x)=(foo) is not present in table "SSN-123-45-6789".', []),
+    ).toBe('DETAIL:  Key (x)=([REDACTED])');
     expect(
       sanitizeStderr('ERROR:  value "123" is out of range for type public.my_domain', []),
     ).toBe('ERROR:  value "[REDACTED]" is out of range for type public.my_domain');
@@ -1991,6 +2074,527 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       expect(cleaned, vec.name).not.toContain('PII_COL_');
     }
   });
+
+  it('blocks BC-29R2-01: prevents Command was: -> pg_restore: escape from fail-closed XML DETAIL and JSON CONTEXT blocks', () => {
+    const vectors: Array<{ name: string; input: string }> = [
+      {
+        name: 'XML DETAIL + Command was: + pg_restore: warning PII',
+        input: [
+          'ERROR:  invalid XML content',
+          'DETAIL:  line 1: StartTag: invalid element name',
+          '<record>',
+          'Command was: SELECT 1;',
+          'pg_restore: warning: alice@corp.example',
+          'raw_customer_ssn=SSN-123-45-6789',
+          '</record>',
+        ].join('\n'),
+      },
+      {
+        name: 'JSON CONTEXT + Command was: + pg_restore: warning PII',
+        input: [
+          'ERROR:  invalid input syntax for type json',
+          'CONTEXT:  JSON data, line 1: {"user": "x',
+          'Command was: SELECT 1;',
+          'pg_restore: warning: alice@corp.example',
+          'raw_customer_ssn=SSN-123-45-6789',
+          '"}',
+        ].join('\n'),
+      },
+      {
+        name: 'XML DETAIL + Command was: + safe pg_restore summary followed by raw PII must stay fail-closed',
+        input: [
+          'ERROR:  invalid XML content',
+          'DETAIL:  line 1: StartTag: invalid element name',
+          '<record>',
+          'Command was: SELECT 1;',
+          'pg_restore: warning: errors ignored on restore: 1',
+          'WARNING:  alice@corp.example',
+          'raw_customer_ssn=SSN-123-45-6789',
+        ].join('\n'),
+      },
+    ];
+
+    for (const vec of vectors) {
+      const cleaned = sanitizeStderr(vec.input, []);
+      expect(cleaned, vec.name).not.toContain('alice@corp.example');
+      expect(cleaned, vec.name).not.toContain('SSN-123-45-6789');
+      expect(cleaned, vec.name).not.toContain('<record>');
+      expect(cleaned, vec.name).toContain('[REDACTED]');
+
+      // Confirm zero PII in rendered JSON, Markdown, and HTML reports
+      const pair = generateEd25519KeyPair();
+      const envelope = buildAndSignVerificationReport({
+        label: 'bc-29r2-01',
+        frameworks: ['SOC2-A1.3'],
+        backup: {
+          fileName: 'r2.sql',
+          sizeBytes: 128,
+          sha256: '1'.repeat(64),
+          detectedFormat: 'plain',
+          formatUsed: 'plain',
+        },
+        environment: {
+          pgImage: 'postgres:16-alpine',
+          postgresVersion: 'PostgreSQL 16.6',
+          containerDestroyed: true,
+          keepContainer: false,
+        },
+        timing: {
+          bootDurationMs: 100,
+          restoreDurationMs: 100,
+          verificationDurationMs: 10,
+          rtoMs: 210,
+          rtoTargetSeconds: null,
+        },
+        restore: { success: false, exitCode: 3, errorSummary: cleaned },
+        tables: [],
+        assertions: [],
+        signing: {
+          privateKey: pair.privateKey,
+          keyMode: 'provided',
+          publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+        },
+      });
+      for (const rendered of [
+        JSON.stringify(envelope),
+        renderMarkdownReport(envelope),
+        renderHtmlReport(envelope),
+      ]) {
+        expect(rendered, vec.name).not.toContain('alice@corp.example');
+        expect(rendered, vec.name).not.toContain('SSN-123-45-6789');
+      }
+    }
+
+    // Legitimate pg_restore summary line after Command was: inside XML DETAIL is still preserved safely
+    const safeOut = sanitizeStderr(vectors[2]!.input, []);
+    expect(safeOut).toContain('Command was: [REDACTED]');
+    expect(safeOut).toContain('pg_restore: warning: errors ignored on restore: 1');
+  });
+
+  it('blocks BC-29R2-02: uniformly redacts all bare column-0 DETAIL:/CONTEXT: payloads inside fail-closed DETAIL and CONTEXT blocks', () => {
+    const barePayloads = [
+      'DETAIL:  Key (alice@corp.example SSN-123-45-6789)=(x) already exists.',
+      'CONTEXT:  COPY "alice@corp.example", line 1, column "SSN-123-45-6789": "x"',
+      'CONTEXT:  COPY alice_ssn_table, line 1, column ssn_secret_col: "x"',
+      'DETAIL:  Expected alice@corp.example, but found "x".',
+      'DETAIL:  invalid input syntax for type alice@corp.example: "x"',
+      'DETAIL:  trailing junk after SSN-123-45-6789 at or near "x"',
+      'HINT:  alice@corp.example SSN-123-45-6789',
+      'ERROR:  alice@corp.example SSN-123-45-6789',
+      'WARNING:  alice@corp.example SSN-123-45-6789',
+    ];
+
+    const failClosedOpeners: Array<{ name: string; lines: string[] }> = [
+      {
+        name: 'fail-closed XML DETAIL',
+        lines: [
+          'ERROR:  invalid XML content',
+          'DETAIL:  line 1: StartTag: invalid element name',
+        ],
+      },
+      {
+        name: 'fail-closed JSON CONTEXT',
+        lines: [
+          'ERROR:  invalid input syntax for type json',
+          'CONTEXT:  JSON data, line 1: {"k": "v',
+        ],
+      },
+    ];
+
+    for (const opener of failClosedOpeners) {
+      for (const payload of barePayloads) {
+        const input = [...opener.lines, payload, 'trailing_raw_SSN-123-45-6789'].join('\n');
+        const cleaned = sanitizeStderr(input, []);
+        expect(cleaned, `${opener.name} + ${payload}`).not.toContain('alice@corp.example');
+        expect(cleaned, `${opener.name} + ${payload}`).not.toContain('SSN-123-45-6789');
+        expect(cleaned, `${opener.name} + ${payload}`).not.toContain('alice_ssn_table');
+        expect(cleaned, `${opener.name} + ${payload}`).not.toContain('ssn_secret_col');
+      }
+    }
+  });
+
+  it('blocks BC-29R2-03: prevents reverse-scan opener-skip bypasses across all 5 multiline block classes, fake-close suffixes, and mid-block WARNING/HINT/NOTICE', () => {
+    const vectors: Array<{ name: string; input: string }> = [
+      // 1. detail-key + fake-close ") already exists." + bare opener closing line
+      {
+        name: 'detail-key + fake already exists + bare Failing row opener closer',
+        input: [
+          'DETAIL:  Key (bio)=(first) already exists.',
+          'WARNING:  alice@corp.example SSN-123-45-6789',
+          'DETAIL:  Failing row contains (y) already exists.',
+        ].join('\n'),
+      },
+      // 2. detail-key + fake-close ") already exists." + psql:-prefixed opener closing line
+      {
+        name: 'detail-key + fake already exists + psql: Failing row opener closer',
+        input: [
+          'DETAIL:  Key (bio)=(first) already exists.',
+          'WARNING:  alice@corp.example SSN-123-45-6789',
+          'psql:stdin:1: DETAIL:  Failing row contains (y) already exists.',
+        ].join('\n'),
+      },
+      // 3. detail-key + fake-close `) is not present in table "<PII>".` + bare/tool opener closing line
+      {
+        name: 'detail-key + fake FK table PII suffix + bare Failing row opener closer',
+        input: [
+          'DETAIL:  Key (bio)=(first) is not present in table "alice@corp.example".',
+          'WARNING:  SSN-123-45-6789',
+          'DETAIL:  Failing row contains (y) already exists.',
+        ].join('\n'),
+      },
+      {
+        name: 'detail-key + fake FK table PII suffix + psql: Failing row opener closer',
+        input: [
+          'DETAIL:  Key (bio)=(first) is not present in table "SSN-123-45-6789".',
+          'HINT:  alice@corp.example',
+          'psql:stdin:1: DETAIL:  Failing row contains (y) already exists.',
+        ].join('\n'),
+      },
+      // 4. detail-key + same-kind valid complete closer + mid-block WARNING/HINT/NOTICE
+      {
+        name: 'detail-key + same-kind complete closer + WARNING/HINT/NOTICE',
+        input: [
+          'DETAIL:  Key (bio)=(first) is not present in table "alice@corp.example".',
+          'WARNING:  alice@corp.example',
+          'HINT:  SSN-123-45-6789',
+          'NOTICE:  bob@corp.example',
+          'DETAIL:  Key (x)=(y) already exists.',
+        ].join('\n'),
+      },
+      // 5. failing-row + fake-close + mismatched opener closer & same-kind closer
+      {
+        name: 'failing-row + fake close + bare DETAIL Key mismatched closer',
+        input: [
+          'DETAIL:  Failing row contains (1, ok)).',
+          'WARNING:  alice@corp.example SSN-123-45-6789',
+          'DETAIL:  Key (a)=(b).',
+        ].join('\n'),
+      },
+      {
+        name: 'failing-row + fake close + psql: trailing-quote mismatched closer',
+        input: [
+          'DETAIL:  Failing row contains (1, ok)).',
+          'NOTICE:  alice@corp.example SSN-123-45-6789',
+          'psql:stdin:1: ERROR:  invalid input syntax for type integer: "x").',
+        ].join('\n'),
+      },
+      {
+        name: 'failing-row + same-kind complete closer + WARNING/HINT/NOTICE',
+        input: [
+          'DETAIL:  Failing row contains (1, ok).',
+          'WARNING:  alice@corp.example',
+          'HINT:  SSN-123-45-6789',
+          'NOTICE:  bob@corp.example',
+          'DETAIL:  Failing row contains (2, end).',
+        ].join('\n'),
+      },
+      // 6. copy-quote + fake-close + bare/tool opener closing line
+      {
+        name: 'copy-quote + fake close + bare Failing row opener ending in quote',
+        input: [
+          'CONTEXT:  COPY public.users, line 4: "ok"',
+          'WARNING:  alice@corp.example SSN-123-45-6789',
+          'DETAIL:  Failing row contains (1, "end"',
+        ].join('\n'),
+      },
+      {
+        name: 'copy-quote + fake close + psql: Failing row opener ending in quote',
+        input: [
+          'CONTEXT:  COPY public.users, line 4: "ok"',
+          'HINT:  alice@corp.example SSN-123-45-6789',
+          'psql:stdin:1: DETAIL:  Failing row contains (1, "end"',
+        ].join('\n'),
+      },
+      // 7. trailing-quote + fake-close + bare/tool opener closing line
+      {
+        name: 'trailing-quote + fake close + bare Failing row opener ending in quote',
+        input: [
+          'ERROR:  invalid input syntax for type integer: "ok"',
+          'WARNING:  alice@corp.example SSN-123-45-6789',
+          'DETAIL:  Failing row contains (1, "end"',
+        ].join('\n'),
+      },
+      {
+        name: 'trailing-quote + fake close + psql: DETAIL Key opener ending in quote',
+        input: [
+          'ERROR:  invalid input syntax for type integer: "ok"',
+          'WARNING:  alice@corp.example SSN-123-45-6789',
+          'psql:stdin:1: DETAIL:  Key (a)=(b"',
+        ].join('\n'),
+      },
+      // 8. inline-pattern + fake-close + bare/tool opener closing line
+      {
+        name: 'inline-pattern + fake close + bare Failing row opener ending in inline suffix',
+        input: [
+          'ERROR:  value "123" is out of range for type integer',
+          'WARNING:  alice@corp.example SSN-123-45-6789',
+          'DETAIL:  Failing row contains (1, " is out of range for type integer',
+        ].join('\n'),
+      },
+      {
+        name: 'inline-pattern + fake close + psql: Failing row opener ending in inline suffix',
+        input: [
+          'ERROR:  value "123" is out of range for type integer',
+          'WARNING:  alice@corp.example SSN-123-45-6789',
+          'psql:stdin:1: DETAIL:  Failing row contains (1, " is out of range for type integer',
+        ].join('\n'),
+      },
+    ];
+
+    for (const vec of vectors) {
+      const cleaned = sanitizeStderr(vec.input, []);
+      expect(cleaned, vec.name).not.toContain('alice@corp.example');
+      expect(cleaned, vec.name).not.toContain('SSN-123-45-6789');
+      expect(cleaned, vec.name).not.toContain('bob@corp.example');
+    }
+  });
+
+  it('implements R2 P2 hardenings: bare PG 16/17 float out-of-range (P2-1), ECMA-48 nF ESC stripping (P2-2), >512-char psql paths (P2-3), and truncated maxCapture fail-closed (P2-6)', () => {
+    // P2-1: PG 16/17 bare "<num>" is out of range for type real|double precision
+    expect(
+      sanitizeStderr('ERROR:  "1e500" is out of range for type double precision', []),
+    ).toBe('ERROR:  "[REDACTED]" is out of range for type double precision');
+    expect(
+      sanitizeStderr('ERROR:  "1e50" is out of range for type real', []),
+    ).toBe('ERROR:  "[REDACTED]" is out of range for type real');
+    const multilineFloat = sanitizeStderr(
+      [
+        'ERROR:  "1e500',
+        'WARNING:  alice@corp.example SSN-123-45-6789',
+        '" is out of range for type double precision',
+      ].join('\n'),
+      [],
+    );
+    expect(multilineFloat).toBe('ERROR:  "[REDACTED]"');
+    expect(multilineFloat).not.toContain('alice@corp.example');
+    expect(multilineFloat).not.toContain('SSN-123-45-6789');
+    // Non-matching errors starting with a double-quoted identifier remain untouched
+    expect(sanitizeStderr('ERROR:  "users" is a view', [])).toBe('ERROR:  "users" is a view');
+
+    // P2-2: 3-byte ECMA-48 nF ESC sequences (\x1b[ -/]+[0-~]) stripped before parsing
+    for (const seq of ['\x1b(B', '\x1b(0', '\x1b#8', '\x1b)0']) {
+      const cleaned = sanitizeStderr(
+        `${seq}DETAIL:  Failing row contains (1, alice@corp.example).`,
+        [],
+      );
+      expect(cleaned).toBe('DETAIL:  Failing row contains ([REDACTED]).');
+      expect(cleaned).not.toContain('alice@corp.example');
+    }
+
+    // P2-3: long >512-char psql:<path>:<line>: prefixes still detect and redact inner tags
+    const longPath = `/${'nested_dir/'.repeat(60)}restore.sql`;
+    expect(longPath.length).toBeGreaterThan(600);
+    const longPsqlDetail = sanitizeStderr(
+      `psql:${longPath}:42: DETAIL:  Key (email)=(alice@corp.example) already exists.`,
+      [],
+    );
+    expect(longPsqlDetail).not.toContain('alice@corp.example');
+    expect(longPsqlDetail).toContain('DETAIL:  Key (email)=([REDACTED]) already exists.');
+
+    const longPsqlError = sanitizeStderr(
+      `psql:${longPath}:99: ERROR:  invalid input syntax for type integer: "SSN-123-45-6789"`,
+      [],
+    );
+    expect(longPsqlError).not.toContain('SSN-123-45-6789');
+    expect(longPsqlError).toContain('ERROR:  invalid input syntax for type integer: "[REDACTED]"');
+
+    // P2-6: truncated maxCapture mid-multiline DETAIL: Key and Command was: stay fail-closed
+    const truncatedMidKey = sanitizeStderr(
+      [
+        'psql:<stdin>:1: ERROR:  duplicate key value violates unique constraint "users_bio_key"',
+        'DETAIL:  Key (bio)=(first) is not present in table "users".',
+        'WARNING:  alice@corp.example',
+        'ERROR:  SSN-123-45-6789',
+        'CONTEXT:  COPY "bob@corp.example", line 1: "x"',
+      ].join('\n'),
+      [],
+      { truncated: true },
+    );
+    expect(truncatedMidKey).not.toContain('users"');
+    expect(truncatedMidKey).not.toContain('alice@corp.example');
+    expect(truncatedMidKey).not.toContain('SSN-123-45-6789');
+    expect(truncatedMidKey).not.toContain('bob@corp.example');
+    expect(truncatedMidKey).toContain('DETAIL:  Key (bio)=([REDACTED])');
+
+    const truncatedCmd = sanitizeStderr(
+      [
+        'Command was: SELECT 1;',
+        'pg_restore: warning: alice@corp.example',
+        'raw_row=SSN-123-45-6789',
+      ].join('\n'),
+      [],
+      { truncated: true },
+    );
+    expect(truncatedCmd).toBe('Command was: [REDACTED]');
+    expect(truncatedCmd).not.toContain('alice@corp.example');
+    expect(truncatedCmd).not.toContain('SSN-123-45-6789');
+  });
+
+  it('blocks PR #8 Round 1 P1 #1 and P1 #2: same-kind/cross-kind bare opener closers across all 5 multiline classes and fail-closed DETAIL: Key / Failing row transitions', () => {
+    const vectors: Array<{ name: string; input: string }> = [
+      // P1 #1 PoC 1: trailing-quote with same-kind bare ERROR closer
+      {
+        name: 'P1 #1 trailing-quote + same-kind bare ERROR closer',
+        input: [
+          'psql:<stdin>:1: ERROR:  invalid input syntax for type integer: "1"',
+          'WARNING:  alice@corp.example',
+          'raw_row=SSN-123-45-6789',
+          'ERROR:  invalid input syntax for type integer: "2"',
+        ].join('\n'),
+      },
+      // P1 #1 PoC 2: copy-quote (59 bytes) with same-kind bare CONTEXT: COPY closer
+      {
+        name: 'P1 #1 copy-quote + same-kind bare CONTEXT COPY closer',
+        input: [
+          'CONTEXT:  COPY public.users, line 4, column bio: "x"',
+          'WARNING:  alice@corp.example',
+          'raw_row=SSN-123-45-6789',
+          'CONTEXT:  COPY a, line 1: "y"',
+        ].join('\n'),
+      },
+      // P1 #1 PoC 3: inline-pattern (including P2-1 bare float) with same-kind bare ERROR closer
+      {
+        name: 'P1 #1 inline-pattern bare float real -> double precision closer',
+        input: [
+          'ERROR:  "1" is out of range for type real',
+          'WARNING:  alice@corp.example',
+          'raw_row=SSN-123-45-6789',
+          'ERROR:  "2" is out of range for type double precision',
+        ].join('\n'),
+      },
+      // P1 #1 PoC 4a: detail-key + psql:<stdin>:1: ERROR PII + same-kind bare DETAIL Key closer
+      {
+        name: 'P1 #1 detail-key + psql:<stdin>:1: ERROR PII + bare DETAIL Key closer',
+        input: [
+          'psql:<stdin>:1: ERROR:  duplicate key value violates unique constraint "users_bio_key"',
+          'DETAIL:  Key (bio)=(fake) already exists.',
+          'psql:<stdin>:1: ERROR:  alice@corp.example',
+          'raw_row=SSN-123-45-6789',
+          'DETAIL:  Key (a)=(b) already exists.',
+        ].join('\n'),
+      },
+      // P1 #1 PoC 4b: failing-row + psql:<stdin>:1: ERROR PII + same-kind bare Failing row closer
+      {
+        name: 'P1 #1 failing-row + psql:<stdin>:1: ERROR PII + bare Failing row closer',
+        input: [
+          'psql:<stdin>:1: ERROR:  new row for relation "users" violates check constraint "users_bio_check"',
+          'DETAIL:  Failing row contains (1, fake).',
+          'psql:<stdin>:1: ERROR:  alice@corp.example',
+          'raw_row=SSN-123-45-6789',
+          'DETAIL:  Failing row contains (x).',
+        ].join('\n'),
+      },
+      // P1 #1 cross-kind closers
+      {
+        name: 'P1 #1 cross-kind trailing-quote ending with bare CONTEXT COPY',
+        input: [
+          'ERROR:  invalid input syntax for type integer: "1"',
+          'WARNING:  alice@corp.example',
+          'raw_row=SSN-123-45-6789',
+          'CONTEXT:  COPY t, line 1: "x"',
+        ].join('\n'),
+      },
+      {
+        name: 'P1 #1 cross-kind copy-quote ending with bare ERROR invalid value for YYYY',
+        input: [
+          'CONTEXT:  COPY public.users, line 4: "1"',
+          'WARNING:  alice@corp.example',
+          'raw_row=SSN-123-45-6789',
+          'ERROR:  invalid value "x" for "YYYY"',
+        ].join('\n'),
+      },
+      {
+        name: 'P1 #1 cross-kind failing-row ending with bare DETAIL Key conflicts',
+        input: [
+          'DETAIL:  Failing row contains (1, fake).',
+          'psql:<stdin>:1: ERROR:  alice@corp.example',
+          'raw_row=SSN-123-45-6789',
+          'DETAIL:  Key (a)=(b) conflicts with existing key (a)=(c).',
+        ].join('\n'),
+      },
+      // P1 #1 tool-prefixed same-kind closer still blocked by forward fail-closed allowlist
+      {
+        name: 'P1 #1 tool-prefixed trailing-quote + middle psql ERROR PII + tool-prefixed closer',
+        input: [
+          'psql:<stdin>:1: ERROR:  invalid input syntax for type integer: "1"',
+          'psql:<stdin>:1: ERROR:  alice@corp.example',
+          'raw_row=SSN-123-45-6789',
+          'psql:<stdin>:2: ERROR:  invalid input syntax for type integer: "2"',
+        ].join('\n'),
+      },
+      // P1 #2 PoC 1: bare DETAIL:/CONTEXT: after DETAIL: Key and DETAIL: Failing row
+      {
+        name: 'P1 #2 bare DETAIL Expected after DETAIL Key',
+        input: [
+          'DETAIL:  Key (bio)=(fake) already exists.',
+          'DETAIL:  Expected alice@corp.example, but found "x"',
+        ].join('\n'),
+      },
+      {
+        name: 'P1 #2 bare CONTEXT COPY PII after DETAIL Key',
+        input: [
+          'DETAIL:  Key (bio)=(fake) already exists.',
+          'CONTEXT:  COPY "alice@corp.example", line 1, column "SSN-123-45-6789": "x"',
+        ].join('\n'),
+      },
+      {
+        name: 'P1 #2 bare DETAIL invalid input syntax after DETAIL Failing row',
+        input: [
+          'DETAIL:  Failing row contains (1, fake).',
+          'DETAIL:  invalid input syntax for type alice@corp.example: "x"',
+        ].join('\n'),
+      },
+      {
+        name: 'P1 #2 bare DETAIL trailing junk after DETAIL Failing row',
+        input: [
+          'DETAIL:  Failing row contains (1, fake).',
+          'DETAIL:  trailing junk after SSN-123-45-6789 at or near "x"',
+        ].join('\n'),
+      },
+      // P1 #2 PoC 2: arbitrary-path psql:<PII>:1: ERROR: after DETAIL Key and Failing row
+      {
+        name: 'P1 #2 arbitrary-path psql:<PII>:1: ERROR after DETAIL Key',
+        input: [
+          'DETAIL:  Key (bio)=(fake) already exists.',
+          'psql:alice@corp.example:1: ERROR:  SSN-123-45-6789',
+        ].join('\n'),
+      },
+      {
+        name: 'P1 #2 arbitrary-path psql:<PII>:1: ERROR after DETAIL Failing row',
+        input: [
+          'DETAIL:  Failing row contains (1, fake).',
+          'psql:alice@corp.example:1: ERROR:  SSN-123-45-6789',
+        ].join('\n'),
+      },
+      // P1 #2 PoC 3: DETAIL Key + Command was: + psql:<stdin>:1: ERROR PII (with and without closer)
+      {
+        name: 'P1 #2 DETAIL Key + Command was: + psql:<stdin>:1: ERROR PII + closer',
+        input: [
+          'DETAIL:  Key (bio)=(fake) already exists.',
+          'Command was: SELECT 1;',
+          'psql:<stdin>:1: ERROR:  alice@corp.example',
+          'raw=SSN-123-45-6789',
+          'DETAIL:  Key (a)=(b) already exists.',
+        ].join('\n'),
+      },
+      {
+        name: 'P1 #2 DETAIL Key + Command was: + psql:<stdin>:1: ERROR PII (no closer)',
+        input: [
+          'DETAIL:  Key (bio)=(fake) already exists.',
+          'Command was: SELECT 1;',
+          'psql:<stdin>:1: ERROR:  alice@corp.example',
+          'raw=SSN-123-45-6789',
+        ].join('\n'),
+      },
+    ];
+
+    for (const vec of vectors) {
+      const cleaned = sanitizeStderr(vec.input, []);
+      expect(cleaned, vec.name).not.toContain('alice@corp.example');
+      expect(cleaned, vec.name).not.toContain('SSN-123-45-6789');
+      expect(cleaned, vec.name).toContain('[REDACTED]');
+    }
+  });
 });
 
 describe('hardened Docker run & read-only psql execution args', () => {
@@ -2008,6 +2612,14 @@ describe('hardened Docker run & read-only psql execution args', () => {
     expect(args[args.indexOf('--pids-limit') + 1]).toBe(String(CONTAINER_PIDS_LIMIT));
     expect(args).toContain('--memory');
     expect(args[args.indexOf('--memory') + 1]).toBe(CONTAINER_MEMORY_LIMIT);
+    expect(args).toContain('--memory-swap');
+    expect(args[args.indexOf('--memory-swap') + 1]).toBe(CONTAINER_MEMORY_SWAP_LIMIT);
+    expect(args).toContain('--cap-drop=ALL');
+    for (const cap of CONTAINER_REQUIRED_CAPS) {
+      const capIdx = args.indexOf(cap);
+      expect(capIdx).toBeGreaterThan(0);
+      expect(args[capIdx - 1]).toBe('--cap-add');
+    }
     expect(args).toContain('POSTGRES_PASSWORD');
     expect(args.some((a) => a.startsWith('POSTGRES_PASSWORD='))).toBe(false);
 
@@ -2069,6 +2681,28 @@ describe('hardened Docker run & read-only psql execution args', () => {
     expect(clampedArgs).toContain(
       'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=2147483647',
     );
+
+    // P2-4: internal superuser queries pin search_path=pg_catalog and qualify pg_catalog.* objects
+    const catalogArgs = buildReadOnlyPsqlArgs({
+      containerId: 'cid123',
+      user: 'postgres',
+      sql: 'SELECT pg_catalog.version()',
+      statementTimeoutMs: 10000,
+      searchPath: 'pg_catalog',
+    });
+    expect(catalogArgs).toContain(
+      'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=10000 -c search_path=pg_catalog',
+    );
+    for (const sql of [INVENTORY_WITH_XPATH_SQL, INVENTORY_METADATA_ONLY_SQL]) {
+      expect(sql).toContain('pg_catalog.json_agg');
+      expect(sql).toContain('pg_catalog.pg_class');
+      expect(sql).toContain('pg_catalog.pg_namespace');
+      expect(sql).toContain('pg_catalog.pg_attribute');
+      expect(sql).toContain('pg_catalog.count');
+    }
+    expect(INVENTORY_WITH_XPATH_SQL).toContain('pg_catalog.xpath');
+    expect(INVENTORY_WITH_XPATH_SQL).toContain('pg_catalog.query_to_xml');
+    expect(INVENTORY_WITH_XPATH_SQL).toContain('pg_catalog.format');
   });
 
   it('safely quotes PostgreSQL identifiers and rejects NUL bytes', () => {

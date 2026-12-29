@@ -9,8 +9,10 @@ const TOC_DAT_PREFIX = Buffer.from('toc.dat\0', 'ascii');
 const HEADER_READ_BYTES = 4096;
 export const MAX_GZIP_HEADER_BYTES = 128 * 1024;
 export const MAX_GZIP_PREFLIGHT_MEMBERS = 64;
+export const MAX_GZIP_PREFLIGHT_DEFLATE_BYTES = 64 * 1024;
 const MAX_GZIP_PEEK_OUTPUT_BYTES = 64 * 1024;
 const GZIP_PEEK_SLICE_BYTES = 512;
+const GZIP_MIN_MAGIC_INSPECT_BYTES = 262;
 const GZIP_TRAILER_BYTES = 8;
 
 export class UnsupportedBackupFormatError extends Error {
@@ -166,8 +168,9 @@ function parseGzipHeaderEnd(
 function peekGzipPayloadFromDeflate(
   deflateSlice: Buffer,
   maxOutputSlice = GZIP_PEEK_SLICE_BYTES,
+  maxInputBytes = MAX_GZIP_PREFLIGHT_DEFLATE_BYTES,
 ): Buffer | null {
-  const maxInput = Math.min(deflateSlice.length, HEADER_READ_BYTES);
+  const maxInput = Math.min(deflateSlice.length, maxInputBytes);
   if (maxInput < 1) {
     return null;
   }
@@ -226,6 +229,7 @@ type GzipMembersInspection =
 function inspectGzipMembers(buf: Buffer, allowNeedMore: boolean): GzipMembersInspection {
   let offset = 0;
   let cumulativeHeaderBytes = 0;
+  let cumulativeDeflateBytes = 0;
   let memberCount = 0;
   const decompressedChunks: Buffer[] = [];
   let decompressedLen = 0;
@@ -287,31 +291,46 @@ function inspectGzipMembers(buf: Buffer, allowNeedMore: boolean): GzipMembersIns
     }
 
     cumulativeHeaderBytes += parsedHeader.headerLen;
+    const remainingDeflateBudget = MAX_GZIP_PREFLIGHT_DEFLATE_BYTES - cumulativeDeflateBytes;
+    if (remainingDeflateBudget <= 0) {
+      return {
+        status: 'error',
+        error: new UnsupportedBackupFormatError(
+          `Unsupported or malformed gzip backup: exceeded maximum compressed preflight budget of ${MAX_GZIP_PREFLIGHT_DEFLATE_BYTES} bytes before payload magic bytes could be determined.`,
+        ),
+      };
+    }
+
     const deflateOffset = parsedHeader.deflateOffset;
     const availableDeflate = buf.length - deflateOffset;
     if (availableDeflate <= 0) {
       if (allowNeedMore) {
         return { status: 'need_more' };
       }
-      break;
+      return {
+        status: 'error',
+        error: new UnsupportedBackupFormatError(
+          'Unsupported or malformed gzip backup: truncated DEFLATE stream.',
+        ),
+      };
     }
 
+    const inspectSliceLen = Math.min(availableDeflate, remainingDeflateBudget);
+    const deflateSlice = buf.subarray(deflateOffset, deflateOffset + inspectSliceLen);
+
     let completeMember: { data: Buffer; consumed: number } | null = null;
-    let hitBufError = false;
     try {
-      const res = zlib.inflateRawSync(buf.subarray(deflateOffset), {
+      const res = zlib.inflateRawSync(deflateSlice, {
         info: true,
         maxOutputLength: MAX_GZIP_PEEK_OUTPUT_BYTES,
       }) as unknown as { buffer: Buffer; engine: zlib.InflateRaw };
       completeMember = { data: res.buffer, consumed: res.engine.bytesWritten };
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'Z_BUF_ERROR') {
-        hitBufError = true;
-      }
+    } catch {
+      // Incomplete member, corrupt stream, or output exceeded MAX_GZIP_PEEK_OUTPUT_BYTES.
     }
 
     if (completeMember !== null) {
+      cumulativeDeflateBytes += completeMember.consumed;
       if (completeMember.data.length > 0) {
         const needed = GZIP_PEEK_SLICE_BYTES - decompressedLen;
         const slice =
@@ -335,20 +354,55 @@ function inspectGzipMembers(buf: Buffer, allowNeedMore: boolean): GzipMembersIns
       continue;
     }
 
-    if (hitBufError && allowNeedMore && availableDeflate < HEADER_READ_BYTES) {
+    const needed = GZIP_PEEK_SLICE_BYTES - decompressedLen;
+    const peek = peekGzipPayloadFromDeflate(deflateSlice, needed, remainingDeflateBudget);
+    const combinedPeekLen = decompressedLen + (peek?.length ?? 0);
+
+    // Fail early if leading decompressed bytes already reveal an unsupported archive format.
+    if (peek && peek.length > 0) {
+      try {
+        assertSupportedDecompressedGzipPayload(
+          Buffer.concat([...decompressedChunks, peek], combinedPeekLen),
+        );
+      } catch (err) {
+        if (err instanceof UnsupportedBackupFormatError) {
+          return { status: 'error', error: err };
+        }
+        throw err;
+      }
+    }
+
+    if (peek && peek.length > 0 && combinedPeekLen >= GZIP_MIN_MAGIC_INSPECT_BYTES) {
+      decompressedChunks.push(peek);
+      decompressedLen = combinedPeekLen;
+      break;
+    }
+
+    if (allowNeedMore && availableDeflate < remainingDeflateBudget) {
       return { status: 'need_more' };
     }
 
-    const needed = GZIP_PEEK_SLICE_BYTES - decompressedLen;
-    const peek = peekGzipPayloadFromDeflate(
-      buf.subarray(deflateOffset, deflateOffset + HEADER_READ_BYTES),
-      needed,
-    );
+    if (availableDeflate >= remainingDeflateBudget) {
+      return {
+        status: 'error',
+        error: new UnsupportedBackupFormatError(
+          `Unsupported or malformed gzip backup: unable to determine payload format within bounded compressed preflight budget of ${MAX_GZIP_PREFLIGHT_DEFLATE_BYTES} bytes.`,
+        ),
+      };
+    }
+
     if (peek && peek.length > 0) {
       decompressedChunks.push(peek);
-      decompressedLen += peek.length;
+      decompressedLen = combinedPeekLen;
+      break;
     }
-    break;
+
+    return {
+      status: 'error',
+      error: new UnsupportedBackupFormatError(
+        'Unsupported or malformed gzip backup: unable to decompress leading payload magic bytes.',
+      ),
+    };
   }
 
   return { status: 'ok', payload: Buffer.concat(decompressedChunks, decompressedLen) };
@@ -435,9 +489,9 @@ export async function detectBackupFormatFromHandle(
       return 'plain-gz';
     }
 
-    // Header or multi-member stream spans past the initial read; read bounded additional
-    // chunks up to MAX_GZIP_HEADER_BYTES + 16 KiB total.
-    const maxTotalBytes = MAX_GZIP_HEADER_BYTES + 16 * 1024;
+    // Header, empty-block padding, or multi-member stream spans past the initial read;
+    // read bounded additional chunks up to MAX_GZIP_HEADER_BYTES + MAX_GZIP_PREFLIGHT_DEFLATE_BYTES + 16 KiB.
+    const maxTotalBytes = MAX_GZIP_HEADER_BYTES + MAX_GZIP_PREFLIGHT_DEFLATE_BYTES + 16 * 1024;
     const chunks: Buffer[] = [initial];
     let totalRead = initialRead;
     while (totalRead < maxTotalBytes) {

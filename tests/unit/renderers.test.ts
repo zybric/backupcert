@@ -70,6 +70,8 @@ describe('report renderers', () => {
     expect(md).toContain('SOC 2 Availability Criterion A1.3');
     expect(md).toContain('ISO27001-8.13');
     expect(md).toContain('DORA-Art12');
+    expect(md).toContain('EU DORA Article 12\\(1\\)–\\(3\\)');
+    expect(md).toContain('Art. 12\\(4\\)');
     expect(md).toContain('PASS (Within Target)');
     expect(md).toContain('Only `backupcert-report.json` is cryptographically signed with Ed25519');
     expect(md).toContain('backupcert verify-sig backupcert-report.json --pubkey backupcert.pub');

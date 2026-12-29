@@ -199,7 +199,7 @@ BackupCert evidence bundles map directly to recurring restore-testing controls:
 | --- | --- | --- |
 | `SOC2-A1.3` | SOC 2 Availability Criterion A1.3 | Proves backups are restorable in an isolated environment, captures exact RTO vs. target, and produces signed recovery drill evidence |
 | `ISO27001-8.13` | ISO/IEC 27001:2022 Annex A 8.13 | Automates periodic restore testing with cryptographic integrity digests (SHA-256) and structural table/row verification |
-| `DORA-Art12` | EU DORA Article 12 | Documents repeatable ICT backup restoration drills, measured recovery time (`timing.rtoMs`), and tamper-evident audit trails |
+| `DORA-Art12` | EU DORA Article 12(1)–(3) | Documents repeatable ICT backup restoration and recovery testing drills, measured recovery time (`timing.rtoMs`), and tamper-evident audit trails (distinct from Article 12(4) physical and geographical backup separation) |
 
 ---
 
@@ -266,7 +266,7 @@ Note that only `backupcert-report.json` is cryptographically signed; `backupcert
 
 ## Security Model
 
-- **Zero Egress & Container Hardening:** BackupCert has zero runtime npm dependencies and makes zero outbound network requests. Restored PostgreSQL containers run with `--network none`, `--security-opt=no-new-privileges:true`, `--pids-limit 256`, non-root `docker exec -u postgres`, and environment-inherited database passwords (never exposed in process `argv`).
+- **Zero Egress & Container Hardening:** BackupCert has zero runtime npm dependencies and makes zero outbound network requests. Restored PostgreSQL containers run with `--network none`, `--security-opt=no-new-privileges:true`, `--cap-drop=ALL` (with only minimal entrypoint capabilities `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID`), `--pids-limit 256`, `--memory 1g --memory-swap 1g`, non-root `docker exec -u postgres`, and environment-inherited database passwords (never exposed in process `argv`).
 - **TOCTOU-Free Backup Hashing:** BackupCert opens the backup file once and computes the SHA-256 digest directly over the exact byte stream restored into the isolated container.
 - **No Raw Data Exposure:** Reports contain only structural metadata (schema names, table names, column counts, exact row counts), assertion pass/fail + scalar results, timing metrics, file SHA-256 digests, and cryptographic signatures. Raw table rows are never written to reports, and PostgreSQL diagnostic stderr lines (`DETAIL`, `CONTEXT`, `LINE`, `STATEMENT`, `Command was`, and quoted error value literals) are redacted fail-closed before inclusion in error summaries.
 - **No Shell Interpolation:** All Docker and PostgreSQL invocations use `execFile` / `spawn` with explicit argument arrays (`shell: false`). Row assertion identifiers are validated against strict PostgreSQL identifier regexes.

@@ -170,6 +170,7 @@ const SCALAR_ANSI_OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d\r\n]*(?:\x07|\x1b\
 const SCALAR_ANSI_STR_CTRL_RE =
   /(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x90\x98\x9c\x9e\x9f\r\n]*(?:\x1b\\|\x9c)?/g;
 const SCALAR_ANSI_CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
+const SCALAR_ANSI_NF_ESC_RE = /\x1b[ -/]+[0-~]/g;
 const SCALAR_ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
 const SCALAR_CTRL_AND_BIDI_RE =
   /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
@@ -200,6 +201,7 @@ export function sanitizeScalarValue(rawValue: string): string {
       .replace(SCALAR_ANSI_OSC_RE, '')
       .replace(SCALAR_ANSI_STR_CTRL_RE, '')
       .replace(SCALAR_ANSI_CSI_RE, '')
+      .replace(SCALAR_ANSI_NF_ESC_RE, '')
       .replace(SCALAR_ANSI_ESC_RE, '')
       .replace(SCALAR_CTRL_AND_BIDI_RE, ''),
   );
