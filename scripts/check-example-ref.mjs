@@ -15,7 +15,28 @@ export const RUNTIME_PATHS = [
 ];
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/;
+const ZERO_SHA = '0'.repeat(40);
+const UNSAFE_GIT_REF_RE = /[\s\x00-\x1f\x7f]/;
 const BACKUPCERT_REF_LINE_RE = /^\s*BACKUPCERT_REF\s*:\s*(.*)$/;
+
+function firstNonEmpty(...values) {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim().length > 0) {
+      return val.trim();
+    }
+  }
+  return null;
+}
+
+function validateSafeGitRef(ref, label) {
+  if (typeof ref !== 'string' || ref.length === 0) {
+    return `${label} must not be empty`;
+  }
+  if (ref.startsWith('-') || UNSAFE_GIT_REF_RE.test(ref)) {
+    return `Invalid ${label} "${ref}": git ref must not start with "-" or contain whitespace/control characters`;
+  }
+  return null;
+}
 
 /**
  * Extracts the BACKUPCERT_REF value from a GitHub Actions workflow YAML string.
@@ -109,34 +130,20 @@ function runGit(cwd, args) {
   }
 }
 
-function resolveTargetRef(repoDir, explicitBaseRef, githubBaseRef) {
-  if (explicitBaseRef && explicitBaseRef.trim().length > 0) {
-    const ref = explicitBaseRef.trim();
-    const check = runGit(repoDir, ['rev-parse', '--verify', `${ref}^{commit}`]);
-    if (!check.ok) {
-      return {
-        targetRef: null,
-        error: `Configured --base ref "${ref}" could not be resolved as a git commit (ensure fetch-depth: 0 is configured)`,
-      };
+function resolveBranchCandidates(repoDir, candidates, errorLabel) {
+  for (const candidate of candidates) {
+    const check = runGit(repoDir, ['rev-parse', '--verify', `${candidate}^{commit}`]);
+    if (check.ok) {
+      return { targetRef: candidate, error: null };
     }
-    return { targetRef: ref, error: null };
   }
+  return {
+    targetRef: null,
+    error: `${errorLabel} could not be resolved as ${candidates.join(' or ')} (ensure actions/checkout uses fetch-depth: 0)`,
+  };
+}
 
-  if (githubBaseRef && githubBaseRef.trim().length > 0) {
-    const baseName = githubBaseRef.trim();
-    const candidates = [`origin/${baseName}`, baseName];
-    for (const candidate of candidates) {
-      const check = runGit(repoDir, ['rev-parse', '--verify', `${candidate}^{commit}`]);
-      if (check.ok) {
-        return { targetRef: candidate, error: null };
-      }
-    }
-    return {
-      targetRef: null,
-      error: `GITHUB_BASE_REF "${baseName}" could not be resolved as origin/${baseName} or ${baseName} (ensure actions/checkout uses fetch-depth: 0)`,
-    };
-  }
-
+function resolveHead(repoDir) {
   const headCheck = runGit(repoDir, ['rev-parse', '--verify', 'HEAD^{commit}']);
   if (!headCheck.ok) {
     return { targetRef: null, error: 'Failed to resolve HEAD commit in git repository' };
@@ -145,9 +152,86 @@ function resolveTargetRef(repoDir, explicitBaseRef, githubBaseRef) {
 }
 
 /**
- * Verifies that BACKUPCERT_REF in the example workflow is a full 40-char commit SHA,
- * exists as an ancestor of HEAD, and is equal to or a descendant of the latest commit
- * touching shippable runtime files on the target ref (HEAD on push/local, or base ref on PRs).
+ * Resolves the baseline git ref used to locate the latest runtime commit:
+ * 1. Explicit `--base <ref>` (highest precedence).
+ * 2. `pull_request` (or `GITHUB_BASE_REF` set) -> `origin/${GITHUB_BASE_REF || 'main'}`.
+ * 3. `push` to branch `main` -> valid non-zero `BEFORE_SHA`, or `HEAD` if empty/all-zeros.
+ * 4. `push` to non-`main` branch (e.g. `feat/**`) -> `origin/main`.
+ * 5. `push` to tag (e.g. `v*`) or local invocation -> `HEAD`.
+ */
+export function resolveTargetRef(repoDir, options = {}) {
+  const explicitBaseRef = firstNonEmpty(options.baseRef);
+  if (explicitBaseRef) {
+    const unsafeErr = validateSafeGitRef(explicitBaseRef, '--base ref');
+    if (unsafeErr) {
+      return { targetRef: null, error: unsafeErr };
+    }
+    const check = runGit(repoDir, ['rev-parse', '--verify', `${explicitBaseRef}^{commit}`]);
+    if (!check.ok) {
+      return {
+        targetRef: null,
+        error: `Configured --base ref "${explicitBaseRef}" could not be resolved as a git commit (ensure fetch-depth: 0 is configured)`,
+      };
+    }
+    return { targetRef: explicitBaseRef, error: null };
+  }
+
+  const eventName = firstNonEmpty(options.eventName);
+  const githubBaseRef = firstNonEmpty(options.githubBaseRef);
+
+  if (eventName === 'pull_request' || githubBaseRef) {
+    const baseName = githubBaseRef ?? 'main';
+    const unsafeErr = validateSafeGitRef(baseName, 'GITHUB_BASE_REF');
+    if (unsafeErr) {
+      return { targetRef: null, error: unsafeErr };
+    }
+    return resolveBranchCandidates(
+      repoDir,
+      [`origin/${baseName}`, baseName],
+      `Pull request base ref "${baseName}"`,
+    );
+  }
+
+  const refType = firstNonEmpty(options.refType);
+  const refName = firstNonEmpty(options.refName);
+  const beforeSha = firstNonEmpty(options.beforeSha);
+
+  if (eventName === 'push' && refType === 'branch') {
+    if (refName === 'main') {
+      if (beforeSha && beforeSha !== ZERO_SHA) {
+        if (!FULL_SHA_RE.test(beforeSha)) {
+          return {
+            targetRef: null,
+            error: `Invalid BEFORE_SHA "${beforeSha}": must be a full 40-character lowercase hex commit SHA`,
+          };
+        }
+        const beforeType = runGit(repoDir, ['cat-file', '-t', beforeSha]);
+        if (!beforeType.ok || beforeType.stdout !== 'commit') {
+          return {
+            targetRef: null,
+            error: `BEFORE_SHA "${beforeSha}" does not resolve to a git commit (ensure actions/checkout uses fetch-depth: 0)`,
+          };
+        }
+        return { targetRef: beforeSha, error: null };
+      }
+      return resolveHead(repoDir);
+    }
+
+    return resolveBranchCandidates(
+      repoDir,
+      ['origin/main', 'main'],
+      `Branch push baseline for "${refName ?? 'unknown'}"`,
+    );
+  }
+
+  return resolveHead(repoDir);
+}
+
+/**
+ * Verifies that BACKUPCERT_REF in the example workflow is a full 40-char commit SHA
+ * referencing a real commit object (not an annotated tag), is an ancestor of HEAD, and is
+ * equal to or a descendant of the latest commit touching shippable runtime files on the
+ * resolved target ref.
  */
 export function checkExampleRef(options = {}) {
   const repoDir = path.resolve(options.repoDir ?? process.cwd());
@@ -190,8 +274,8 @@ export function checkExampleRef(options = {}) {
     };
   }
 
-  const commitExists = runGit(repoDir, ['cat-file', '-e', `${pinnedRef}^{commit}`]);
-  if (!commitExists.ok) {
+  const objectType = runGit(repoDir, ['cat-file', '-t', pinnedRef]);
+  if (!objectType.ok) {
     return {
       ok: false,
       pinnedRef,
@@ -199,6 +283,17 @@ export function checkExampleRef(options = {}) {
       latestRuntimeSha: null,
       errors: [
         `Pinned BACKUPCERT_REF commit ${pinnedRef} does not exist in git history (ensure fetch-depth: 0 is set and the commit SHA is valid)`,
+      ],
+    };
+  }
+  if (objectType.stdout !== 'commit') {
+    return {
+      ok: false,
+      pinnedRef,
+      targetRef: null,
+      latestRuntimeSha: null,
+      errors: [
+        `Pinned BACKUPCERT_REF ${pinnedRef} resolves to a git "${objectType.stdout}" object, not a commit (annotated tag object SHAs are forbidden; pin the underlying commit SHA instead)`,
       ],
     };
   }
@@ -214,7 +309,14 @@ export function checkExampleRef(options = {}) {
     };
   }
 
-  const resolvedTarget = resolveTargetRef(repoDir, options.baseRef, options.githubBaseRef);
+  const resolvedTarget = resolveTargetRef(repoDir, {
+    baseRef: options.baseRef,
+    githubBaseRef: options.githubBaseRef,
+    eventName: options.eventName,
+    refType: options.refType,
+    refName: options.refName,
+    beforeSha: options.beforeSha,
+  });
   if (!resolvedTarget.targetRef) {
     return {
       ok: false,
@@ -283,11 +385,20 @@ function parseCliFlags(argv) {
       if (!val || val.trim().length === 0) {
         throw new Error('Flag --base requires a non-empty git ref');
       }
-      baseRef = val.trim();
+      const trimmed = val.trim();
+      const unsafeErr = validateSafeGitRef(trimmed, '--base ref');
+      if (unsafeErr) {
+        throw new Error(unsafeErr);
+      }
+      baseRef = trimmed;
     } else if (arg.startsWith('--base=')) {
       const val = arg.slice('--base='.length).trim();
       if (val.length === 0) {
         throw new Error('Flag --base requires a non-empty git ref');
+      }
+      const unsafeErr = validateSafeGitRef(val, '--base ref');
+      if (unsafeErr) {
+        throw new Error(unsafeErr);
       }
       baseRef = val;
     } else if (arg === '--file') {
@@ -328,7 +439,11 @@ if (isDirectInvocation()) {
       repoDir: process.cwd(),
       exampleRelPath,
       baseRef,
-      githubBaseRef: process.env.GITHUB_BASE_REF ?? null,
+      githubBaseRef: firstNonEmpty(process.env.GITHUB_BASE_REF),
+      eventName: firstNonEmpty(process.env.EVENT_NAME, process.env.GITHUB_EVENT_NAME),
+      refType: firstNonEmpty(process.env.REF_TYPE, process.env.GITHUB_REF_TYPE),
+      refName: firstNonEmpty(process.env.REF_NAME, process.env.GITHUB_REF_NAME),
+      beforeSha: firstNonEmpty(process.env.BEFORE_SHA),
     });
     if (!result.ok) {
       for (const err of result.errors) {
