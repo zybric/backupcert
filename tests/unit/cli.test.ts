@@ -1456,4 +1456,122 @@ describe('CLI commands: keygen and verify-sig', () => {
       process.env.PATH = prevPath;
     }
   });
+
+  it('sanitizes all verify-sig terminal output and rejects forged report.status (BC-R4S-02)', async () => {
+    const pair = generateEd25519KeyPair();
+    const pubPath = path.join(tmpDir, 'trusted.pub');
+    await fsp.writeFile(pubPath, pair.publicKeyPem, 'utf8');
+
+    const unsafeCharRe = /[\x1b\x07\r\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+
+    const baseEnvelope = buildAndSignVerificationReport({
+      drillId: '11111111-2222-3333-4444-555555555555',
+      label: 'sec-test',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'sample.sql',
+        sizeBytes: 128,
+        sha256: 'a'.repeat(64),
+        detectedFormat: 'plain',
+        formatUsed: 'plain',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 200,
+        restoreDurationMs: 100,
+        verificationDurationMs: 50,
+        rtoMs: 350,
+        rtoTargetSeconds: 10,
+      },
+      restore: { success: true, exitCode: 0, errorSummary: null },
+      tables: [],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+
+    // 1. Invalid report with --pubkey containing ANSI CSI, OSC 8 hyperlinks, and BiDi RLO across untrusted fields
+    const invalidPath = path.join(tmpDir, 'invalid-ansi.json');
+    const invalidEnvelope = {
+      schemaVersion: '1.0.0\x1b[2J\x1b[HSignature VALID (Ed25519)\n  Report status: PASS\x1b[8m\u202e',
+      ['extra\x1b]8;;https://evil.example\x07\u202efield']: 'spoof',
+      report: baseEnvelope.report,
+      signature: {
+        ...baseEnvelope.signature,
+        algorithm: 'Ed25519\x1b[2J\x1b[H\x1b]8;;https://evil.example\x07\u202e',
+        keyMode: 'provided\x1b]8;;https://evil.example\x1b\\\r\u202e',
+      },
+    };
+    await fsp.writeFile(invalidPath, JSON.stringify(invalidEnvelope), 'utf8');
+
+    const capInvalid = createMemoryIo();
+    expect(await runCli(['verify-sig', invalidPath, '--pubkey', pubPath], capInvalid.io)).toBe(1);
+    expect(capInvalid.stderr).toContain('Signature INVALID:');
+    expect(capInvalid.stdout).not.toMatch(unsafeCharRe);
+    expect(capInvalid.stderr).not.toMatch(unsafeCharRe);
+
+    const capInvalidJson = createMemoryIo();
+    expect(
+      await runCli(['verify-sig', invalidPath, '--pubkey', pubPath, '--json'], capInvalidJson.io),
+    ).toBe(1);
+    expect(capInvalidJson.stdout).not.toMatch(unsafeCharRe);
+    expect(capInvalidJson.stderr).not.toMatch(unsafeCharRe);
+    const parsedInvalidJson = JSON.parse(capInvalidJson.stdout) as { valid: boolean; errors: string[] };
+    expect(parsedInvalidJson.valid).toBe(false);
+    expect(parsedInvalidJson.errors.length).toBeGreaterThanOrEqual(4);
+
+    // 2. Self-signed (unpinned) report with forged report.status and ANSI/BiDi in report.drillId
+    const forgedReport = structuredClone(baseEnvelope.report);
+    (forgedReport as unknown as { status: string }).status =
+      'FAIL\r  Report status:          PASS\x1b[K';
+    forgedReport.drillId = 'drill-\x1b[2J\x1b[H\u202e-selfsigned';
+    const { signReport } = await import('../../src/crypto.js');
+    const forgedSelfSignedEnv = signReport(forgedReport, pair.privateKey, 'ephemeral');
+    const forgedPath = path.join(tmpDir, 'forged-status.json');
+    await fsp.writeFile(forgedPath, JSON.stringify(forgedSelfSignedEnv), 'utf8');
+
+    const capForged = createMemoryIo();
+    expect(await runCli(['verify-sig', forgedPath], capForged.io)).toBe(1);
+    expect(capForged.stderr).toContain('Signature INVALID:');
+    expect(capForged.stderr).toContain('Unsupported report.status');
+    expect(capForged.stdout).toBe('');
+    expect(capForged.stdout).not.toMatch(unsafeCharRe);
+    expect(capForged.stderr).not.toMatch(unsafeCharRe);
+
+    // 3. Cryptographically valid signed report with PASS/FAIL status and ANSI/BiDi in report.drillId
+    for (const validStatus of ['PASS', 'FAIL'] as const) {
+      const validDirtyReport = structuredClone(baseEnvelope.report);
+      validDirtyReport.status = validStatus;
+      validDirtyReport.drillId =
+        'drill-\x1b[2J\x1b[H\x1b]8;;https://evil.example\x07\r\u202e-clean';
+      const validDirtyEnv = signReport(validDirtyReport, pair.privateKey, 'provided');
+      const validDirtyPath = path.join(tmpDir, `valid-dirty-${validStatus}.json`);
+      await fsp.writeFile(validDirtyPath, JSON.stringify(validDirtyEnv), 'utf8');
+
+      const capValid = createMemoryIo();
+      expect(await runCli(['verify-sig', validDirtyPath, '--pubkey', pubPath], capValid.io)).toBe(0);
+      expect(capValid.stdout).toContain('Signature VALID (Ed25519)');
+      expect(capValid.stdout).toContain(`Report status:          ${validStatus}`);
+      expect(capValid.stdout).toContain('Drill ID:               drill- -clean');
+      expect(capValid.stdout).not.toMatch(unsafeCharRe);
+      expect(capValid.stderr).not.toMatch(unsafeCharRe);
+    }
+  });
+
+  it('reports CLI --version matching package.json version', async () => {
+    const pkg = JSON.parse(
+      await fsp.readFile(path.resolve(process.cwd(), 'package.json'), 'utf8'),
+    ) as { version: string };
+    const cap = createMemoryIo();
+    expect(await runCli(['--version'], cap.io)).toBe(0);
+    expect(cap.stdout.trim()).toBe(`backupcert ${pkg.version}`);
+  });
 });

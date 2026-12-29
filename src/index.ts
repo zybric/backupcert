@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './sanitize.js';
 export * from './crypto.js';
 export * from './format.js';
 export * from './assertions.js';

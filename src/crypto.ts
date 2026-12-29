@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import { stripUnsafeControlAndBidi } from './sanitize.js';
 import {
   BackupCertReport,
   SCHEMA_VERSION,
@@ -20,7 +21,7 @@ export class DuplicateJsonKeyError extends ReportFormatError {
   readonly key: string;
 
   constructor(key: string) {
-    super(`Duplicate JSON object key detected: ${JSON.stringify(key)}`);
+    super(`Duplicate JSON object key detected: ${JSON.stringify(stripUnsafeControlAndBidi(key))}`);
     this.name = 'DuplicateJsonKeyError';
     this.key = key;
   }
@@ -578,31 +579,49 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
   if (usedPinnedKey && (typeof pinnedPublicKeyPem !== 'string' || pinnedPublicKeyPem.trim().length === 0)) {
     throw new KeyError('Pinned --pubkey must be a non-empty Ed25519 SPKI PUBLIC KEY PEM');
   }
-  const drillId = typeof report.drillId === 'string' ? report.drillId : null;
-  const status = typeof report.status === 'string' ? report.status : null;
+  const drillId =
+    typeof report.drillId === 'string' ? stripUnsafeControlAndBidi(report.drillId) : null;
+  const rawStatus = report.status;
+  const status = rawStatus === 'PASS' || rawStatus === 'FAIL' ? rawStatus : null;
 
   if (schemaVersion !== SCHEMA_VERSION) {
-    errors.push(`Unsupported schemaVersion "${schemaVersion}" (expected "${SCHEMA_VERSION}")`);
+    errors.push(
+      `Unsupported schemaVersion "${stripUnsafeControlAndBidi(schemaVersion)}" (expected "${SCHEMA_VERSION}")`,
+    );
   }
 
   for (const key of Object.keys(envelope)) {
     if (!ALLOWED_ENVELOPE_KEYS.has(key)) {
-      errors.push(`Unexpected property "${key}" in report envelope`);
+      errors.push(`Unexpected property "${stripUnsafeControlAndBidi(key)}" in report envelope`);
     }
   }
 
   for (const key of Object.keys(signature)) {
     if (!ALLOWED_SIGNATURE_KEYS.has(key)) {
-      errors.push(`Unexpected property "${key}" in signature block`);
+      errors.push(`Unexpected property "${stripUnsafeControlAndBidi(key)}" in signature block`);
     }
   }
 
+  if (status === null) {
+    const renderedStatus =
+      typeof rawStatus === 'string'
+        ? `"${stripUnsafeControlAndBidi(rawStatus)}"`
+        : rawStatus === null
+          ? 'null'
+          : typeof rawStatus;
+    errors.push(`Unsupported report.status ${renderedStatus} (expected "PASS" or "FAIL")`);
+  }
+
   if (sigAlg !== 'Ed25519') {
-    errors.push(`Unsupported signature algorithm "${sigAlg}" (expected "Ed25519")`);
+    errors.push(
+      `Unsupported signature algorithm "${stripUnsafeControlAndBidi(sigAlg)}" (expected "Ed25519")`,
+    );
   }
 
   if (sigKeyMode !== 'provided' && sigKeyMode !== 'ephemeral') {
-    errors.push(`Unsupported signature keyMode "${sigKeyMode}" (expected "provided" or "ephemeral")`);
+    errors.push(
+      `Unsupported signature keyMode "${stripUnsafeControlAndBidi(sigKeyMode)}" (expected "provided" or "ephemeral")`,
+    );
   }
 
   let embeddedKey: crypto.KeyObject | null = null;
@@ -614,7 +633,7 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
       errors.push('Embedded publicKeyFingerprintSha256 does not match embedded publicKeyPem');
     }
   } catch (err) {
-    errors.push(`Invalid embedded publicKeyPem: ${(err as Error).message}`);
+    errors.push(`Invalid embedded publicKeyPem: ${stripUnsafeControlAndBidi((err as Error).message)}`);
   }
 
   // Verify embedded report.signing consistency.
@@ -656,7 +675,7 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
       errors.push('Payload SHA-256 mismatch: report content has been modified');
     }
   } catch (err) {
-    errors.push(`Failed to canonicalize report: ${(err as Error).message}`);
+    errors.push(`Failed to canonicalize report: ${stripUnsafeControlAndBidi((err as Error).message)}`);
   }
 
   const sigBytes = STRICT_CANONICAL_BASE64_RE.test(sigValueBase64)
@@ -683,8 +702,8 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
     warning,
     errors,
     payloadSha256: computedPayloadSha256,
-    publicKeyFingerprintSha256: embeddedFingerprint ?? sigFingerprint,
-    keyMode: sigKeyMode,
+    publicKeyFingerprintSha256: embeddedFingerprint ?? stripUnsafeControlAndBidi(sigFingerprint),
+    keyMode: stripUnsafeControlAndBidi(sigKeyMode),
     status,
     drillId,
   };

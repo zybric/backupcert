@@ -3467,4 +3467,44 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
       'psql:<stdin>:5: ERROR:  "[REDACTED]" is not a valid hexadecimal digit',
     );
   });
+
+  it('redacts ANSI/OSC/BiDi-split secrets and URL credentials in post-strip second pass (BC-R4S-P2-01)', () => {
+    const secret = 'ephemeral_super_secret_9876';
+    const vectors = [
+      // Secret split by ANSI CSI SGR color codes
+      `ERROR: auth failed for token ephe\x1b[31mmeral_super_\x1b[0msecret_9876`,
+      // Secret split by OSC hyperlink / window title and BiDi controls
+      `ERROR: auth failed for ephe\x1b]0;title\x07meral_super\u202e_secret\x00_9876`,
+      // URL credential split across scheme and password by ANSI escapes
+      `ERROR: connection failed to pos\x1b[31mtgres://dbadmin:s\x1b[0mecretPass123@db.internal:5432/prod`,
+      // postgresql:// URI split by OSC 8 and BiDi
+      `ERROR: could not connect to post\x1b]8;;https://evil.example\x07gresql://alice\u202e:hunter2\x1b[0m@10.0.0.5/app`,
+      // Plain unsplit postgres:// URL credentials
+      `ERROR: connection refused for postgres://service_user:TopSecretPw!@prod-db.local/main`,
+    ];
+
+    for (const vec of vectors) {
+      const cleaned = sanitizeStderr(vec, [secret]);
+      expect(cleaned).not.toContain(secret);
+      expect(cleaned).not.toContain('dbadmin');
+      expect(cleaned).not.toContain('secretPass123');
+      expect(cleaned).not.toContain('hunter2');
+      expect(cleaned).not.toContain('service_user');
+      expect(cleaned).not.toContain('TopSecretPw!');
+      expect(cleaned).not.toContain('\x1b');
+      expect(cleaned).not.toContain('\x07');
+      expect(cleaned).not.toContain('\u202e');
+      expect(cleaned).toContain('[REDACTED]');
+    }
+
+    // Preserves URI scheme and host structure after credential redaction
+    expect(
+      sanitizeStderr('ERROR: failed pos\x1b[31mtgres://user:secret@host/db', []),
+    ).toBe('ERROR: failed postgres://[REDACTED]@host/db');
+
+    // Linear O(N) performance on adversarial non-matching URI-like input
+    const startMs = performance.now();
+    sanitizeStderr(`ERROR: postgres://${'a:'.repeat(25000)}no_at_sign`, [secret]);
+    expect(performance.now() - startMs).toBeLessThan(50);
+  });
 });

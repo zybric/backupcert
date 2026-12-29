@@ -1,5 +1,7 @@
-import { stripUnsafeControlAndBidi } from './assertions.js';
+import { stripUnsafeControlAndBidi } from './sanitize.js';
 import { SignedReportEnvelope } from './types.js';
+
+export { stripUnsafeControlAndBidi };
 
 const FRAMEWORK_DESCRIPTIONS = new Map<string, string>([
   ['SOC2-A1.3', 'SOC 2 Availability Criterion A1.3 — Recovery plan testing and restore verification'],
@@ -12,7 +14,10 @@ const FRAMEWORK_DESCRIPTIONS = new Map<string, string>([
     'DORA-Art12',
     'EU DORA Article 12(1)–(3) — ICT backup restoration and recovery procedure testing evidence (distinct from Art. 12(4) physical/geographical separation)',
   ],
-  ['HIPAA-164.308', 'HIPAA Security Rule 164.308(a)(7) — Contingency plan data backup & testing'],
+  [
+    'HIPAA-164.308',
+    'HIPAA Security Rule 45 CFR § 164.308(a)(7)(ii)(D) — Contingency plan testing and revision procedures',
+  ],
   ['PCI-DSS-12.10', 'PCI DSS 12.10 — Incident response and periodic recovery verification'],
 ]);
 

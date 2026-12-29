@@ -25,6 +25,7 @@ import {
 } from './crypto.js';
 import { DockerUnavailableError } from './docker.js';
 import { UnsupportedBackupFormatError } from './format.js';
+import { stripUnsafeControlAndBidi } from './sanitize.js';
 import { TOOL_NAME, TOOL_VERSION, VerifySigResult } from './types.js';
 import { assertSafeOutputDirectory, runVerifyWorkflow } from './verify.js';
 
@@ -89,17 +90,19 @@ function emitPreflightError(
   errorType: string,
   jsonMode: boolean,
 ): number {
+  const safeMessage = stripUnsafeControlAndBidi(message);
+  const safeErrorType = stripUnsafeControlAndBidi(errorType);
   if (jsonMode) {
     io.stdout(
       JSON.stringify({
         status: 'ERROR',
-        error: message,
-        errorType,
+        error: safeMessage,
+        errorType: safeErrorType,
         exitCode: 2,
       }),
     );
   }
-  io.stderr(`Error: ${message}`);
+  io.stderr(`Error: ${safeMessage}`);
   return 2;
 }
 
@@ -212,11 +215,12 @@ async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<nu
     parsed = parseJsonNoDuplicateKeys(rawJson);
   } catch (err) {
     if (err instanceof DuplicateJsonKeyError) {
+      const safeErrMessage = stripUnsafeControlAndBidi(err.message);
       const invalidResult: VerifySigResult = {
         valid: false,
         usedPinnedKey: options.pubkeyPath !== null,
         warning: null,
-        errors: [err.message],
+        errors: [safeErrMessage],
         payloadSha256: null,
         publicKeyFingerprintSha256: null,
         keyMode: null,
@@ -227,7 +231,7 @@ async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<nu
         io.stdout(JSON.stringify(invalidResult));
       } else {
         io.stderr('Signature INVALID:');
-        io.stderr(`  - ${err.message}`);
+        io.stderr(`  - ${safeErrMessage}`);
       }
       return 1;
     }
@@ -253,21 +257,33 @@ async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<nu
   }
 
   if (result.valid) {
+    const safeDrillId =
+      result.drillId !== null ? stripUnsafeControlAndBidi(result.drillId) : 'unknown';
+    const safeStatus =
+      result.status !== null ? stripUnsafeControlAndBidi(result.status) : 'unknown';
+    const safeKeyMode =
+      result.keyMode !== null ? stripUnsafeControlAndBidi(result.keyMode) : 'unknown';
+    const safeFingerprint =
+      result.publicKeyFingerprintSha256 !== null
+        ? stripUnsafeControlAndBidi(result.publicKeyFingerprintSha256)
+        : 'unknown';
+    const safePayloadSha =
+      result.payloadSha256 !== null ? stripUnsafeControlAndBidi(result.payloadSha256) : 'unknown';
     io.stdout(`Signature VALID (Ed25519)`);
-    io.stdout(`  Drill ID:               ${result.drillId ?? 'unknown'}`);
-    io.stdout(`  Report status:          ${result.status ?? 'unknown'}`);
-    io.stdout(`  Key mode:               ${result.keyMode ?? 'unknown'}`);
-    io.stdout(`  Public key fingerprint: ${result.publicKeyFingerprintSha256 ?? 'unknown'}`);
-    io.stdout(`  Payload SHA-256:        ${result.payloadSha256 ?? 'unknown'}`);
+    io.stdout(`  Drill ID:               ${safeDrillId}`);
+    io.stdout(`  Report status:          ${safeStatus}`);
+    io.stdout(`  Key mode:               ${safeKeyMode}`);
+    io.stdout(`  Public key fingerprint: ${safeFingerprint}`);
+    io.stdout(`  Payload SHA-256:        ${safePayloadSha}`);
     if (result.warning) {
-      io.stderr(`Warning: ${result.warning}`);
+      io.stderr(`Warning: ${stripUnsafeControlAndBidi(result.warning)}`);
     }
     return 0;
   }
 
   io.stderr(`Signature INVALID:`);
   for (const err of result.errors) {
-    io.stderr(`  - ${err}`);
+    io.stderr(`  - ${stripUnsafeControlAndBidi(err)}`);
   }
   return 1;
 }

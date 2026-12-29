@@ -6,8 +6,9 @@ import { performance } from 'node:perf_hooks';
 import { Readable, Transform } from 'node:stream';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { evaluateSqlStdout, sanitizeScalarValue, stripUnsafeControlAndBidi } from './assertions.js';
+import { evaluateSqlStdout, sanitizeScalarValue } from './assertions.js';
 import { assertSupportedDecompressedGzipPayload } from './format.js';
+import { stripUnsafeControlAndBidi } from './sanitize.js';
 import {
   AssertionResult,
   BackupFormat,
@@ -114,17 +115,23 @@ const MAX_HEADER_SCAN_CHARS = 512;
 const MAX_BODY_PREFIX_CHARS = 384;
 const MAX_DETAIL_SUFFIX_TAIL_CHARS = 384;
 
-// Linear regexes for stripping OSC (terminated or unterminated), DCS/SOS/PM/APC control strings,
-// 7-bit/8-bit CSI, ECMA-48 nF ESC sequences, 2-byte ESC, and non-whitespace C0/C1 control characters
-// before diagnostic parsing (all character classes are pairwise disjoint -> strictly O(N)).
-const ANSI_OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d\r\n]*(?:\x07|\x1b\\|\x9c)?/g;
-const ANSI_STR_CTRL_RE =
-  /(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x90\x98\x9c\x9e\x9f\r\n]*(?:\x1b\\|\x9c)?/g;
-const ANSI_CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
-const ANSI_NF_ESC_RE = /\x1b[ -/]+[0-~]/g;
-const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
-const CTRL_CHARS_RE =
-  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+// Linear O(N) regex for redacting credentials embedded in URI userinfo (e.g. postgres://user:pass@host/db).
+// Character classes exclude whitespace, slashes, quotes, angle brackets, and `@` so matching never crosses token boundaries.
+const URL_CREDENTIALS_RE =
+  /([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)[^\s/@:"'<>]+:[^\s/@"'<>]+@/g;
+
+function redactSecretsAndUrlCredentials(input: string, secrets: string[]): string {
+  let out = input;
+  for (const secret of secrets) {
+    if (secret && secret.length > 0) {
+      out = out.split(secret).join('[REDACTED]');
+    }
+  }
+  if (out.includes('://')) {
+    out = out.replace(URL_CREDENTIALS_RE, '$1[REDACTED]@');
+  }
+  return out;
+}
 
 const FAILING_ROW_PREFIX_RE = /^(?:Partition key of the\s{1,8})?Failing row contains\s{0,8}\(/i;
 const DETAIL_KEY_START_RE = /^Key\s{1,8}\(/i;
@@ -1535,20 +1542,11 @@ export function sanitizeStderr(
   options?: { truncated?: boolean },
 ): string {
   const isTruncated = options?.truncated === true;
-  let clean = raw;
-  for (const secret of secrets) {
-    if (secret && secret.length > 0) {
-      clean = clean.split(secret).join('[REDACTED]');
-    }
-  }
-  clean = clean
-    .replace(ANSI_OSC_RE, '')
-    .replace(ANSI_STR_CTRL_RE, '')
-    .replace(ANSI_CSI_RE, '')
-    .replace(ANSI_NF_ESC_RE, '')
-    .replace(ANSI_ESC_RE, '')
-    .replace(CTRL_CHARS_RE, '');
-  clean = clean.replace(/\r\n?/g, '\n');
+  // Pass 1: redact explicit secrets and URI credentials before stripping ANSI/control/BiDi sequences.
+  let clean = redactSecretsAndUrlCredentials(raw, secrets);
+  clean = stripUnsafeControlAndBidi(clean, { preserveNewlines: true });
+  // Pass 2: redact again after stripping escape/control/BiDi sequences so secrets split by escapes cannot bypass redaction.
+  clean = redactSecretsAndUrlCredentials(clean, secrets);
 
   const lines = clean.split('\n');
   const sanitizedLines: string[] = [];

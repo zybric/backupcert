@@ -83,6 +83,48 @@ describe('report renderers', () => {
     );
   });
 
+  it('renders refined HIPAA 45 CFR § 164.308(a)(7)(ii)(D) citation (BC-R4S-P2-04)', () => {
+    const pair = generateEd25519KeyPair();
+    const envelope = buildAndSignVerificationReport({
+      drillId: '77777777-8888-9999-aaaa-bbbbbbbbbbbb',
+      timestampUtc: '2026-12-29T16:00:00.000Z',
+      label: 'hipaa-prod',
+      frameworks: ['HIPAA-164.308'],
+      backup: {
+        fileName: 'ehr.dump',
+        sizeBytes: 2048,
+        sha256: 'c'.repeat(64),
+        detectedFormat: 'custom',
+        formatUsed: 'custom',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 500,
+        restoreDurationMs: 200,
+        verificationDurationMs: 50,
+        rtoMs: 750,
+        rtoTargetSeconds: 60,
+      },
+      restore: { success: true, exitCode: 0, errorSummary: null },
+      tables: [],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+
+    const md = renderMarkdownReport(envelope);
+    expect(md).toContain('HIPAA-164.308');
+    expect(md).toContain('45 CFR § 164.308\\(a\\)\\(7\\)\\(ii\\)\\(D\\)');
+  });
+
   it('renders 100% self-contained printable HTML with ZERO external URLs, signing scope note, and proper HTML escaping', () => {
     const envelope = makeEnvelope(1, 1600);
     const html = renderHtmlReport(envelope);
