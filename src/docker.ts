@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { evaluateSqlStdout, sanitizeScalarValue } from './assertions.js';
 import { assertSupportedDecompressedGzipPayload } from './format.js';
-import { stripUnsafeControlAndBidi } from './sanitize.js';
+import { isValidDockerImageRef, stripUnsafeControlAndBidi } from './sanitize.js';
 import {
   AssertionResult,
   BackupFormat,
@@ -115,10 +115,10 @@ const MAX_HEADER_SCAN_CHARS = 512;
 const MAX_BODY_PREFIX_CHARS = 384;
 const MAX_DETAIL_SUFFIX_TAIL_CHARS = 384;
 
-// Linear O(N) regex for redacting credentials embedded in URI userinfo (e.g. postgres://user:pass@host/db).
-// Character classes exclude whitespace, slashes, quotes, angle brackets, and `@` so matching never crosses token boundaries.
-const URL_CREDENTIALS_RE =
-  /([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)[^\s/@:"'<>]+:[^\s/@"'<>]+@/g;
+// Linear O(N) regex for matching URI authority segments (e.g. postgres://user:p@ss@host:5432/db).
+// Redaction splits on the LAST `@` within the authority segment so passwords containing unencoded `@`
+// characters are fully redacted without crossing path/query/fragment or whitespace delimiters.
+const URL_AUTHORITY_RE = /([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)([^\s/?"'<>]+)/g;
 
 function redactSecretsAndUrlCredentials(input: string, secrets: string[]): string {
   let out = input;
@@ -128,7 +128,18 @@ function redactSecretsAndUrlCredentials(input: string, secrets: string[]): strin
     }
   }
   if (out.includes('://')) {
-    out = out.replace(URL_CREDENTIALS_RE, '$1[REDACTED]@');
+    out = out.replace(URL_AUTHORITY_RE, (match, scheme: string, authority: string) => {
+      const lastAt = authority.lastIndexOf('@');
+      if (lastAt <= 0) {
+        return match;
+      }
+      const userInfo = authority.slice(0, lastAt);
+      const colonIdx = userInfo.indexOf(':');
+      if (colonIdx <= 0 || colonIdx >= userInfo.length - 1) {
+        return match;
+      }
+      return `${scheme}[REDACTED]${authority.slice(lastAt)}`;
+    });
   }
   return out;
 }
@@ -2298,6 +2309,7 @@ export async function streamHandleWithSha256(
     maxDecompressedBytes?: number;
     maxExpansionRatio?: number;
     minRatioCheckBytes?: number;
+    eofTrailer?: Buffer;
     onError?: (err: Error) => void;
   },
 ): Promise<{
@@ -2339,6 +2351,9 @@ export async function streamHandleWithSha256(
         hashStreamFinished = true;
         if (!gunzipStream) {
           streamCompletedCleanly = true;
+          if (options?.eofTrailer && outputBytes > 0) {
+            this.push(options.eofTrailer);
+          }
         }
       }
       callback();
@@ -2433,6 +2448,9 @@ export async function streamHandleWithSha256(
         }
         if (!stopped && !errorReported && hashStreamFinished) {
           streamCompletedCleanly = true;
+          if (options?.eofTrailer && outputBytes > 0) {
+            this.push(options.eofTrailer);
+          }
         }
         callback();
       },
@@ -2506,12 +2524,27 @@ export async function streamHandleWithSha256(
   };
 }
 
+export function hasTrailingEofSentinel(stdoutTail: string, sentinel: string): boolean {
+  const lines = stdoutTail.replace(/\r\n?/g, '\n').split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i] ?? '';
+    if (line.length === 0) {
+      continue;
+    }
+    return line === sentinel;
+  }
+  return false;
+}
+
+const MAX_STREAM_STDOUT_TAIL_BYTES = 64 * 1024;
+
 async function streamHandleToDocker(
   fh: fsp.FileHandle,
   dockerArgs: string[],
   options: {
     env?: NodeJS.ProcessEnv;
     gzipped: boolean;
+    eofSentinel?: string;
     timeoutMs: number;
     timeoutLabel: string;
   },
@@ -2527,7 +2560,9 @@ async function streamHandleToDocker(
       env: options.env ? { ...process.env, ...options.env } : process.env,
     });
 
-    const stdoutChunks: Buffer[] = [];
+    // Bounded rolling tail buffer so arbitrarily large psql stdout cannot OOM or drop the trailing EOF sentinel.
+    const stdoutTailChunks: Buffer[] = [];
+    let stdoutTailBytes = 0;
     const stderrChunks: Buffer[] = [];
     let stderrBytes = 0;
     let stderrTruncated = false;
@@ -2542,8 +2577,27 @@ async function streamHandleToDocker(
     }, clampTimeoutMs(options.timeoutMs));
 
     child.stdout.on('data', (chunk: Buffer) => {
-      if (stdoutChunks.length < 256) {
-        stdoutChunks.push(chunk);
+      if (chunk.length === 0) {
+        return;
+      }
+      if (chunk.length >= MAX_STREAM_STDOUT_TAIL_BYTES) {
+        stdoutTailChunks.length = 0;
+        stdoutTailChunks.push(chunk.subarray(chunk.length - MAX_STREAM_STDOUT_TAIL_BYTES));
+        stdoutTailBytes = MAX_STREAM_STDOUT_TAIL_BYTES;
+        return;
+      }
+      stdoutTailChunks.push(chunk);
+      stdoutTailBytes += chunk.length;
+      while (stdoutTailBytes > MAX_STREAM_STDOUT_TAIL_BYTES && stdoutTailChunks.length > 1) {
+        const head = stdoutTailChunks[0]!;
+        if (stdoutTailBytes - head.length >= MAX_STREAM_STDOUT_TAIL_BYTES) {
+          stdoutTailChunks.shift();
+          stdoutTailBytes -= head.length;
+        } else {
+          const excess = stdoutTailBytes - MAX_STREAM_STDOUT_TAIL_BYTES;
+          stdoutTailChunks[0] = head.subarray(excess);
+          stdoutTailBytes -= excess;
+        }
       }
     });
 
@@ -2563,8 +2617,13 @@ async function streamHandleToDocker(
       }
     });
 
+    const eofTrailer = options.eofSentinel
+      ? Buffer.from(`\n\\echo ${options.eofSentinel}\n`, 'utf8')
+      : undefined;
+
     const streamerPromise = streamHandleWithSha256(fh, child.stdin, {
       gzipped: options.gzipped,
+      eofTrailer,
       onError: (err) => {
         if (!streamError) {
           streamError = err;
@@ -2606,10 +2665,11 @@ async function streamHandleToDocker(
           }
           const digest = await streamer.finalize();
           const outputBytes = streamer.getOutputBytes();
+          const stdoutTail = Buffer.concat(stdoutTailChunks).toString('utf8');
           if (streamError) {
             resolve({
               exitCode: code && code !== 0 ? code : 1,
-              stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+              stdout: stdoutTail,
               stderr: `${streamError.message}\n${Buffer.concat(stderrChunks).toString('utf8')}`.trim(),
               stderrTruncated,
               ...digest,
@@ -2622,7 +2682,26 @@ async function streamHandleToDocker(
             const existingStderr = Buffer.concat(stderrChunks).toString('utf8').trim();
             resolve({
               exitCode: 1,
-              stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+              stdout: stdoutTail,
+              stderr: existingStderr ? `${detail}\n${existingStderr}` : detail,
+              stderrTruncated,
+              ...digest,
+              outputBytes,
+            });
+            return;
+          }
+          if (
+            code === 0 &&
+            options.eofSentinel &&
+            outputBytes > 0 &&
+            !hasTrailingEofSentinel(stdoutTail, options.eofSentinel)
+          ) {
+            const detail =
+              'Restore process exited without confirming end-of-stream EOF sentinel (early \\q exit, unterminated COPY/quote/comment, or truncated stream)';
+            const existingStderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+            resolve({
+              exitCode: 1,
+              stdout: stdoutTail,
               stderr: existingStderr ? `${detail}\n${existingStderr}` : detail,
               stderrTruncated,
               ...digest,
@@ -2632,7 +2711,7 @@ async function streamHandleToDocker(
           }
           resolve({
             exitCode: code ?? 1,
-            stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+            stdout: stdoutTail,
             stderr: Buffer.concat(stderrChunks).toString('utf8'),
             stderrTruncated,
             ...digest,
@@ -2691,10 +2770,10 @@ export function buildDockerRunArgs(params: {
   keepContainer: boolean;
   containerName: string;
 }): string[] {
-  const image = params.pgImage.trim();
-  if (!image || image.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(image)) {
+  if (!isValidDockerImageRef(params.pgImage)) {
     throw new Error(`Invalid PostgreSQL Docker image "${params.pgImage}"`);
   }
+  const image = params.pgImage.trim();
 
   return [
     'run',
@@ -3030,6 +3109,7 @@ export async function restoreBackupIntoContainer(
     const restoreDeadlineMs = performance.now() + timeoutMs;
 
     if (format === 'plain' || format === 'plain-gz') {
+      const eofSentinel = `backupcert_eof_${crypto.randomBytes(16).toString('hex')}`;
       const res = await streamHandleToDocker(
         fh,
         [
@@ -3052,6 +3132,7 @@ export async function restoreBackupIntoContainer(
         {
           env: { PGPASSWORD: container.password },
           gzipped: format === 'plain-gz',
+          eofSentinel,
           timeoutMs,
           timeoutLabel: 'Database restore',
         },
@@ -3086,7 +3167,8 @@ export async function restoreBackupIntoContainer(
     }
 
     // Custom (.dump) or Tar (.tar): stream bytes directly from the opened FileHandle into
-    // the container while computing SHA-256 on the exact bytes transferred (eliminating TOCTOU).
+    // the container while computing SHA-256 on the exact bytes transferred (eliminating TOCTOU),
+    // and verify the on-disk byte count inside the container matches copyRes.sizeBytes.
     const containerBackupPath = format === 'custom' ? '/tmp/backupcert.dump' : '/tmp/backupcert.tar';
     const copyRes = await streamHandleToDocker(
       fh,
@@ -3098,7 +3180,7 @@ export async function restoreBackupIntoContainer(
         container.containerId,
         'sh',
         '-c',
-        'cat > "$1"',
+        'cat > "$1" && wc -c < "$1"',
         '_',
         containerBackupPath,
       ],
@@ -3131,6 +3213,22 @@ export async function restoreBackupIntoContainer(
         diagnostics: [],
         sha256: copyRes.sha256,
         sizeBytes: 0,
+      };
+    }
+    const transferredBytesRaw = copyRes.stdout.trim();
+    const transferredBytes = /^\d+$/.test(transferredBytesRaw) ? Number(transferredBytesRaw) : NaN;
+    if (!Number.isSafeInteger(transferredBytes) || transferredBytes !== copyRes.sizeBytes) {
+      const observedDisplay = Number.isSafeInteger(transferredBytes)
+        ? `${transferredBytes} bytes`
+        : 'unparseable byte count';
+      return {
+        success: false,
+        exitCode: 1,
+        errorSummary: `Backup transfer size mismatch inside container (expected ${copyRes.sizeBytes} bytes, observed ${observedDisplay})`,
+        ...provenance,
+        diagnostics: [],
+        sha256: copyRes.sha256,
+        sizeBytes: copyRes.sizeBytes,
       };
     }
 
@@ -3547,13 +3645,19 @@ function parseNonNegativeSafeIntString(raw: string, fieldName: string): number {
   return parsed;
 }
 
+export interface RestoredTableInventoryEntry extends TableInventoryEntry {
+  rawSchema: string;
+  rawTable: string;
+}
+
 /**
  * Parses and sanitizes restored table inventory JSON returned by INVENTORY_WITH_XPATH_SQL.
- * Validates array/object structure and non-negative safe integer counts, and strips
- * ANSI escape sequences, C0/C1 control characters, Unicode BiDi controls, and lone
- * UTF-16 surrogates from schema and table names.
+ * Validates array/object structure and non-negative safe integer counts, preserves exact
+ * raw PostgreSQL identifiers (`rawSchema`/`rawTable`) for assertion matching and distinct
+ * schema counting, and strips ANSI escape sequences, C0/C1 control characters, Unicode BiDi
+ * controls, and lone UTF-16 surrogates from display fields (`schema`/`table`).
  */
-export function parseRestoredInventoryJson(stdout: string): TableInventoryEntry[] {
+export function parseRestoredInventoryJson(stdout: string): RestoredTableInventoryEntry[] {
   const trimmed = stdout.trim();
   if (!trimmed) {
     return [];
@@ -3563,7 +3667,7 @@ export function parseRestoredInventoryJson(stdout: string): TableInventoryEntry[
     throw new Error('Invalid restored inventory JSON: expected an array');
   }
 
-  const entries: TableInventoryEntry[] = [];
+  const entries: RestoredTableInventoryEntry[] = [];
   for (const item of parsed) {
     if (typeof item !== 'object' || item === null || Array.isArray(item)) {
       throw new Error('Invalid restored inventory JSON: expected object entries');
@@ -3575,6 +3679,8 @@ export function parseRestoredInventoryJson(stdout: string): TableInventoryEntry[
       );
     }
     entries.push({
+      rawSchema: rec.schema_name,
+      rawTable: rec.table_name,
       schema: stripUnsafeControlAndBidi(rec.schema_name),
       table: stripUnsafeControlAndBidi(rec.table_name),
       columnCount: parseNonNegativeSafeInt(rec.column_count, 'column_count'),
@@ -3631,7 +3737,7 @@ function parseRestoredInventoryMetadataJson(stdout: string): Array<{
 export async function inspectRestoredInventory(
   container: EphemeralContainer,
   deadlineMs: number,
-): Promise<TableInventoryEntry[]> {
+): Promise<RestoredTableInventoryEntry[]> {
   const fastTimeout = remainingTimeoutMs(deadlineMs);
   const fastRes = await runReadOnlyPsql(container, INVENTORY_WITH_XPATH_SQL, fastTimeout, {
     statementTimeoutMs: fastTimeout,
@@ -3657,7 +3763,7 @@ export async function inspectRestoredInventory(
 
   const tables = parseRestoredInventoryMetadataJson(metaRes.stdout);
 
-  const entries: TableInventoryEntry[] = [];
+  const entries: RestoredTableInventoryEntry[] = [];
   for (const t of tables) {
     const countTimeout = remainingTimeoutMs(deadlineMs);
     const countSql = `SELECT pg_catalog.count(*)::bigint FROM ${quotePgIdentifier(t.rawSchema)}.${quotePgIdentifier(t.rawTable)}`;
@@ -3672,6 +3778,8 @@ export async function inspectRestoredInventory(
       throw new Error(`Failed to count rows in ${t.schema}.${t.table}: ${cleaned}`);
     }
     entries.push({
+      rawSchema: t.rawSchema,
+      rawTable: t.rawTable,
       schema: t.schema,
       table: t.table,
       columnCount: t.columnCount,

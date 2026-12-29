@@ -362,6 +362,8 @@ export async function sha256File(filePath: string): Promise<{ sha256: string; si
 
 const STRICT_SPKI_PEM_RE =
   /^\s*-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END PUBLIC KEY-----\s*$/;
+const STRICT_PKCS8_PRIVATE_KEY_PEM_RE =
+  /^\s*-----BEGIN PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END PRIVATE KEY-----\s*$/;
 const PRIVATE_KEY_PEM_HEADER_RE = /-----BEGIN\b[^-]*PRIVATE KEY-----/i;
 const STRICT_CANONICAL_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
@@ -441,9 +443,15 @@ export async function loadPrivateKey(keyPath: string): Promise<{
     throw new KeyError(`Failed to read private key file "${keyPath}": ${(err as Error).message}`);
   }
 
+  if (!STRICT_PKCS8_PRIVATE_KEY_PEM_RE.test(pem)) {
+    throw new KeyError(
+      `Private key file "${keyPath}" must contain a single PKCS#8 -----BEGIN PRIVATE KEY----- PEM block`,
+    );
+  }
+
   let privateKey: crypto.KeyObject;
   try {
-    privateKey = crypto.createPrivateKey(pem);
+    privateKey = crypto.createPrivateKey({ key: pem, format: 'pem', type: 'pkcs8' });
   } catch (err) {
     throw new KeyError(`Invalid private key PEM in "${keyPath}": ${(err as Error).message}`);
   }
@@ -545,6 +553,333 @@ const ALLOWED_SIGNATURE_KEYS = new Set([
   'payloadSha256',
   'valueBase64',
 ]);
+const ALLOWED_BACKUP_FORMATS = new Set(['custom', 'tar', 'plain', 'plain-gz']);
+const ALLOWED_RESTORE_TOOLS = new Set(['pg_restore', 'psql']);
+const ALLOWED_ASSERTION_TYPES = new Set(['rows', 'sql', 'rto']);
+const ALLOWED_DIAGNOSTIC_CODES = new Set([
+  'missing_extension_or_search_path',
+  'missing_role_or_ownership',
+  'timescaledb_compressed_hypertable',
+  'pg_version_mismatch',
+]);
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isNonNegativeFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function validateBackupCertReportSchemaAndInvariants(
+  report: Record<string, unknown>,
+  status: 'PASS' | 'FAIL' | null,
+  errors: string[],
+): void {
+  // tool
+  if (!isPlainObject(report.tool)) {
+    errors.push('report.tool is missing or invalid');
+  } else {
+    if (!isNonEmptyString(report.tool.name)) {
+      errors.push('report.tool.name must be a non-empty string');
+    }
+    if (!isNonEmptyString(report.tool.version)) {
+      errors.push('report.tool.version must be a non-empty string');
+    }
+  }
+
+  // drillId, timestampUtc, label
+  if (!isNonEmptyString(report.drillId)) {
+    errors.push('report.drillId must be a non-empty string');
+  }
+  if (!isNonEmptyString(report.timestampUtc)) {
+    errors.push('report.timestampUtc must be a non-empty string');
+  }
+  if (report.label !== null && typeof report.label !== 'string') {
+    errors.push('report.label must be a string or null');
+  }
+
+  // frameworks
+  if (!Array.isArray(report.frameworks)) {
+    errors.push('report.frameworks must be an array of strings');
+  } else {
+    for (let i = 0; i < report.frameworks.length; i++) {
+      if (typeof report.frameworks[i] !== 'string') {
+        errors.push(`report.frameworks[${i}] must be a string`);
+        break;
+      }
+    }
+  }
+
+  // backup
+  if (!isPlainObject(report.backup)) {
+    errors.push('report.backup is missing or invalid');
+  } else {
+    if (!isNonEmptyString(report.backup.fileName)) {
+      errors.push('report.backup.fileName must be a non-empty string');
+    }
+    if (!isNonNegativeSafeInt(report.backup.sizeBytes)) {
+      errors.push('report.backup.sizeBytes must be a non-negative safe integer');
+    }
+    if (typeof report.backup.sha256 !== 'string' || !SHA256_HEX_RE.test(report.backup.sha256)) {
+      errors.push('report.backup.sha256 must be a 64-character lowercase hex SHA-256 digest');
+    }
+    if (
+      typeof report.backup.detectedFormat !== 'string' ||
+      !ALLOWED_BACKUP_FORMATS.has(report.backup.detectedFormat)
+    ) {
+      errors.push('report.backup.detectedFormat must be a supported backup format');
+    }
+    if (
+      typeof report.backup.formatUsed !== 'string' ||
+      !ALLOWED_BACKUP_FORMATS.has(report.backup.formatUsed)
+    ) {
+      errors.push('report.backup.formatUsed must be a supported backup format');
+    }
+  }
+
+  // environment
+  if (!isPlainObject(report.environment)) {
+    errors.push('report.environment is missing or invalid');
+  } else {
+    if (!isNonEmptyString(report.environment.pgImage)) {
+      errors.push('report.environment.pgImage must be a non-empty string');
+    }
+    if (
+      report.environment.postgresVersion !== null &&
+      typeof report.environment.postgresVersion !== 'string'
+    ) {
+      errors.push('report.environment.postgresVersion must be a string or null');
+    }
+    if (report.environment.networkMode !== 'none') {
+      const renderedMode =
+        typeof report.environment.networkMode === 'string'
+          ? `"${stripUnsafeControlAndBidi(report.environment.networkMode)}"`
+          : String(report.environment.networkMode);
+      errors.push(`Invalid report.environment.networkMode ${renderedMode} (expected "none")`);
+    }
+    if (typeof report.environment.containerDestroyed !== 'boolean') {
+      errors.push('report.environment.containerDestroyed must be a boolean');
+    }
+    if (typeof report.environment.keepContainer !== 'boolean') {
+      errors.push('report.environment.keepContainer must be a boolean');
+    }
+  }
+
+  // timing
+  if (!isPlainObject(report.timing)) {
+    errors.push('report.timing is missing or invalid');
+  } else {
+    if (!isNonNegativeFiniteNumber(report.timing.bootDurationMs)) {
+      errors.push('report.timing.bootDurationMs must be a non-negative finite number');
+    }
+    if (!isNonNegativeFiniteNumber(report.timing.restoreDurationMs)) {
+      errors.push('report.timing.restoreDurationMs must be a non-negative finite number');
+    }
+    if (!isNonNegativeFiniteNumber(report.timing.verificationDurationMs)) {
+      errors.push('report.timing.verificationDurationMs must be a non-negative finite number');
+    }
+    const rtoMsValid = isNonNegativeFiniteNumber(report.timing.rtoMs);
+    if (!rtoMsValid) {
+      errors.push('report.timing.rtoMs must be a non-negative finite number');
+    }
+    const rtoTargetMs = report.timing.rtoTargetMs;
+    const rtoWithinTarget = report.timing.rtoWithinTarget;
+    const rtoTargetValid =
+      rtoTargetMs === null ||
+      (typeof rtoTargetMs === 'number' && Number.isFinite(rtoTargetMs) && rtoTargetMs > 0);
+    if (!rtoTargetValid) {
+      errors.push('report.timing.rtoTargetMs must be a positive finite number or null');
+    }
+    if (rtoWithinTarget !== null && typeof rtoWithinTarget !== 'boolean') {
+      errors.push('report.timing.rtoWithinTarget must be a boolean or null');
+    } else if (rtoTargetMs === null && rtoWithinTarget !== null) {
+      errors.push('report.timing.rtoWithinTarget must be null when report.timing.rtoTargetMs is null');
+    } else if (typeof rtoTargetMs === 'number' && rtoTargetValid) {
+      if (typeof rtoWithinTarget !== 'boolean') {
+        errors.push('report.timing.rtoWithinTarget must be a boolean when report.timing.rtoTargetMs is set');
+      } else if (rtoMsValid && rtoWithinTarget !== ((report.timing.rtoMs as number) <= rtoTargetMs)) {
+        errors.push('report.timing.rtoWithinTarget is inconsistent with report.timing.rtoMs and rtoTargetMs');
+      }
+    }
+
+    if (status === 'PASS') {
+      if (rtoWithinTarget === false) {
+        errors.push('Report status is "PASS" but report.timing.rtoWithinTarget is false');
+      }
+      if (
+        rtoMsValid &&
+        typeof rtoTargetMs === 'number' &&
+        rtoTargetValid &&
+        (report.timing.rtoMs as number) > rtoTargetMs
+      ) {
+        errors.push('Report status is "PASS" but report.timing.rtoMs exceeds report.timing.rtoTargetMs');
+      }
+    }
+  }
+
+  // restore
+  if (!isPlainObject(report.restore)) {
+    errors.push('report.restore is missing or invalid');
+  } else {
+    if (typeof report.restore.success !== 'boolean') {
+      errors.push('report.restore.success must be a boolean');
+    } else if (status === 'PASS' && report.restore.success !== true) {
+      errors.push('Report status is "PASS" but report.restore.success is not true');
+    }
+    if (
+      report.restore.exitCode !== null &&
+      (typeof report.restore.exitCode !== 'number' || !Number.isSafeInteger(report.restore.exitCode))
+    ) {
+      errors.push('report.restore.exitCode must be a safe integer or null');
+    }
+    if (report.restore.errorSummary !== null && typeof report.restore.errorSummary !== 'string') {
+      errors.push('report.restore.errorSummary must be a string or null');
+    }
+    if (
+      report.restore.tool !== undefined &&
+      (typeof report.restore.tool !== 'string' || !ALLOWED_RESTORE_TOOLS.has(report.restore.tool))
+    ) {
+      errors.push('report.restore.tool must be "pg_restore" or "psql" when present');
+    }
+    if (report.restore.flags !== undefined) {
+      if (!Array.isArray(report.restore.flags)) {
+        errors.push('report.restore.flags must be an array of strings when present');
+      } else {
+        for (let i = 0; i < report.restore.flags.length; i++) {
+          if (typeof report.restore.flags[i] !== 'string') {
+            errors.push(`report.restore.flags[${i}] must be a string`);
+            break;
+          }
+        }
+      }
+    }
+    if (report.restore.exitOnError !== undefined && typeof report.restore.exitOnError !== 'boolean') {
+      errors.push('report.restore.exitOnError must be a boolean when present');
+    }
+    if (report.restore.noOwner !== undefined && typeof report.restore.noOwner !== 'boolean') {
+      errors.push('report.restore.noOwner must be a boolean when present');
+    }
+    if (
+      report.restore.noPrivileges !== undefined &&
+      typeof report.restore.noPrivileges !== 'boolean'
+    ) {
+      errors.push('report.restore.noPrivileges must be a boolean when present');
+    }
+    if (report.restore.diagnostics !== undefined) {
+      if (!Array.isArray(report.restore.diagnostics)) {
+        errors.push('report.restore.diagnostics must be an array when present');
+      } else {
+        for (let i = 0; i < report.restore.diagnostics.length; i++) {
+          const diag = report.restore.diagnostics[i];
+          if (
+            !isPlainObject(diag) ||
+            typeof diag.code !== 'string' ||
+            !ALLOWED_DIAGNOSTIC_CODES.has(diag.code) ||
+            typeof diag.hint !== 'string'
+          ) {
+            errors.push(`report.restore.diagnostics[${i}] is invalid`);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // inventory
+  if (!isPlainObject(report.inventory)) {
+    errors.push('report.inventory is missing or invalid');
+  } else {
+    if (!isNonNegativeSafeInt(report.inventory.schemaCount)) {
+      errors.push('report.inventory.schemaCount must be a non-negative safe integer');
+    }
+    if (!isNonNegativeSafeInt(report.inventory.tableCount)) {
+      errors.push('report.inventory.tableCount must be a non-negative safe integer');
+    }
+    if (
+      report.inventory.emptyTableCount !== undefined &&
+      !isNonNegativeSafeInt(report.inventory.emptyTableCount)
+    ) {
+      errors.push('report.inventory.emptyTableCount must be a non-negative safe integer when present');
+    }
+    if (!isNonNegativeSafeInt(report.inventory.totalRows)) {
+      errors.push('report.inventory.totalRows must be a non-negative safe integer');
+    }
+    if (!Array.isArray(report.inventory.tables)) {
+      errors.push('report.inventory.tables must be an array');
+    } else {
+      for (let i = 0; i < report.inventory.tables.length; i++) {
+        const tbl = report.inventory.tables[i];
+        if (
+          !isPlainObject(tbl) ||
+          typeof tbl.schema !== 'string' ||
+          typeof tbl.table !== 'string' ||
+          !isNonNegativeSafeInt(tbl.columnCount) ||
+          !isNonNegativeSafeInt(tbl.rowCount)
+        ) {
+          errors.push(`report.inventory.tables[${i}] is invalid`);
+          break;
+        }
+      }
+    }
+    if (report.inventory.extensions !== undefined) {
+      if (!Array.isArray(report.inventory.extensions)) {
+        errors.push('report.inventory.extensions must be an array when present');
+      } else {
+        for (let i = 0; i < report.inventory.extensions.length; i++) {
+          const ext = report.inventory.extensions[i];
+          if (
+            !isPlainObject(ext) ||
+            typeof ext.name !== 'string' ||
+            typeof ext.version !== 'string' ||
+            (ext.schema !== null && typeof ext.schema !== 'string')
+          ) {
+            errors.push(`report.inventory.extensions[${i}] is invalid`);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // assertions
+  if (!Array.isArray(report.assertions)) {
+    errors.push('report.assertions must be an array');
+  } else {
+    let hasFailedAssertion = false;
+    for (let i = 0; i < report.assertions.length; i++) {
+      const a = report.assertions[i];
+      if (
+        !isPlainObject(a) ||
+        typeof a.type !== 'string' ||
+        !ALLOWED_ASSERTION_TYPES.has(a.type) ||
+        typeof a.name !== 'string' ||
+        typeof a.passed !== 'boolean' ||
+        typeof a.expected !== 'string' ||
+        !(
+          a.actual === null ||
+          typeof a.actual === 'string' ||
+          (typeof a.actual === 'number' && Number.isFinite(a.actual))
+        ) ||
+        typeof a.detail !== 'string'
+      ) {
+        errors.push(`report.assertions[${i}] is invalid`);
+        break;
+      }
+      if (!a.passed) {
+        hasFailedAssertion = true;
+      }
+    }
+    if (status === 'PASS' && hasFailedAssertion) {
+      errors.push('Report status is "PASS" but one or more report.assertions failed');
+    }
+  }
+}
 
 export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: string): VerifySigResult {
   if (!isPlainObject(envelope)) {
@@ -635,6 +970,9 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
   } catch (err) {
     errors.push(`Invalid embedded publicKeyPem: ${stripUnsafeControlAndBidi((err as Error).message)}`);
   }
+
+  // Verify complete BackupCertReport runtime schema, networkMode === 'none', and PASS invariants.
+  validateBackupCertReportSchemaAndInvariants(report, status, errors);
 
   // Verify embedded report.signing consistency.
   if (!isPlainObject(report.signing)) {

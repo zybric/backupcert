@@ -17,6 +17,7 @@ import {
   signReport,
   verifySignedReport,
 } from '../../src/crypto.js';
+import { renderHtmlReport, renderMarkdownReport } from '../../src/renderers.js';
 import { BackupCertReport } from '../../src/types.js';
 
 function makeSampleReport(fingerprint: string): BackupCertReport {
@@ -431,9 +432,151 @@ describe('Ed25519 signing and verification', () => {
       await fsp.writeFile(hugePemPath, Buffer.alloc(MAX_KEY_FILE_BYTES + 1024, 0x41));
       await expect(loadPublicKey(hugePemPath)).rejects.toThrow(KeyError);
       await expect(loadPrivateKey(hugePemPath)).rejects.toThrow(KeyError);
+
+      // P2: loadPrivateKey rejects trailing junk and multiple PEM blocks (matching loadPublicKey strictness)
+      const pair = generateEd25519KeyPair();
+      const pair2 = generateEd25519KeyPair();
+      const trailingJunkPath = path.join(tmpDir, 'trailing-junk.key');
+      const multiBlockPath = path.join(tmpDir, 'multi-block.key');
+      const privPlusPubPath = path.join(tmpDir, 'priv-plus-pub.key');
+      await fsp.writeFile(trailingJunkPath, `${pair.privateKeyPem}\nTRAILING_JUNK\n`, 'utf8');
+      await fsp.writeFile(multiBlockPath, `${pair.privateKeyPem}\n${pair2.privateKeyPem}`, 'utf8');
+      await fsp.writeFile(privPlusPubPath, `${pair.privateKeyPem}\n${pair.publicKeyPem}`, 'utf8');
+      await expect(loadPrivateKey(trailingJunkPath)).rejects.toThrow(KeyError);
+      await expect(loadPrivateKey(multiBlockPath)).rejects.toThrow(KeyError);
+      await expect(loadPrivateKey(privPlusPubPath)).rejects.toThrow(KeyError);
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('rejects incomplete and self-contradictory PASS report envelopes in verifySignedReport (BC-R8-04)', () => {
+    const pair = generateEd25519KeyPair();
+
+    // 1. Minimal { status: "PASS", signing: ... } envelope must return valid: false
+    const minimalEnvelope = signReport(
+      {
+        status: 'PASS',
+        signing: {
+          keyMode: 'provided',
+          algorithm: 'Ed25519',
+          publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+        },
+      } as unknown as BackupCertReport,
+      pair.privateKey,
+      'provided',
+    );
+    const minRes = verifySignedReport(minimalEnvelope, pair.publicKeyPem);
+    expect(minRes.valid).toBe(false);
+    expect(minRes.errors.some((e) => e.includes('report.tool'))).toBe(true);
+    expect(minRes.errors.some((e) => e.includes('report.backup'))).toBe(true);
+    expect(minRes.errors.some((e) => e.includes('report.environment'))).toBe(true);
+    expect(minRes.errors.some((e) => e.includes('report.inventory'))).toBe(true);
+
+    // 2. Contradictory PASS envelope: restore.success === false
+    const badRestore = makeSampleReport(pair.publicKeyFingerprintSha256);
+    badRestore.restore.success = false;
+    badRestore.restore.exitCode = 3;
+    const badRestoreRes = verifySignedReport(
+      signReport(badRestore, pair.privateKey, 'provided'),
+      pair.publicKeyPem,
+    );
+    expect(badRestoreRes.valid).toBe(false);
+    expect(badRestoreRes.errors.some((e) => e.includes('report.restore.success'))).toBe(true);
+
+    // 3. Contradictory PASS envelope: failed assertion
+    const badAssertion = makeSampleReport(pair.publicKeyFingerprintSha256);
+    badAssertion.assertions = [
+      {
+        type: 'rows',
+        name: 'public.users>=100',
+        passed: false,
+        expected: '>= 100',
+        actual: 0,
+        detail: 'failed',
+      },
+    ];
+    const badAssertionRes = verifySignedReport(
+      signReport(badAssertion, pair.privateKey, 'provided'),
+      pair.publicKeyPem,
+    );
+    expect(badAssertionRes.valid).toBe(false);
+    expect(badAssertionRes.errors.some((e) => e.includes('report.assertions'))).toBe(true);
+
+    // 4. Contradictory PASS envelope: rtoWithinTarget === false / rtoMs > rtoTargetMs
+    const badRto = makeSampleReport(pair.publicKeyFingerprintSha256);
+    badRto.timing.rtoMs = 20000;
+    badRto.timing.rtoTargetMs = 10000;
+    badRto.timing.rtoWithinTarget = false;
+    const badRtoRes = verifySignedReport(
+      signReport(badRto, pair.privateKey, 'provided'),
+      pair.publicKeyPem,
+    );
+    expect(badRtoRes.valid).toBe(false);
+    expect(badRtoRes.errors.some((e) => e.includes('rtoWithinTarget'))).toBe(true);
+
+    // 4b. Inconsistent timing: rtoWithinTarget: true when rtoMs > rtoTargetMs
+    const inconsistentRto = makeSampleReport(pair.publicKeyFingerprintSha256);
+    inconsistentRto.timing.rtoMs = 20000;
+    inconsistentRto.timing.rtoTargetMs = 10000;
+    inconsistentRto.timing.rtoWithinTarget = true;
+    const inconsistentRtoRes = verifySignedReport(
+      signReport(inconsistentRto, pair.privateKey, 'provided'),
+      pair.publicKeyPem,
+    );
+    expect(inconsistentRtoRes.valid).toBe(false);
+    expect(inconsistentRtoRes.errors.some((e) => e.includes('inconsistent'))).toBe(true);
+
+    // 5. Forbidden environment.networkMode !== 'none' (e.g. 'host')
+    const badNet = makeSampleReport(pair.publicKeyFingerprintSha256);
+    (badNet.environment as unknown as { networkMode: string }).networkMode = 'host';
+    const badNetRes = verifySignedReport(
+      signReport(badNet, pair.privateKey, 'provided'),
+      pair.publicKeyPem,
+    );
+    expect(badNetRes.valid).toBe(false);
+    expect(badNetRes.errors.some((e) => e.includes('networkMode'))).toBe(true);
+
+    // 6. Malformed nested fields (missing tables array, invalid backup sha256, invalid optional extension)
+    const badTables = makeSampleReport(pair.publicKeyFingerprintSha256);
+    (badTables.inventory as unknown as { tables: unknown }).tables = 'not-an-array';
+    expect(
+      verifySignedReport(signReport(badTables, pair.privateKey, 'provided'), pair.publicKeyPem)
+        .valid,
+    ).toBe(false);
+
+    const badSha = makeSampleReport(pair.publicKeyFingerprintSha256);
+    badSha.backup.sha256 = 'not-a-sha256';
+    expect(
+      verifySignedReport(signReport(badSha, pair.privateKey, 'provided'), pair.publicKeyPem).valid,
+    ).toBe(false);
+
+    const badExt = makeSampleReport(pair.publicKeyFingerprintSha256);
+    (badExt.inventory as unknown as { extensions: unknown }).extensions = [{ name: 123 }];
+    expect(
+      verifySignedReport(signReport(badExt, pair.privateKey, 'provided'), pair.publicKeyPem).valid,
+    ).toBe(false);
+
+    // 7. Real valid PASS and FAIL reports pass verification and render cleanly with both renderers
+    const validPass = signReport(
+      makeSampleReport(pair.publicKeyFingerprintSha256),
+      pair.privateKey,
+      'provided',
+    );
+    expect(verifySignedReport(validPass, pair.publicKeyPem).valid).toBe(true);
+    expect(renderHtmlReport(validPass)).toContain('PASS');
+    expect(renderMarkdownReport(validPass)).toContain('`PASS`');
+
+    const failReport = makeSampleReport(pair.publicKeyFingerprintSha256);
+    failReport.status = 'FAIL';
+    failReport.restore.success = false;
+    failReport.restore.exitCode = 3;
+    failReport.restore.errorSummary = 'ERROR: restore failed';
+    failReport.assertions[0]!.passed = false;
+    const validFail = signReport(failReport, pair.privateKey, 'provided');
+    expect(verifySignedReport(validFail, pair.publicKeyPem).valid).toBe(true);
+    expect(renderHtmlReport(validFail)).toContain('FAIL');
+    expect(renderMarkdownReport(validFail)).toContain('`FAIL`');
   });
 });
 

@@ -191,9 +191,11 @@ async function handleKeygen(options: KeygenOptions, io: CliIo): Promise<number> 
   }
 
   io.stdout(`Generated Ed25519 keypair:`);
-  io.stdout(`  Private key: ${privateKeyPath} (mode 0600)`);
-  io.stdout(`  Public key:  ${publicKeyPath} (mode 0644)`);
-  io.stdout(`  Public key SHA-256 fingerprint: ${pair.publicKeyFingerprintSha256}`);
+  io.stdout(`  Private key: ${stripUnsafeControlAndBidi(privateKeyPath)} (mode 0600)`);
+  io.stdout(`  Public key:  ${stripUnsafeControlAndBidi(publicKeyPath)} (mode 0644)`);
+  io.stdout(
+    `  Public key SHA-256 fingerprint: ${stripUnsafeControlAndBidi(pair.publicKeyFingerprintSha256)}`,
+  );
   return 0;
 }
 
@@ -310,14 +312,23 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       case 'verify': {
         const result = await runVerifyWorkflow(parsed);
         const { report, signature } = result.envelope;
+        const safeOutputFiles = {
+          reportJsonPath: stripUnsafeControlAndBidi(result.outputFiles.reportJsonPath),
+          reportMdPath: stripUnsafeControlAndBidi(result.outputFiles.reportMdPath),
+          reportHtmlPath: stripUnsafeControlAndBidi(result.outputFiles.reportHtmlPath),
+          ephemeralPubKeyPath:
+            result.outputFiles.ephemeralPubKeyPath !== null
+              ? stripUnsafeControlAndBidi(result.outputFiles.ephemeralPubKeyPath)
+              : null,
+        };
 
         if (parsed.json) {
           io.stdout(
             JSON.stringify({
               status: report.status,
-              drillId: report.drillId,
-              timestampUtc: report.timestampUtc,
-              label: report.label,
+              drillId: stripUnsafeControlAndBidi(report.drillId),
+              timestampUtc: stripUnsafeControlAndBidi(report.timestampUtc),
+              label: report.label !== null ? stripUnsafeControlAndBidi(report.label) : null,
               rtoMs: report.timing.rtoMs,
               rtoTargetMs: report.timing.rtoTargetMs,
               rtoWithinTarget: report.timing.rtoWithinTarget,
@@ -326,27 +337,35 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               totalRows: report.inventory.totalRows,
               extensionCount: report.inventory.extensions?.length ?? 0,
               restoreTool: report.restore.tool ?? null,
-              restoreFlags: report.restore.flags ?? [],
-              diagnosticCodes: (report.restore.diagnostics ?? []).map((d) => d.code),
+              restoreFlags: (report.restore.flags ?? []).map((f) => stripUnsafeControlAndBidi(f)),
+              diagnosticCodes: (report.restore.diagnostics ?? []).map((d) =>
+                stripUnsafeControlAndBidi(d.code),
+              ),
               assertionsPassed: report.assertions.filter((a) => a.passed).length,
               assertionsTotal: report.assertions.length,
               containerDestroyed: report.environment.containerDestroyed,
-              payloadSha256: signature.payloadSha256,
-              publicKeyFingerprintSha256: signature.publicKeyFingerprintSha256,
-              keyMode: signature.keyMode,
-              outputFiles: result.outputFiles,
+              payloadSha256: stripUnsafeControlAndBidi(signature.payloadSha256),
+              publicKeyFingerprintSha256: stripUnsafeControlAndBidi(
+                signature.publicKeyFingerprintSha256,
+              ),
+              keyMode: stripUnsafeControlAndBidi(signature.keyMode),
+              outputFiles: safeOutputFiles,
             }),
           );
           return result.exitCode;
         }
 
         const restoreCmdDisplay = report.restore.tool
-          ? `${report.restore.tool}${report.restore.flags && report.restore.flags.length > 0 ? ` ${report.restore.flags.join(' ')}` : ''}`
+          ? stripUnsafeControlAndBidi(
+              `${report.restore.tool}${report.restore.flags && report.restore.flags.length > 0 ? ` ${report.restore.flags.join(' ')}` : ''}`,
+            )
           : 'unknown';
-        io.stdout(`BackupCert Verification ${report.status}`);
-        io.stdout(`  Drill ID:            ${report.drillId}`);
-        io.stdout(`  Backup SHA-256:      ${report.backup.sha256}`);
-        io.stdout(`  Format:              ${report.backup.formatUsed} (detected: ${report.backup.detectedFormat})`);
+        io.stdout(`BackupCert Verification ${stripUnsafeControlAndBidi(report.status)}`);
+        io.stdout(`  Drill ID:            ${stripUnsafeControlAndBidi(report.drillId)}`);
+        io.stdout(`  Backup SHA-256:      ${stripUnsafeControlAndBidi(report.backup.sha256)}`);
+        io.stdout(
+          `  Format:              ${stripUnsafeControlAndBidi(report.backup.formatUsed)} (detected: ${stripUnsafeControlAndBidi(report.backup.detectedFormat)})`,
+        );
         io.stdout(`  Restore command:     ${restoreCmdDisplay}`);
         io.stdout(`  Measured RTO:        ${report.timing.rtoMs} ms`);
         if (report.timing.rtoTargetMs !== null) {
@@ -359,20 +378,20 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         );
         if (report.restore.diagnostics && report.restore.diagnostics.length > 0) {
           io.stdout(
-            `  Diagnostics:         ${report.restore.diagnostics.map((d) => d.code).join(', ')}`,
+            `  Diagnostics:         ${report.restore.diagnostics.map((d) => stripUnsafeControlAndBidi(d.code)).join(', ')}`,
           );
         }
         io.stdout(
           `  Assertions:          ${report.assertions.filter((a) => a.passed).length}/${report.assertions.length} passed`,
         );
         io.stdout(`  Container destroyed: ${report.environment.containerDestroyed}`);
-        io.stdout(`  Key mode:            ${signature.keyMode}`);
+        io.stdout(`  Key mode:            ${stripUnsafeControlAndBidi(signature.keyMode)}`);
         io.stdout(`  Evidence written to:`);
-        io.stdout(`    - ${result.outputFiles.reportJsonPath}`);
-        io.stdout(`    - ${result.outputFiles.reportMdPath}`);
-        io.stdout(`    - ${result.outputFiles.reportHtmlPath}`);
-        if (result.outputFiles.ephemeralPubKeyPath) {
-          io.stdout(`    - ${result.outputFiles.ephemeralPubKeyPath}`);
+        io.stdout(`    - ${safeOutputFiles.reportJsonPath}`);
+        io.stdout(`    - ${safeOutputFiles.reportMdPath}`);
+        io.stdout(`    - ${safeOutputFiles.reportHtmlPath}`);
+        if (safeOutputFiles.ephemeralPubKeyPath) {
+          io.stdout(`    - ${safeOutputFiles.ephemeralPubKeyPath}`);
         }
         return result.exitCode;
       }

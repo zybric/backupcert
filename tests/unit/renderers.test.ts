@@ -446,6 +446,10 @@ describe('report renderers', () => {
 
     // Direct helper assertions
     expect(stripUnsafeControlAndBidi(`safe${allBidi}${ansiAndCtrl}end`)).toBe('saferedclickend');
+    // P2: U+2028 / U+2029 are stripped even when preserveNewlines is true
+    expect(
+      stripUnsafeControlAndBidi('line1\u2028line2\u2029\r\nline3', { preserveNewlines: true }),
+    ).toBe('line1line2\nline3');
     expect(escapeHtml(`a\u202e\x1b[31m\x00<b>\r\nc`)).toBe('a&lt;b&gt;\nc');
     expect(formatMarkdownInlineCode(`a\u202e\x1b[31m\x00\tb`)).toBe('`a b`');
     expect(formatMarkdownInlineCode('\u202e\x1b[31m\x00')).toBe('_(empty)_');

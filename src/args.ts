@@ -1,4 +1,5 @@
 import { parseRowAssertion, parseSqlAssertion } from './assertions.js';
+import { isValidDockerImageRef } from './sanitize.js';
 import {
   DEFAULT_FRAMEWORKS,
   DEFAULT_OUT_DIR,
@@ -82,13 +83,20 @@ function consumeValue(
     return { value: inlineValue, nextIndex: index };
   }
   const next = argv[index + 1];
-  if (next === undefined || next.startsWith('--')) {
+  if (next === undefined || next.startsWith('--') || next === '-h') {
     throw new CliUsageError(`Flag ${flag} requires a value`);
   }
   if (next.length === 0) {
     throw new CliUsageError(`Flag ${flag} requires a non-empty value`);
   }
   return { value: next, nextIndex: index + 1 };
+}
+
+function assertNonBlankPath(value: string, flag: string): string {
+  if (value.trim().length === 0) {
+    throw new CliUsageError(`Flag ${flag} requires a non-empty value`);
+  }
+  return value;
 }
 
 function splitFlag(token: string): { flag: string; inlineValue: string | undefined } {
@@ -106,17 +114,25 @@ function parseKeygenArgs(argv: string[]): KeygenOptions | HelpOptions {
   let outDir = '.';
   let name = 'backupcert';
   let force = false;
+  let endOfOptions = false;
 
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i] ?? '';
-    if (token === '--help' || token === '-h') {
+    if (!endOfOptions && token === '--') {
+      endOfOptions = true;
+      continue;
+    }
+    if (!endOfOptions && (token === '--help' || token === '-h')) {
       return { command: 'help', topic: 'keygen' };
+    }
+    if (endOfOptions) {
+      throw new CliUsageError(`Unexpected positional argument for keygen: "${token}"`);
     }
     const { flag, inlineValue } = splitFlag(token);
     switch (flag) {
       case '--out-dir': {
         const res = consumeValue(argv, i, flag, inlineValue);
-        outDir = res.value;
+        outDir = assertNonBlankPath(res.value, flag);
         i = res.nextIndex;
         break;
       }
@@ -192,12 +208,12 @@ function parseVerifyArgs(argv: string[]): VerifyOptions | HelpOptions {
     switch (flag) {
       case '--pg-image': {
         const res = consumeValue(argv, i, flag, inlineValue);
-        pgImage = res.value.trim();
-        if (!pgImage || pgImage.startsWith('-') || /[\s\x00-\x1f\x7f]/.test(pgImage)) {
+        if (!isValidDockerImageRef(res.value)) {
           throw new CliUsageError(
-            `Invalid --pg-image "${res.value}". Image name must not be empty, start with "-", or contain whitespace or control characters.`,
+            `Invalid --pg-image "${res.value}". Image name must not be empty, start with "-", or contain whitespace, control, or BiDi characters.`,
           );
         }
+        pgImage = res.value.trim();
         i = res.nextIndex;
         break;
       }
@@ -226,6 +242,9 @@ function parseVerifyArgs(argv: string[]): VerifyOptions | HelpOptions {
         break;
       }
       case '--rto-target-seconds': {
+        if (rtoTargetSeconds !== null) {
+          throw new CliUsageError('Flag --rto-target-seconds may only be specified once');
+        }
         const res = consumeValue(argv, i, flag, inlineValue);
         if (!STRICT_DECIMAL_NUMBER_RE.test(res.value)) {
           throw new CliUsageError(
@@ -249,14 +268,17 @@ function parseVerifyArgs(argv: string[]): VerifyOptions | HelpOptions {
         break;
       }
       case '--key': {
+        if (keyPath !== null) {
+          throw new CliUsageError('Flag --key may only be specified once');
+        }
         const res = consumeValue(argv, i, flag, inlineValue);
-        keyPath = res.value;
+        keyPath = assertNonBlankPath(res.value, flag);
         i = res.nextIndex;
         break;
       }
       case '--out-dir': {
         const res = consumeValue(argv, i, flag, inlineValue);
-        outDir = res.value;
+        outDir = assertNonBlankPath(res.value, flag);
         i = res.nextIndex;
         break;
       }
@@ -366,8 +388,11 @@ function parseVerifySigArgs(argv: string[]): VerifySigOptions | HelpOptions {
     const { flag, inlineValue } = splitFlag(token);
     switch (flag) {
       case '--pubkey': {
+        if (pubkeyPath !== null) {
+          throw new CliUsageError('Flag --pubkey may only be specified once');
+        }
         const res = consumeValue(argv, i, flag, inlineValue);
-        pubkeyPath = res.value;
+        pubkeyPath = assertNonBlankPath(res.value, flag);
         i = res.nextIndex;
         break;
       }

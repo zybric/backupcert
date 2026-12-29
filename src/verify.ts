@@ -4,7 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { VerifyOptions } from './args.js';
-import { evaluateRowAssertion, evaluateRtoTarget } from './assertions.js';
+import { evaluateRowAssertion, evaluateRtoTarget, RowAssertionInventoryEntry } from './assertions.js';
 import {
   generateEd25519KeyPair,
   loadPrivateKey,
@@ -22,6 +22,7 @@ import {
   queryPostgresVersion,
   remainingTimeoutMs,
   restoreBackupIntoContainer,
+  RestoredTableInventoryEntry,
   runReadOnlySqlAssertion,
   setupReadOnlyAssertionRole,
   startEphemeralPostgres,
@@ -29,6 +30,7 @@ import {
 } from './docker.js';
 import { resolveBackupFormatFromHandle } from './format.js';
 import { renderHtmlReport, renderMarkdownReport } from './renderers.js';
+import { stripUnsafeControlAndBidi } from './sanitize.js';
 import {
   AssertionResult,
   BackupCertReport,
@@ -79,7 +81,7 @@ export interface ReportBuildInput {
     noPrivileges?: boolean;
     diagnostics?: RestoreFailureDiagnostic[];
   };
-  tables: TableInventoryEntry[];
+  tables: ReadonlyArray<RowAssertionInventoryEntry>;
   extensions?: ExtensionInventoryEntry[];
   assertions: AssertionResult[];
   signing: {
@@ -109,12 +111,33 @@ export function buildAndSignVerificationReport(input: ReportBuildInput): SignedR
     });
   }
 
-  const uniqueSchemas = new Set(input.tables.map((t) => t.schema));
-  const emptyTableCount = input.tables.filter((t) => t.rowCount === 0).length;
-  const totalRows = input.tables.reduce((acc, t) => acc + t.rowCount, 0);
+  const uniqueSchemas = new Set(input.tables.map((t) => t.rawSchema ?? t.schema));
+  const sanitizedTables: TableInventoryEntry[] = input.tables.map((t) => ({
+    schema: stripUnsafeControlAndBidi(t.schema),
+    table: stripUnsafeControlAndBidi(t.table),
+    columnCount: t.columnCount,
+    rowCount: t.rowCount,
+  }));
+  const sanitizedExtensions: ExtensionInventoryEntry[] = input.extensions
+    ? input.extensions.map((ext) => ({
+        name: stripUnsafeControlAndBidi(ext.name),
+        version: stripUnsafeControlAndBidi(ext.version),
+        schema: ext.schema !== null ? stripUnsafeControlAndBidi(ext.schema) : null,
+      }))
+    : [];
+  const sanitizedAssertions: AssertionResult[] = assertions.map((a) => ({
+    type: a.type,
+    name: stripUnsafeControlAndBidi(a.name),
+    passed: a.passed,
+    expected: stripUnsafeControlAndBidi(a.expected),
+    actual: typeof a.actual === 'string' ? stripUnsafeControlAndBidi(a.actual) : a.actual,
+    detail: stripUnsafeControlAndBidi(a.detail),
+  }));
+  const emptyTableCount = sanitizedTables.filter((t) => t.rowCount === 0).length;
+  const totalRows = sanitizedTables.reduce((acc, t) => acc + t.rowCount, 0);
   const defaultSpec = buildRestoreInvocationSpec(input.backup.formatUsed);
 
-  const allAssertionsPassed = assertions.every((a) => a.passed);
+  const allAssertionsPassed = sanitizedAssertions.every((a) => a.passed);
   const rtoPassed = rtoWithinTarget === null ? true : rtoWithinTarget;
   const status: 'PASS' | 'FAIL' =
     input.restore.success && allAssertionsPassed && rtoPassed ? 'PASS' : 'FAIL';
@@ -124,15 +147,24 @@ export function buildAndSignVerificationReport(input: ReportBuildInput): SignedR
       name: TOOL_NAME,
       version: TOOL_VERSION,
     },
-    drillId: input.drillId ?? crypto.randomUUID(),
-    timestampUtc: input.timestampUtc ?? new Date().toISOString(),
-    label: input.label,
+    drillId: stripUnsafeControlAndBidi(input.drillId ?? crypto.randomUUID()),
+    timestampUtc: stripUnsafeControlAndBidi(input.timestampUtc ?? new Date().toISOString()),
+    label: input.label !== null ? stripUnsafeControlAndBidi(input.label) : null,
     status,
-    frameworks: input.frameworks,
-    backup: input.backup,
+    frameworks: input.frameworks.map((fw) => stripUnsafeControlAndBidi(fw)),
+    backup: {
+      fileName: stripUnsafeControlAndBidi(input.backup.fileName),
+      sizeBytes: input.backup.sizeBytes,
+      sha256: input.backup.sha256,
+      detectedFormat: input.backup.detectedFormat,
+      formatUsed: input.backup.formatUsed,
+    },
     environment: {
-      pgImage: input.environment.pgImage,
-      postgresVersion: input.environment.postgresVersion,
+      pgImage: stripUnsafeControlAndBidi(input.environment.pgImage),
+      postgresVersion:
+        input.environment.postgresVersion !== null
+          ? stripUnsafeControlAndBidi(input.environment.postgresVersion)
+          : null,
       networkMode: 'none',
       containerDestroyed: input.environment.containerDestroyed,
       keepContainer: input.environment.keepContainer,
@@ -148,23 +180,31 @@ export function buildAndSignVerificationReport(input: ReportBuildInput): SignedR
     restore: {
       success: input.restore.success,
       exitCode: input.restore.exitCode,
-      errorSummary: input.restore.errorSummary,
+      errorSummary:
+        input.restore.errorSummary !== null
+          ? stripUnsafeControlAndBidi(input.restore.errorSummary, { preserveNewlines: true })
+          : null,
       tool: input.restore.tool ?? defaultSpec.tool,
-      flags: input.restore.flags ? [...input.restore.flags] : [...defaultSpec.flags],
+      flags: (input.restore.flags ?? defaultSpec.flags).map((f) => stripUnsafeControlAndBidi(f)),
       exitOnError: input.restore.exitOnError ?? defaultSpec.exitOnError,
       noOwner: input.restore.noOwner ?? defaultSpec.noOwner,
       noPrivileges: input.restore.noPrivileges ?? defaultSpec.noPrivileges,
-      diagnostics: input.restore.diagnostics ? [...input.restore.diagnostics] : [],
+      diagnostics: input.restore.diagnostics
+        ? input.restore.diagnostics.map((d) => ({
+            code: d.code,
+            hint: stripUnsafeControlAndBidi(d.hint),
+          }))
+        : [],
     },
     inventory: {
       schemaCount: uniqueSchemas.size,
-      tableCount: input.tables.length,
+      tableCount: sanitizedTables.length,
       emptyTableCount,
       totalRows,
-      tables: input.tables,
-      extensions: input.extensions ? [...input.extensions] : [],
+      tables: sanitizedTables,
+      extensions: sanitizedExtensions,
     },
-    assertions,
+    assertions: sanitizedAssertions,
     signing: {
       keyMode: input.signing.keyMode,
       algorithm: 'Ed25519',
@@ -300,7 +340,7 @@ export async function assertSafeOutputDirectory(
   outDir: string,
   options?: { mustExist?: boolean },
 ): Promise<string> {
-  if (outDir.length === 0) {
+  if (outDir.trim().length === 0) {
     throw new Error('Output directory path must not be empty');
   }
   const outDirAbs = path.resolve(outDir);
@@ -543,7 +583,7 @@ export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyW
           remainingTimeoutMs(deadlineMs),
         );
 
-        let tables: TableInventoryEntry[] = [];
+        let tables: RestoredTableInventoryEntry[] = [];
         let extensions: ExtensionInventoryEntry[] = [];
         const assertionResults: AssertionResult[] = [];
 
