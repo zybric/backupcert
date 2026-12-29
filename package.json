@@ -1,6 +1,6 @@
 {
   "name": "backupcert",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-egress PostgreSQL backup restore verification CLI with Ed25519 signed compliance evidence",
   "license": "MIT",
   "author": "Zybric <support@backupcert.com>",

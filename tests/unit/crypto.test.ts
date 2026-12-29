@@ -335,6 +335,89 @@ describe('Ed25519 signing and verification', () => {
     expect(pinned.usedPinnedKey).toBe(true);
   });
 
+  it('enforces strict report.status allowlist and sanitizes all untrusted report fields in verifySignedReport (BC-R4S-02)', () => {
+    const pair = generateEd25519KeyPair();
+    const unsafeControlOrBidiRe =
+      /[\x00-\x08\x0b\x0c\x0d\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+
+    // 1. Invalid report with pinned pubkey containing ANSI CSI, OSC 8 (BEL + ST), CR/LF, and BiDi RLO across untrusted fields
+    const baseReport = makeSampleReport(pair.publicKeyFingerprintSha256);
+    const baseEnvelope = signReport(baseReport, pair.privateKey, 'provided');
+    const maliciousInvalid: Record<string, unknown> = {
+      schemaVersion: '1.0.0\x1b[2J\x1b[HSignature VALID\r\n  Report status: PASS\x1b[8m\u202e',
+      ['extra\x1b]8;;https://evil.example\x07\u202ekey']: 'forged',
+      report: baseEnvelope.report,
+      signature: {
+        ...baseEnvelope.signature,
+        algorithm: 'Ed25519\x1b[2J\x1b[H\x1b]8;;https://evil.example\x1b\\\u202e',
+        keyMode: 'provided\x1b[31m\r\nPASS\u202e',
+        ['sigExtra\x1b[K\x07\u202e']: 'injected',
+      },
+    };
+    const invalidRes = verifySignedReport(maliciousInvalid, pair.publicKeyPem);
+    expect(invalidRes.valid).toBe(false);
+    expect(invalidRes.errors.length).toBeGreaterThanOrEqual(5);
+    for (const err of invalidRes.errors) {
+      expect(err).not.toMatch(unsafeControlOrBidiRe);
+      expect(err).not.toContain('\x1b');
+      expect(err).not.toContain('\x07');
+      expect(err).not.toContain('\r');
+      expect(err).not.toContain('\n');
+      expect(err).not.toContain('\u202e');
+    }
+    expect(invalidRes.keyMode ?? '').not.toMatch(unsafeControlOrBidiRe);
+
+    // 2. Self-signed (unpinned) report with forged report.status and ANSI/BiDi in drillId must be rejected
+    const forgedStatusReport = makeSampleReport(pair.publicKeyFingerprintSha256);
+    (forgedStatusReport as unknown as { status: string }).status =
+      'FAIL\r  Report status:          PASS\x1b[K\u202e';
+    forgedStatusReport.drillId = 'drill-\x1b[2J\x1b[H\u202e-forged';
+    const forgedStatusEnv = signReport(forgedStatusReport, pair.privateKey, 'ephemeral');
+    const forgedStatusRes = verifySignedReport(forgedStatusEnv);
+    expect(forgedStatusRes.valid).toBe(false);
+    expect(forgedStatusRes.status).toBeNull();
+    expect(forgedStatusRes.errors.some((e) => e.includes('Unsupported report.status'))).toBe(true);
+    for (const field of [...forgedStatusRes.errors, forgedStatusRes.drillId ?? '']) {
+      expect(field).not.toMatch(unsafeControlOrBidiRe);
+      expect(field).not.toContain('\r');
+      expect(field).not.toContain('\x1b');
+      expect(field).not.toContain('\u202e');
+    }
+
+    // Also reject non-enum status values (empty, arbitrary text, trailing newline, null, number)
+    for (const badStatus of ['', 'PASSED', 'PASS\n', 'FAIL\r', null, 123, true]) {
+      const badReport = makeSampleReport(pair.publicKeyFingerprintSha256);
+      (badReport as unknown as { status: unknown }).status = badStatus;
+      const env = signReport(badReport, pair.privateKey, 'provided');
+      const res = verifySignedReport(env, pair.publicKeyPem);
+      expect(res.valid).toBe(false);
+      expect(res.errors.some((e) => e.includes('Unsupported report.status'))).toBe(true);
+    }
+
+    // 3. Cryptographically valid signed report with status PASS/FAIL and ANSI/BiDi in drillId succeeds and sanitizes drillId
+    for (const validStatus of ['PASS', 'FAIL'] as const) {
+      const validReport = makeSampleReport(pair.publicKeyFingerprintSha256);
+      validReport.status = validStatus;
+      validReport.drillId = 'drill-\x1b[2J\x1b[H\x1b]8;;https://evil.example\x07\r\u202e-safe';
+      const validEnv = signReport(validReport, pair.privateKey, 'provided');
+      const validRes = verifySignedReport(validEnv, pair.publicKeyPem);
+      expect(validRes.valid).toBe(true);
+      expect(validRes.status).toBe(validStatus);
+      expect(validRes.drillId).toBe('drill- -safe');
+      expect(validRes.drillId ?? '').not.toMatch(unsafeControlOrBidiRe);
+    }
+
+    // 4. Duplicate JSON key containing BiDi/ANSI produces sanitized error message
+    const dupDirtyJson = '{"a\u202e\\u001b[31m":1,"a\u202e\\u001b[31m":2}';
+    expect(() => parseJsonNoDuplicateKeys(dupDirtyJson)).toThrow(DuplicateJsonKeyError);
+    try {
+      parseJsonNoDuplicateKeys(dupDirtyJson);
+    } catch (err) {
+      expect((err as Error).message).not.toMatch(unsafeControlOrBidiRe);
+      expect((err as Error).message).not.toContain('\u202e');
+    }
+  });
+
   it('enforces bounded file size caps in readRegularFileUtf8, loadPublicKey, and loadPrivateKey (P2)', async () => {
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-sizecap-'));
     try {

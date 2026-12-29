@@ -1,3 +1,4 @@
+import { stripUnsafeControlAndBidi } from './sanitize.js';
 import {
   AssertionResult,
   RowAssertionSpec,
@@ -5,6 +6,8 @@ import {
   SqlAssertionSpec,
   TableInventoryEntry,
 } from './types.js';
+
+export { stripUnsafeControlAndBidi };
 
 const IDENTIFIER_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_$]*$/;
 const ROW_ASSERTION_REGEX =
@@ -164,61 +167,6 @@ function isNumericLiteralNonZero(value: string): boolean {
   const expIdx = value.search(/[eE]/);
   const mantissa = expIdx === -1 ? value : value.slice(0, expIdx);
   return /[1-9]/.test(mantissa);
-}
-
-const SCALAR_ANSI_OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d\r\n]*(?:\x07|\x1b\\|\x9c)?/g;
-const SCALAR_ANSI_STR_CTRL_RE =
-  /(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x90\x98\x9c\x9e\x9f\r\n]*(?:\x1b\\|\x9c)?/g;
-const SCALAR_ANSI_CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
-const SCALAR_ANSI_NF_ESC_RE = /\x1b[ -/]+[0-~]/g;
-const SCALAR_ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
-const SCALAR_CTRL_AND_BIDI_RE =
-  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
-
-function stripLoneSurrogates(input: string): string {
-  let out = '';
-  for (let i = 0; i < input.length; i++) {
-    const code = input.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < input.length ? input.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        out += input[i]! + input[i + 1]!;
-        i++;
-      }
-      continue;
-    }
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      continue;
-    }
-    out += input[i]!;
-  }
-  return out;
-}
-
-/**
- * Strips ANSI CSI/OSC/DCS/nF/2-byte ESC sequences, C0/C1 control characters,
- * Unicode BiDi control characters (U+061C, U+200E..U+200F, U+202A..U+202E,
- * U+2066..U+2069), and lone UTF-16 surrogates.
- * When `preserveNewlines` is true, normalizes CRLF/CR to LF and preserves `\n` and `\t`
- * (suitable for multiline blocks); otherwise flattens `\r`, `\n`, and `\t` to spaces.
- */
-export function stripUnsafeControlAndBidi(
-  input: string,
-  options?: { preserveNewlines?: boolean },
-): string {
-  const cleaned = stripLoneSurrogates(
-    input
-      .replace(SCALAR_ANSI_OSC_RE, '')
-      .replace(SCALAR_ANSI_STR_CTRL_RE, '')
-      .replace(SCALAR_ANSI_CSI_RE, '')
-      .replace(SCALAR_ANSI_NF_ESC_RE, '')
-      .replace(SCALAR_ANSI_ESC_RE, '')
-      .replace(SCALAR_CTRL_AND_BIDI_RE, ''),
-  );
-  if (options?.preserveNewlines) {
-    return cleaned.replace(/\r\n?/g, '\n');
-  }
-  return cleaned.replace(/[\r\n\t]+/g, ' ');
 }
 
 export function sanitizeScalarValue(rawValue: string): string {
