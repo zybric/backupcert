@@ -65,6 +65,7 @@ export type ParsedCommand =
 
 const VALID_FORMATS = new Set<FormatOption>(['auto', 'custom', 'tar', 'plain', 'plain-gz']);
 const SAFE_KEY_PREFIX = /^[a-zA-Z0-9._-]+$/;
+const STRICT_DECIMAL_NUMBER_RE = /^(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 // Max timeout that fits within Node.js 32-bit signed setTimeout limit (2_147_483_647 ms).
 export const MAX_TIMEOUT_SECONDS = 2_147_483;
 
@@ -223,6 +224,11 @@ function parseVerifyArgs(argv: string[]): VerifyOptions | HelpOptions {
       }
       case '--rto-target-seconds': {
         const res = consumeValue(argv, i, flag, inlineValue);
+        if (!STRICT_DECIMAL_NUMBER_RE.test(res.value)) {
+          throw new CliUsageError(
+            `Invalid --rto-target-seconds "${res.value}". Must be a positive decimal number resolving to at least 1 ms within safe integer bounds.`,
+          );
+        }
         const parsed = Number(res.value);
         const rtoTargetMs = Math.round(parsed * 1000);
         if (
@@ -232,7 +238,7 @@ function parseVerifyArgs(argv: string[]): VerifyOptions | HelpOptions {
           rtoTargetMs < 1
         ) {
           throw new CliUsageError(
-            `Invalid --rto-target-seconds "${res.value}". Must be a positive number resolving to at least 1 ms within safe integer bounds.`,
+            `Invalid --rto-target-seconds "${res.value}". Must be a positive decimal number resolving to at least 1 ms within safe integer bounds.`,
           );
         }
         rtoTargetSeconds = parsed;

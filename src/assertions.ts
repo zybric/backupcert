@@ -36,16 +36,20 @@ export function parseRowAssertion(raw: string): RowAssertionSpec {
   }
 
   const rawSchema = match[1] ? match[1].slice(0, -1) : 'public';
-  const table = match[2] ?? '';
+  const rawTable = match[2] ?? '';
   const operator = match[3] as RowOperator;
   const countStr = match[4] ?? '';
 
   if (!isValidPgIdentifier(rawSchema)) {
     throw new AssertionValidationError(`Invalid PostgreSQL schema identifier "${rawSchema}" in "${raw}"`);
   }
-  if (!isValidPgIdentifier(table)) {
-    throw new AssertionValidationError(`Invalid PostgreSQL table identifier "${table}" in "${raw}"`);
+  if (!isValidPgIdentifier(rawTable)) {
+    throw new AssertionValidationError(`Invalid PostgreSQL table identifier "${rawTable}" in "${raw}"`);
   }
+
+  // Match PostgreSQL unquoted identifier case-folding (ASCII A-Z -> a-z).
+  const schema = rawSchema.toLowerCase();
+  const table = rawTable.toLowerCase();
 
   const expectedCount = Number(countStr);
   if (!Number.isSafeInteger(expectedCount) || expectedCount < 0) {
@@ -54,7 +58,7 @@ export function parseRowAssertion(raw: string): RowAssertionSpec {
 
   return {
     raw: trimmed,
-    schema: rawSchema,
+    schema,
     table,
     operator,
     expectedCount,
@@ -162,12 +166,54 @@ function isNumericLiteralNonZero(value: string): boolean {
   return /[1-9]/.test(mantissa);
 }
 
+const SCALAR_ANSI_OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d\r\n]*(?:\x07|\x1b\\|\x9c)?/g;
+const SCALAR_ANSI_STR_CTRL_RE =
+  /(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x90\x98\x9c\x9e\x9f\r\n]*(?:\x1b\\|\x9c)?/g;
+const SCALAR_ANSI_CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
+const SCALAR_ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
+const SCALAR_CTRL_AND_BIDI_RE =
+  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+function stripLoneSurrogates(input: string): string {
+  let out = '';
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < input.length ? input.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += input[i]! + input[i + 1]!;
+        i++;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      continue;
+    }
+    out += input[i]!;
+  }
+  return out;
+}
+
 export function sanitizeScalarValue(rawValue: string): string {
-  const singleLine = rawValue.replace(/[\r\n\t]+/g, ' ').trim();
+  const cleaned = stripLoneSurrogates(
+    rawValue
+      .replace(SCALAR_ANSI_OSC_RE, '')
+      .replace(SCALAR_ANSI_STR_CTRL_RE, '')
+      .replace(SCALAR_ANSI_CSI_RE, '')
+      .replace(SCALAR_ANSI_ESC_RE, '')
+      .replace(SCALAR_CTRL_AND_BIDI_RE, ''),
+  );
+  const singleLine = cleaned.replace(/[\r\n\t]+/g, ' ').trim();
   if (singleLine.length <= 64) {
     return singleLine;
   }
-  return `${singleLine.slice(0, 61)}...`;
+  // UTF-16 surrogate-pair-safe truncation so we never emit a lone high surrogate.
+  let cut = 61;
+  const lastCode = singleLine.charCodeAt(cut - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    cut--;
+  }
+  return `${singleLine.slice(0, cut)}...`;
 }
 
 /**

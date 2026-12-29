@@ -25,7 +25,7 @@ import {
 import { DockerUnavailableError } from './docker.js';
 import { UnsupportedBackupFormatError } from './format.js';
 import { TOOL_NAME, TOOL_VERSION, VerifySigResult } from './types.js';
-import { runVerifyWorkflow } from './verify.js';
+import { assertSafeOutputDirectory, runVerifyWorkflow } from './verify.js';
 
 export interface CliIo {
   stdout: (line: string) => void;
@@ -63,6 +63,59 @@ async function assertSafeKeyDestination(
   }
 }
 
+function hasJsonFlag(argv: string[]): boolean {
+  for (const token of argv) {
+    if (token === '--') {
+      break;
+    }
+    if (token === '--json') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function emitPreflightError(
+  io: CliIo,
+  message: string,
+  errorType: string,
+  jsonMode: boolean,
+): number {
+  if (jsonMode) {
+    io.stdout(
+      JSON.stringify({
+        status: 'ERROR',
+        error: message,
+        errorType,
+        exitCode: 2,
+      }),
+    );
+  }
+  io.stderr(`Error: ${message}`);
+  return 2;
+}
+
+async function writeFileNoFollowExclusive(
+  filePath: string,
+  content: string,
+  mode: number,
+): Promise<void> {
+  const openFlags =
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    fs.constants.O_WRONLY |
+    (fs.constants.O_NOFOLLOW ?? 0);
+  const fh = await fsp.open(filePath, openFlags, mode);
+  try {
+    await fh.writeFile(content, { encoding: 'utf8' });
+  } catch (err) {
+    await fh.close().catch(() => undefined);
+    await fsp.unlink(filePath).catch(() => undefined);
+    throw err;
+  }
+  await fh.close();
+}
+
 async function writeKeyFileAtomically(
   targetPath: string,
   content: string,
@@ -70,9 +123,12 @@ async function writeKeyFileAtomically(
   label: string,
   force: boolean,
 ): Promise<void> {
+  const parentDir = path.dirname(targetPath);
+  await assertSafeOutputDirectory(parentDir, { mustExist: true });
+
   if (!force) {
     try {
-      await fsp.writeFile(targetPath, content, { encoding: 'utf8', flag: 'wx', mode });
+      await writeFileNoFollowExclusive(targetPath, content, mode);
       return;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
@@ -83,12 +139,13 @@ async function writeKeyFileAtomically(
   }
 
   const tmpPath = path.join(
-    path.dirname(targetPath),
+    parentDir,
     `.${path.basename(targetPath)}.tmp-${process.pid}-${crypto.randomBytes(8).toString('hex')}`,
   );
-  await fsp.writeFile(tmpPath, content, { encoding: 'utf8', flag: 'wx', mode });
+  await writeFileNoFollowExclusive(tmpPath, content, mode);
   try {
-    // Re-check destination is not a symlink immediately before atomic rename
+    // Re-check directory hierarchy and destination immediately before atomic rename
+    await assertSafeOutputDirectory(parentDir, { mustExist: true });
     await assertSafeKeyDestination(targetPath, label, true);
     await fsp.rename(tmpPath, targetPath);
   } catch (err) {
@@ -98,14 +155,16 @@ async function writeKeyFileAtomically(
 }
 
 async function handleKeygen(options: KeygenOptions, io: CliIo): Promise<number> {
-  const outDirAbs = path.resolve(options.outDir);
-  await fsp.mkdir(outDirAbs, { recursive: true });
+  const outDirAbs = await assertSafeOutputDirectory(options.outDir);
 
   const privateKeyPath = path.join(outDirAbs, `${options.name}.key`);
   const publicKeyPath = path.join(outDirAbs, `${options.name}.pub`);
 
   await assertSafeKeyDestination(privateKeyPath, 'Private key', options.force);
   await assertSafeKeyDestination(publicKeyPath, 'Public key', options.force);
+
+  await fsp.mkdir(outDirAbs, { recursive: true });
+  await assertSafeOutputDirectory(outDirAbs, { mustExist: true });
 
   const pair = generateEd25519KeyPair();
 
@@ -132,8 +191,12 @@ async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<nu
   try {
     rawJson = await readRegularFileUtf8(path.resolve(options.reportPath));
   } catch (err) {
-    io.stderr(`Error: Failed to read report file "${options.reportPath}": ${(err as Error).message}`);
-    return 2;
+    return emitPreflightError(
+      io,
+      `Failed to read report file "${options.reportPath}": ${(err as Error).message}`,
+      (err as Error).name || 'Error',
+      options.json,
+    );
   }
 
   let parsed: unknown;
@@ -160,8 +223,12 @@ async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<nu
       }
       return 1;
     }
-    io.stderr(`Error: Report file "${options.reportPath}" is not valid JSON: ${(err as Error).message}`);
-    return 2;
+    return emitPreflightError(
+      io,
+      `Report file "${options.reportPath}" is not valid JSON: ${(err as Error).message}`,
+      (err as Error).name || 'SyntaxError',
+      options.json,
+    );
   }
 
   let pinnedPublicKeyPem: string | undefined;
@@ -273,6 +340,7 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       }
     }
   } catch (err) {
+    const jsonMode = hasJsonFlag(argv);
     if (
       err instanceof CliUsageError ||
       err instanceof AssertionValidationError ||
@@ -281,18 +349,16 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       err instanceof ReportFormatError ||
       err instanceof UnsupportedBackupFormatError
     ) {
-      io.stderr(`Error: ${err.message}`);
-      return 2;
+      return emitPreflightError(io, err.message, err.name, jsonMode);
     }
 
     const nodeErr = err as NodeJS.ErrnoException;
     if (nodeErr.code === 'ENOENT' || nodeErr.code === 'EACCES' || nodeErr.code === 'EISDIR') {
-      io.stderr(`Error: ${nodeErr.message}`);
-      return 2;
+      return emitPreflightError(io, nodeErr.message, nodeErr.code, jsonMode);
     }
 
-    io.stderr(`Error: ${(err as Error).message}`);
-    return 2;
+    const e = err as Error;
+    return emitPreflightError(io, e.message, e.name || 'Error', jsonMode);
   }
 }
 

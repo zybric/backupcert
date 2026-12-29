@@ -74,8 +74,23 @@ describe('CLI argument parsing', () => {
     }
   });
 
-  it('rejects invalid --rto-target-seconds values including overflow and sub-ms underflow (BC-FZ-05)', () => {
-    for (const invalid of ['0', '-10', 'abc', 'Infinity', 'NaN', '1e308', '1e16', '1e-9', '0.0004']) {
+  it('rejects invalid --rto-target-seconds values including overflow, sub-ms underflow, and non-decimal literals (BC-FZ-05 / P2)', () => {
+    for (const invalid of [
+      '0',
+      '-10',
+      'abc',
+      'Infinity',
+      'NaN',
+      '1e308',
+      '1e16',
+      '1e-9',
+      '0.0004',
+      '0x10',
+      '0X10',
+      '0o10',
+      '0b10',
+      ' 10 ',
+    ]) {
       expect(() => parseCliArgs(['verify', 'a.sql', '--rto-target-seconds', invalid])).toThrow(
         CliUsageError,
       );
@@ -616,5 +631,253 @@ describe('CLI commands: keygen and verify-sig', () => {
         expect(cap.stderr).toContain('not a regular file');
       }
     }
+  });
+
+  it('rejects symlinked --out-dir and symlinked ancestor directories in verify and keygen while allowing macOS /tmp root symlink (BC-R4-04)', async () => {
+    const validSql = path.join(tmpDir, 'valid.sql');
+    await fsp.writeFile(validSql, 'CREATE TABLE t(id INT);\n', 'utf8');
+
+    const victimDir = path.join(tmpDir, 'victim-dir');
+    await fsp.mkdir(victimDir, { recursive: true });
+    const sentinelFile = path.join(victimDir, 'backupcert.key');
+    await fsp.writeFile(sentinelFile, 'ORIGINAL_VICTIM_DATA', 'utf8');
+
+    const symlinkOut = path.join(tmpDir, 'symlink-out');
+    await fsp.symlink(victimDir, symlinkOut);
+
+    // Mock docker with a call counter to prove 0 Docker calls occur on symlink rejection
+    const mockBinDir = path.join(tmpDir, 'mock-bin-r4-04');
+    const dockerCallsLog = path.join(tmpDir, 'docker-calls.log');
+    await fsp.mkdir(mockBinDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(mockBinDir, 'docker'),
+      `#!/bin/sh\necho "$*" >> "${dockerCallsLog}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+    try {
+      // 1. verify --out-dir <symlink>
+      const capVerifyDirect = createMemoryIo();
+      expect(
+        await runCli(['verify', validSql, '--out-dir', symlinkOut, '--json'], capVerifyDirect.io),
+      ).toBe(2);
+      expect(capVerifyDirect.stderr).toContain('symbolic link');
+      const errJson1 = JSON.parse(capVerifyDirect.stdout) as { status: string; exitCode: number };
+      expect(errJson1.status).toBe('ERROR');
+      expect(errJson1.exitCode).toBe(2);
+
+      // 2. verify --out-dir <symlink>/sub
+      const capVerifySub = createMemoryIo();
+      expect(
+        await runCli(
+          ['verify', validSql, '--out-dir', path.join(symlinkOut, 'sub')],
+          capVerifySub.io,
+        ),
+      ).toBe(2);
+      expect(capVerifySub.stderr).toContain('symbolic link');
+
+      // 3. keygen --out-dir <symlink> --force
+      const capKeygenDirect = createMemoryIo();
+      expect(
+        await runCli(['keygen', '--out-dir', symlinkOut, '--force'], capKeygenDirect.io),
+      ).toBe(2);
+      expect(capKeygenDirect.stderr).toContain('symbolic link');
+
+      // 4. keygen --out-dir <symlink>/sub
+      const capKeygenSub = createMemoryIo();
+      expect(
+        await runCli(['keygen', '--out-dir', path.join(symlinkOut, 'sub')], capKeygenSub.io),
+      ).toBe(2);
+      expect(capKeygenSub.stderr).toContain('symbolic link');
+
+      // Verify zero writes, zero subdirectories created, and 0 Docker calls
+      expect(await fsp.readFile(sentinelFile, 'utf8')).toBe('ORIGINAL_VICTIM_DATA');
+      expect(await fsp.readdir(victimDir)).toEqual(['backupcert.key']);
+      await expect(fsp.lstat(dockerCallsLog)).rejects.toThrow();
+    } finally {
+      process.env.PATH = prevPath;
+    }
+
+    // Regression check: paths beneath /tmp (symlinked /tmp -> /private/tmp on macOS) MUST succeed
+    const tmpBase = await fsp.mkdtemp(path.join('/tmp', 'backupcert-r4-04-'));
+    try {
+      const keyOut = path.join(tmpBase, 'keys-sub');
+      const capMacTmp = createMemoryIo();
+      expect(await runCli(['keygen', '--out-dir', keyOut, '--name', 'ok'], capMacTmp.io)).toBe(0);
+      const stat = await fsp.stat(path.join(keyOut, 'ok.key'));
+      expect(stat.mode & 0o777).toBe(0o600);
+    } finally {
+      await fsp.rm(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects >4096 B FCOMMENT gzipped PGDMP at preflight with exit 2 and 0 Docker calls (BC-R4-05) and redacts spoofed psql: PII end-to-end in reports (BC-R4-01)', async () => {
+    const mockBinDir = path.join(tmpDir, 'mock-bin-r4-e2e');
+    const dockerCallsLog = path.join(tmpDir, 'docker-e2e-calls.log');
+    await fsp.mkdir(mockBinDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(mockBinDir, 'docker'),
+      [
+        '#!/bin/sh',
+        `echo "$*" >> "${dockerCallsLog}"`,
+        'cmd="$1"',
+        'case "$cmd" in',
+        '  info) echo "27.0.0"; exit 0 ;;',
+        '  run) echo "mock-cid-r4"; exit 0 ;;',
+        '  rm) exit 0 ;;',
+        '  inspect) exit 1 ;;',
+        '  exec)',
+        '    case "$*" in',
+        '      *pg_isready*) exit 0 ;;',
+        '      *"SELECT 1"*) echo "1"; exit 0 ;;',
+        '      *"SELECT version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *ON_ERROR_STOP=1*)',
+        '        cat >/dev/null',
+        '        printf "%s\\n" \'DETAIL:  Failing row contains (1, ok)).\' \'psql:stdin:1: NOTICE: PII_SSN_999_88_7777_L1\' \'MORE_PII_SSN_999_88_7777_L2\' \').\' >&2',
+        '        exit 3 ;;',
+        '      *) exit 0 ;;',
+        '    esac',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    // Build gzipped PGDMP with 4500-byte RFC 1952 FCOMMENT header (FLG = 0x10)
+    const rawDeflatePgdmp = zlib.deflateRawSync(Buffer.from('PGDMP\x01\x0e\x00custom-dump', 'binary'));
+    const headerPgdmp = Buffer.concat([
+      Buffer.from([0x1f, 0x8b, 0x08, 0x10, 0, 0, 0, 0, 0, 0xff]),
+      Buffer.from('c'.repeat(4500), 'latin1'),
+      Buffer.from([0x00]),
+      rawDeflatePgdmp,
+      Buffer.alloc(8, 0),
+    ]);
+    const disguisedPath = path.join(tmpDir, 'disguised-large-hdr.sql.gz');
+    await fsp.writeFile(disguisedPath, headerPgdmp);
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+    try {
+      // 1. BC-R4-05: must reject at preflight with exit 2 and 0 Docker calls
+      const capR405 = createMemoryIo();
+      const codeR405 = await runCli(
+        ['verify', disguisedPath, '--out-dir', path.join(tmpDir, 'out-r4-05'), '--json'],
+        capR405.io,
+      );
+      expect(codeR405).toBe(2);
+      expect(capR405.stderr).toContain('PGDMP');
+      const jsonR405 = JSON.parse(capR405.stdout) as { status: string; errorType: string; exitCode: number };
+      expect(jsonR405.status).toBe('ERROR');
+      expect(jsonR405.errorType).toBe('UnsupportedBackupFormatError');
+      expect(jsonR405.exitCode).toBe(2);
+      await expect(fsp.lstat(dockerCallsLog)).rejects.toThrow();
+
+      // 1b. PR #7 P1-1: multi-member concatenated gzip (empty + PGDMP and split PGDM + P)
+      //     must reject at preflight with exit 2 and 0 Docker calls
+      const multiEmptyPgdmp = path.join(tmpDir, 'multi-empty-pgdmp.sql.gz');
+      await fsp.writeFile(
+        multiEmptyPgdmp,
+        Buffer.concat([
+          zlib.gzipSync(Buffer.alloc(0)),
+          zlib.gzipSync(Buffer.from('PGDMP\x01\x0e\x00rest', 'binary')),
+        ]),
+      );
+      const capMulti1 = createMemoryIo();
+      expect(
+        await runCli(['verify', multiEmptyPgdmp, '--out-dir', path.join(tmpDir, 'out-multi1'), '--json'], capMulti1.io),
+      ).toBe(2);
+      expect(capMulti1.stderr).toContain('PGDMP');
+
+      const multiSplitPgdmp = path.join(tmpDir, 'multi-split-pgdmp.sql.gz');
+      await fsp.writeFile(
+        multiSplitPgdmp,
+        Buffer.concat([
+          zlib.gzipSync(Buffer.from('PGDM', 'binary')),
+          zlib.gzipSync(Buffer.from('P\x01\x0e\x00rest', 'binary')),
+        ]),
+      );
+      const capMulti2 = createMemoryIo();
+      expect(
+        await runCli(['verify', multiSplitPgdmp, '--out-dir', path.join(tmpDir, 'out-multi2'), '--json'], capMulti2.io),
+      ).toBe(2);
+      expect(capMulti2.stderr).toContain('PGDMP');
+
+      // Exact 4096 B empty Member 1 + Member 2 PGDMP must also reject at preflight with 0 Docker calls
+      const exact4096Empty = Buffer.concat([
+        Buffer.from([0x1f, 0x8b, 0x08, 0x10, 0, 0, 0, 0, 0, 0xff]),
+        Buffer.from('c'.repeat(4075), 'latin1'),
+        Buffer.from([0x00]),
+        zlib.deflateRawSync(Buffer.alloc(0)),
+        Buffer.alloc(8, 0),
+      ]);
+      expect(exact4096Empty.length).toBe(4096);
+      const multiExact4096 = path.join(tmpDir, 'multi-exact-4096-pgdmp.sql.gz');
+      await fsp.writeFile(
+        multiExact4096,
+        Buffer.concat([exact4096Empty, zlib.gzipSync(Buffer.from('PGDMP\x01\x0e\x00rest', 'binary'))]),
+      );
+      const capMulti3 = createMemoryIo();
+      expect(
+        await runCli(['verify', multiExact4096, '--out-dir', path.join(tmpDir, 'out-multi3'), '--json'], capMulti3.io),
+      ).toBe(2);
+      expect(capMulti3.stderr).toContain('PGDMP');
+      await expect(fsp.lstat(dockerCallsLog)).rejects.toThrow();
+
+      // 2. BC-R4-01 end-to-end: mock docker emits spoofed psql: line inside Failing row contains ->
+      //    zero PII in .json, .md, and .html reports
+      const validSql = path.join(tmpDir, 'trigger-r4-01.sql');
+      await fsp.writeFile(validSql, 'SELECT 1;\n', 'utf8');
+      const outR401 = path.join(tmpDir, 'out-r4-01');
+      const capR401 = createMemoryIo();
+      const codeR401 = await runCli(['verify', validSql, '--out-dir', outR401, '--json'], capR401.io);
+      expect(codeR401).toBe(1);
+
+      for (const reportFile of [
+        'backupcert-report.json',
+        'backupcert-report.md',
+        'backupcert-report.html',
+      ]) {
+        const content = await fsp.readFile(path.join(outR401, reportFile), 'utf8');
+        expect(content, reportFile).not.toContain('PII_SSN_999_88_7777_L1');
+        expect(content, reportFile).not.toContain('MORE_PII_SSN_999_88_7777_L2');
+        expect(content, reportFile).toContain('[REDACTED]');
+      }
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+
+  it('emits structured JSON on --json preflight errors for verify and verify-sig (P2)', async () => {
+    const capVerifyErr = createMemoryIo();
+    expect(
+      await runCli(['verify', path.join(tmpDir, 'missing.sql'), '--json'], capVerifyErr.io),
+    ).toBe(2);
+    const verifyErrObj = JSON.parse(capVerifyErr.stdout) as {
+      status: string;
+      error: string;
+      exitCode: number;
+    };
+    expect(verifyErrObj.status).toBe('ERROR');
+    expect(verifyErrObj.exitCode).toBe(2);
+    expect(verifyErrObj.error.length).toBeGreaterThan(0);
+
+    const capSigMissing = createMemoryIo();
+    expect(
+      await runCli(['verify-sig', path.join(tmpDir, 'missing.json'), '--json'], capSigMissing.io),
+    ).toBe(2);
+    const sigMissingObj = JSON.parse(capSigMissing.stdout) as { status: string; exitCode: number };
+    expect(sigMissingObj.status).toBe('ERROR');
+    expect(sigMissingObj.exitCode).toBe(2);
+
+    const badJson = path.join(tmpDir, 'corrupt.json');
+    await fsp.writeFile(badJson, '{bad', 'utf8');
+    const capSigBad = createMemoryIo();
+    expect(await runCli(['verify-sig', badJson, '--json'], capSigBad.io)).toBe(2);
+    const sigBadObj = JSON.parse(capSigBad.stdout) as { status: string; exitCode: number };
+    expect(sigBadObj.status).toBe('ERROR');
+    expect(sigBadObj.exitCode).toBe(2);
   });
 });

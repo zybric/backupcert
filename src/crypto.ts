@@ -163,48 +163,107 @@ export function parseJsonNoDuplicateKeys(rawJson: string): unknown {
 }
 
 /**
- * Deterministic recursive canonical JSON serialization with lexicographically
+ * Deterministic iterative canonical JSON serialization with lexicographically
  * sorted object keys (UTF-16 code unit order, locale-independent).
+ * Uses an explicit heap stack so deeply nested JSON cannot overflow the JS call stack.
  */
-export function canonicalizeJson(value: unknown): string {
-  if (value === null) {
-    return 'null';
-  }
+export function canonicalizeJson(rootValue: unknown): string {
+  type Frame =
+    | { kind: 'array'; items: unknown[]; index: number }
+    | { kind: 'object'; record: Record<string, unknown>; keys: string[]; index: number };
 
-  const valueType = typeof value;
-  if (valueType === 'boolean' || valueType === 'string') {
-    return JSON.stringify(value);
-  }
+  const out: string[] = [];
+  const stack: Frame[] = [];
+  const activeObjects = new Set<object>();
 
-  if (valueType === 'number') {
-    if (!Number.isFinite(value as number)) {
-      throw new Error('Cannot canonicalize non-finite number');
+  const emitValue = (value: unknown, inArray: boolean): void => {
+    if (value === null || (inArray && value === undefined)) {
+      out.push('null');
+      return;
     }
-    if (Object.is(value, -0)) {
-      return '0';
+
+    const valueType = typeof value;
+    if (valueType === 'boolean' || valueType === 'string') {
+      out.push(JSON.stringify(value));
+      return;
     }
-    return JSON.stringify(value);
-  }
 
-  if (Array.isArray(value)) {
-    const items = value.map((item) => (item === undefined ? 'null' : canonicalizeJson(item)));
-    return `[${items.join(',')}]`;
-  }
-
-  if (valueType === 'object') {
-    if (value instanceof Date) {
-      return JSON.stringify(value.toISOString());
+    if (valueType === 'number') {
+      if (!Number.isFinite(value as number)) {
+        throw new Error('Cannot canonicalize non-finite number');
+      }
+      if (Object.is(value, -0)) {
+        out.push('0');
+        return;
+      }
+      out.push(JSON.stringify(value));
+      return;
     }
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record)
-      .filter((k) => record[k] !== undefined)
-      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
-    const parts = keys.map((key) => `${JSON.stringify(key)}:${canonicalizeJson(record[key])}`);
-    return `{${parts.join(',')}}`;
+    if (valueType === 'object') {
+      if (value instanceof Date) {
+        out.push(JSON.stringify(value.toISOString()));
+        return;
+      }
+      const objRef = value as object;
+      if (activeObjects.has(objRef)) {
+        throw new Error('Cannot canonicalize circular structure');
+      }
+      activeObjects.add(objRef);
+
+      if (Array.isArray(value)) {
+        out.push('[');
+        stack.push({ kind: 'array', items: value, index: 0 });
+        return;
+      }
+
+      const record = value as Record<string, unknown>;
+      const keys = Object.keys(record)
+        .filter((k) => record[k] !== undefined)
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      out.push('{');
+      stack.push({ kind: 'object', record, keys, index: 0 });
+      return;
+    }
+
+    throw new Error(`Unsupported value type for canonical JSON: ${valueType}`);
+  };
+
+  emitValue(rootValue, false);
+
+  while (stack.length > 0) {
+    const top = stack[stack.length - 1]!;
+    if (top.kind === 'array') {
+      if (top.index >= top.items.length) {
+        out.push(']');
+        activeObjects.delete(top.items);
+        stack.pop();
+        continue;
+      }
+      if (top.index > 0) {
+        out.push(',');
+      }
+      const item = top.items[top.index];
+      top.index++;
+      emitValue(item, true);
+    } else {
+      if (top.index >= top.keys.length) {
+        out.push('}');
+        activeObjects.delete(top.record);
+        stack.pop();
+        continue;
+      }
+      if (top.index > 0) {
+        out.push(',');
+      }
+      const key = top.keys[top.index]!;
+      top.index++;
+      out.push(`${JSON.stringify(key)}:`);
+      emitValue(top.record[key], false);
+    }
   }
 
-  throw new Error(`Unsupported value type for canonical JSON: ${valueType}`);
+  return out.join('');
 }
 
 export function sha256Hex(data: Buffer | string): string {
