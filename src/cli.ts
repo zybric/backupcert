@@ -298,7 +298,12 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               rtoTargetMs: report.timing.rtoTargetMs,
               rtoWithinTarget: report.timing.rtoWithinTarget,
               tableCount: report.inventory.tableCount,
+              emptyTableCount: report.inventory.emptyTableCount ?? 0,
               totalRows: report.inventory.totalRows,
+              extensionCount: report.inventory.extensions?.length ?? 0,
+              restoreTool: report.restore.tool ?? null,
+              restoreFlags: report.restore.flags ?? [],
+              diagnosticCodes: (report.restore.diagnostics ?? []).map((d) => d.code),
               assertionsPassed: report.assertions.filter((a) => a.passed).length,
               assertionsTotal: report.assertions.length,
               containerDestroyed: report.environment.containerDestroyed,
@@ -311,10 +316,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           return result.exitCode;
         }
 
+        const restoreCmdDisplay = report.restore.tool
+          ? `${report.restore.tool}${report.restore.flags && report.restore.flags.length > 0 ? ` ${report.restore.flags.join(' ')}` : ''}`
+          : 'unknown';
         io.stdout(`BackupCert Verification ${report.status}`);
         io.stdout(`  Drill ID:            ${report.drillId}`);
         io.stdout(`  Backup SHA-256:      ${report.backup.sha256}`);
         io.stdout(`  Format:              ${report.backup.formatUsed} (detected: ${report.backup.detectedFormat})`);
+        io.stdout(`  Restore command:     ${restoreCmdDisplay}`);
         io.stdout(`  Measured RTO:        ${report.timing.rtoMs} ms`);
         if (report.timing.rtoTargetMs !== null) {
           io.stdout(
@@ -322,8 +331,13 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           );
         }
         io.stdout(
-          `  Inventory:           ${report.inventory.tableCount} tables, ${report.inventory.totalRows} rows`,
+          `  Inventory:           ${report.inventory.tableCount} tables (${report.inventory.emptyTableCount ?? 0} empty), ${report.inventory.totalRows} rows, ${report.inventory.extensions?.length ?? 0} extensions`,
         );
+        if (report.restore.diagnostics && report.restore.diagnostics.length > 0) {
+          io.stdout(
+            `  Diagnostics:         ${report.restore.diagnostics.map((d) => d.code).join(', ')}`,
+          );
+        }
         io.stdout(
           `  Assertions:          ${report.assertions.filter((a) => a.passed).length}/${report.assertions.length} passed`,
         );

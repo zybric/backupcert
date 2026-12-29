@@ -267,4 +267,129 @@ describe('report renderers', () => {
       expect(html).toContain(`<span class="chip">${fw}</span>`);
     }
   });
+
+  it('renders restore provenance, empty-table counts, restored extensions, and zero-PII diagnostics in Markdown and HTML with strict escaping and zero external URLs', () => {
+    const pair = generateEd25519KeyPair();
+    const envelope = buildAndSignVerificationReport({
+      drillId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      timestampUtc: '2026-12-29T12:00:00.000Z',
+      label: 'prod-rds',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'prod.dump',
+        sizeBytes: 4096,
+        sha256: 'b'.repeat(64),
+        detectedFormat: 'custom',
+        formatUsed: 'custom',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6 on x86_64-pc-linux-musl',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 600,
+        restoreDurationMs: 300,
+        verificationDurationMs: 80,
+        rtoMs: 980,
+        rtoTargetSeconds: 60,
+      },
+      restore: {
+        success: false,
+        exitCode: 1,
+        errorSummary: 'pg_restore: error: could not execute query: ERROR:  type "earth" does not exist',
+        tool: 'pg_restore',
+        flags: ['--format=c', '--no-owner', '--no-privileges', '--exit-on-error'],
+        exitOnError: true,
+        noOwner: true,
+        noPrivileges: true,
+        diagnostics: [
+          {
+            code: 'missing_extension_or_search_path',
+            hint: 'PostgreSQL could not resolve a required extension, type, function, operator, or access method.',
+          },
+        ],
+      },
+      tables: [
+        { schema: 'public', table: 'users', columnCount: 4, rowCount: 25 },
+        { schema: 'public', table: 'empty_audit_log', columnCount: 3, rowCount: 0 },
+        { schema: 'billing', table: 'empty_events', columnCount: 2, rowCount: 0 },
+      ],
+      extensions: [
+        { name: 'plpgsql', version: '1.0', schema: 'pg_catalog' },
+        { name: 'ext`<script>alert(1)</script>|x', version: '1.2<b>', schema: 'pub|lic' },
+      ],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+
+    expect(envelope.report.restore.tool).toBe('pg_restore');
+    expect(envelope.report.restore.flags).toEqual([
+      '--format=c',
+      '--no-owner',
+      '--no-privileges',
+      '--exit-on-error',
+    ]);
+    expect(envelope.report.restore.exitOnError).toBe(true);
+    expect(envelope.report.restore.noOwner).toBe(true);
+    expect(envelope.report.restore.noPrivileges).toBe(true);
+    expect(envelope.report.inventory.emptyTableCount).toBe(2);
+    expect(envelope.report.inventory.extensions).toHaveLength(2);
+
+    const md = renderMarkdownReport(envelope);
+    expect(md).toContain('`pg_restore --format=c --no-owner --no-privileges --exit-on-error`');
+    expect(md).toContain('`exitOnError=true`');
+    expect(md).toContain('`noOwner=true, noPrivileges=true`');
+    expect(md).toContain('### Restore Failure Diagnostics (Zero-PII)');
+    expect(md).toContain('| `missing_extension_or_search_path` |');
+    expect(md).toContain('Verified **2** schema(s), **3** table(s) (**2** empty), and **25** total row(s).');
+    expect(md).toContain('### Restored PostgreSQL Extensions');
+    expect(md).toContain('| `plpgsql` | `1.0` | `pg_catalog` |');
+    expect(md).toContain('``ext`<script>alert(1)</script>\\|x``');
+
+    const html = renderHtmlReport(envelope);
+    expect(html).not.toMatch(/https?:\/\//i);
+    expect(html).not.toMatch(/<script\b/i);
+    expect(html).toContain('<code>pg_restore --format=c --no-owner --no-privileges --exit-on-error</code>');
+    expect(html).toContain('<code>exitOnError=true</code>');
+    expect(html).toContain('<code>noOwner=true, noPrivileges=true</code>');
+    expect(html).toContain('Restore Failure Diagnostics (Zero-PII)');
+    expect(html).toContain('<code>missing_extension_or_search_path</code>');
+    expect(html).toContain('(<strong>2</strong> empty)');
+    expect(html).toContain('Restored PostgreSQL Extensions (Metadata Only)');
+    expect(html).toContain('<code>plpgsql</code>');
+    expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(html).toContain('1.2&lt;b&gt;');
+  });
+
+  it('renders legacy v1.0.0 reports cleanly when optional provenance, diagnostics, emptyTableCount, and extensions are absent', () => {
+    const pair = generateEd25519KeyPair();
+    const modern = makeEnvelope(10, 1000);
+    const legacy = structuredClone(modern);
+    delete legacy.report.restore.tool;
+    delete legacy.report.restore.flags;
+    delete legacy.report.restore.exitOnError;
+    delete legacy.report.restore.noOwner;
+    delete legacy.report.restore.noPrivileges;
+    delete legacy.report.restore.diagnostics;
+    delete legacy.report.inventory.emptyTableCount;
+    delete legacy.report.inventory.extensions;
+
+    expect(pair.publicKeyFingerprintSha256).toHaveLength(64);
+    const md = renderMarkdownReport(legacy);
+    expect(md).toContain('| Restore Tool & Enforced Flags | _Not recorded_ |');
+    expect(md).toContain('(**0** empty)');
+    expect(md).not.toContain('### Restored PostgreSQL Extensions');
+
+    const html = renderHtmlReport(legacy);
+    expect(html).toContain('<code>Not recorded</code>');
+    expect(html).toContain('(<strong>0</strong> empty)');
+    expect(html).not.toContain('Restored PostgreSQL Extensions');
+    expect(html).not.toMatch(/https?:\/\//i);
+  });
 });

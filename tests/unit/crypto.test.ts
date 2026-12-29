@@ -281,6 +281,35 @@ describe('Ed25519 signing and verification', () => {
       expect(res.errors.some((e) => e.includes('Invalid Ed25519 signature encoding or length'))).toBe(true);
     }
   });
+
+  it('maintains verify-sig backward compatibility for legacy v1.0.0 signed reports without optional provenance, diagnostics, emptyTableCount, or extensions fields', () => {
+    const pair = generateEd25519KeyPair();
+    const legacyReport = makeSampleReport(pair.publicKeyFingerprintSha256);
+
+    // Explicitly assert legacy shape omits all newly added optional fields
+    expect(legacyReport.restore.tool).toBeUndefined();
+    expect(legacyReport.restore.flags).toBeUndefined();
+    expect(legacyReport.restore.exitOnError).toBeUndefined();
+    expect(legacyReport.restore.noOwner).toBeUndefined();
+    expect(legacyReport.restore.noPrivileges).toBeUndefined();
+    expect(legacyReport.restore.diagnostics).toBeUndefined();
+    expect(legacyReport.inventory.emptyTableCount).toBeUndefined();
+    expect(legacyReport.inventory.extensions).toBeUndefined();
+
+    const legacyEnvelope = signReport(legacyReport, pair.privateKey, 'provided');
+    const serialized = JSON.stringify(legacyEnvelope);
+    const deserialized = parseJsonNoDuplicateKeys(serialized);
+
+    const pinned = verifySignedReport(deserialized, pair.publicKeyPem);
+    expect(pinned.valid).toBe(true);
+    expect(pinned.usedPinnedKey).toBe(true);
+    expect(pinned.errors).toEqual([]);
+
+    const unpinned = verifySignedReport(deserialized);
+    expect(unpinned.valid).toBe(true);
+    expect(unpinned.usedPinnedKey).toBe(false);
+    expect(unpinned.warning).toContain('--pubkey');
+  });
 });
 
 describe('parseJsonNoDuplicateKeys (BC-CLI-05)', () => {

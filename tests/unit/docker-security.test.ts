@@ -8,12 +8,17 @@ import { generateEd25519KeyPair, sha256File } from '../../src/crypto.js';
 import {
   buildDockerRunArgs,
   buildReadOnlyPsqlArgs,
+  buildRestoreInvocationSpec,
+  classifyRestoreDiagnostics,
   CONTAINER_MEMORY_LIMIT,
   CONTAINER_MEMORY_SWAP_LIMIT,
   CONTAINER_PIDS_LIMIT,
   CONTAINER_REQUIRED_CAPS,
+  EXTENSIONS_INVENTORY_SQL,
   INVENTORY_METADATA_ONLY_SQL,
   INVENTORY_WITH_XPATH_SQL,
+  MAX_EXTENSIONS_INVENTORY,
+  parseRestoredExtensionsJson,
   quotePgIdentifier,
   remainingTimeoutMs,
   sanitizeStderr,
@@ -3011,5 +3016,281 @@ describe('strict timeout budget and pre-generated containerName cleanup', () => 
 
     expect(destroyAsync).toHaveBeenCalledWith('cid-sticky');
     expect(out.containerDestroyed).toBe(false);
+  });
+});
+
+describe('restore provenance, pg_extension inventory, and zero-PII restore diagnostics', () => {
+  it('buildRestoreInvocationSpec enforces strict exit-on-error and ownership/privilege isolation across all formats', () => {
+    expect(buildRestoreInvocationSpec('custom')).toEqual({
+      tool: 'pg_restore',
+      flags: ['--format=c', '--no-owner', '--no-privileges', '--exit-on-error'],
+      exitOnError: true,
+      noOwner: true,
+      noPrivileges: true,
+    });
+    expect(buildRestoreInvocationSpec('tar')).toEqual({
+      tool: 'pg_restore',
+      flags: ['--format=t', '--no-owner', '--no-privileges', '--exit-on-error'],
+      exitOnError: true,
+      noOwner: true,
+      noPrivileges: true,
+    });
+    expect(buildRestoreInvocationSpec('plain')).toEqual({
+      tool: 'psql',
+      flags: ['-X', '-v', 'ON_ERROR_STOP=1'],
+      exitOnError: true,
+      noOwner: false,
+      noPrivileges: false,
+    });
+    expect(buildRestoreInvocationSpec('plain-gz')).toEqual({
+      tool: 'psql',
+      flags: ['-X', '-v', 'ON_ERROR_STOP=1'],
+      exitOnError: true,
+      noOwner: false,
+      noPrivileges: false,
+    });
+  });
+
+  it('EXTENSIONS_INVENTORY_SQL pins explicit pg_catalog qualification and parseRestoredExtensionsJson sanitizes, sorts, and bounds entries', () => {
+    expect(EXTENSIONS_INVENTORY_SQL).toContain('pg_catalog.pg_extension');
+    expect(EXTENSIONS_INVENTORY_SQL).toContain('pg_catalog.pg_namespace');
+    expect(EXTENSIONS_INVENTORY_SQL).toContain('pg_catalog.json_agg');
+    expect(EXTENSIONS_INVENTORY_SQL).toContain("'[]'::pg_catalog.json");
+
+    expect(parseRestoredExtensionsJson('')).toEqual([]);
+    expect(parseRestoredExtensionsJson('[]')).toEqual([]);
+    expect(parseRestoredExtensionsJson('{}')).toEqual([]);
+
+    const rawJson = JSON.stringify([
+      { ext_name: 'postgis', ext_version: '3.4.2', ext_schema: 'public' },
+      { ext_name: 'plpgsql', ext_version: '1.0', ext_schema: 'pg_catalog' },
+      {
+        ext_name: '\x1b[31mpg_trgm\x1b[0m\u202e',
+        ext_version: '1.6\r\n\t',
+        ext_schema: 'public\x07',
+      },
+      { ext_name: 'no_schema_ext', ext_version: '2.0', ext_schema: null },
+      { ext_name: '   ', ext_version: '1.0', ext_schema: 'public' },
+      'not-an-object',
+      null,
+    ]);
+    expect(parseRestoredExtensionsJson(rawJson)).toEqual([
+      { name: 'no_schema_ext', version: '2.0', schema: null },
+      { name: 'pg_trgm', version: '1.6', schema: 'public' },
+      { name: 'plpgsql', version: '1.0', schema: 'pg_catalog' },
+      { name: 'postgis', version: '3.4.2', schema: 'public' },
+    ]);
+
+    // Enforces upper bound MAX_EXTENSIONS_INVENTORY
+    const huge = Array.from({ length: MAX_EXTENSIONS_INVENTORY + 40 }, (_, i) => ({
+      ext_name: `ext_${String(i).padStart(4, '0')}`,
+      ext_version: '1.0',
+      ext_schema: 'public',
+    }));
+    const bounded = parseRestoredExtensionsJson(JSON.stringify(huge));
+    expect(bounded).toHaveLength(MAX_EXTENSIONS_INVENTORY);
+  });
+
+  it('classifies all 4 verified PostgreSQL restore failure classes from sanitized stderr with zero interpolated identifiers', () => {
+    const cases: Array<{
+      name: string;
+      rawStderr: string;
+      expectedCode:
+        | 'missing_extension_or_search_path'
+        | 'missing_role_or_ownership'
+        | 'timescaledb_compressed_hypertable'
+        | 'pg_version_mismatch';
+      forbiddenEchoes: string[];
+    }> = [
+      {
+        name: 'Immich #5630 missing earth type under search_path = ""',
+        rawStderr: [
+          'pg_restore: error: COPY failed for table "geodata_places": ERROR:  type "earth" does not exist',
+          'CONTEXT:  COPY geodata_places, line 1, column location: "(-122.4, 37.7) secret-home-addr"',
+          'pg_restore: error: processing of archive failed',
+        ].join('\n'),
+        expectedCode: 'missing_extension_or_search_path',
+        forbiddenEchoes: ['earth', 'geodata_places', 'secret-home-addr'],
+      },
+      {
+        name: 'Missing PostGIS extension / control file',
+        rawStderr:
+          'psql:<stdin>:19: ERROR:  extension "postgis" is not available\nDETAIL:  Could not open extension control file "/usr/share/postgresql/16/extension/postgis.control": No such file or directory.',
+        expectedCode: 'missing_extension_or_search_path',
+        forbiddenEchoes: ['postgis'],
+      },
+      {
+        name: 'Missing extension function under empty search_path',
+        rawStderr:
+          'pg_restore: error: could not execute query: ERROR:  function public.ll_to_earth(double precision, double precision) does not exist\nCommand was: CREATE INDEX idx_geo ON public.places USING gist (public.ll_to_earth(lat, lng));',
+        expectedCode: 'missing_extension_or_search_path',
+        forbiddenEchoes: ['ll_to_earth', 'idx_geo'],
+      },
+      {
+        name: 'AWS RDS missing rdsadmin role in plain SQL dump',
+        rawStderr: 'psql:<stdin>:42: ERROR:  role "rdsadmin" does not exist',
+        expectedCode: 'missing_role_or_ownership',
+        forbiddenEchoes: ['rdsadmin'],
+      },
+      {
+        name: 'Supabase missing supabase_admin role in plain SQL dump',
+        rawStderr: 'psql:<stdin>:88: ERROR:  role "supabase_admin" does not exist',
+        expectedCode: 'missing_role_or_ownership',
+        forbiddenEchoes: ['supabase_admin'],
+      },
+      {
+        name: 'CloudNativePG missing cnpg_pooler_pgbouncer role',
+        rawStderr: 'psql:<stdin>:102: ERROR:  role "cnpg_pooler_pgbouncer" does not exist',
+        expectedCode: 'missing_role_or_ownership',
+        forbiddenEchoes: ['cnpg_pooler_pgbouncer'],
+      },
+      {
+        name: 'Ownership error in plain SQL dump',
+        rawStderr: 'psql:<stdin>:120: ERROR:  must be owner of table sensitive_orders',
+        expectedCode: 'missing_role_or_ownership',
+        forbiddenEchoes: ['sensitive_orders'],
+      },
+      {
+        name: 'TimescaleDB #6515 compressed hypertable restore restriction',
+        rawStderr: [
+          'pg_restore: error: could not execute query: ERROR:  operation not supported on hypertables that have compression enabled',
+          'Command was: ALTER TABLE _timescaledb_internal._hyper_1_1_chunk ADD CONSTRAINT pk PRIMARY KEY (id);',
+        ].join('\n'),
+        expectedCode: 'timescaledb_compressed_hypertable',
+        forbiddenEchoes: ['_timescaledb_internal', '_hyper_1_1_chunk'],
+      },
+      {
+        name: 'pg_restore unsupported newer archive header version',
+        rawStderr: 'pg_restore: error: unsupported version (1.16) in file header',
+        expectedCode: 'pg_version_mismatch',
+        forbiddenEchoes: ['1.16'],
+      },
+      {
+        name: 'legacy pg_restore [archiver] unsupported version header',
+        rawStderr: 'pg_restore: [archiver] unsupported version (1.15) in file header',
+        expectedCode: 'pg_version_mismatch',
+        forbiddenEchoes: ['1.15'],
+      },
+      {
+        name: 'PostgreSQL 17 pg_dump transaction_timeout GUC on PostgreSQL 16',
+        rawStderr: 'psql:<stdin>:12: ERROR:  unrecognized configuration parameter "transaction_timeout"',
+        expectedCode: 'pg_version_mismatch',
+        forbiddenEchoes: ['transaction_timeout'],
+      },
+    ];
+
+    for (const tc of cases) {
+      const sanitized = sanitizeStderr(tc.rawStderr, []);
+      const diagnostics = classifyRestoreDiagnostics(sanitized);
+      expect(diagnostics.map((d) => d.code), tc.name).toEqual([tc.expectedCode]);
+      for (const diag of diagnostics) {
+        for (const forbidden of tc.forbiddenEchoes) {
+          expect(diag.code, `${tc.name} code`).not.toContain(forbidden);
+          expect(diag.hint, `${tc.name} hint`).not.toContain(forbidden);
+        }
+      }
+    }
+  });
+
+  it('adversarial PII inside DETAIL/CONTEXT/quoted error literals never leaks AND never spoofs restore failure diagnostics', () => {
+    const adversarialPayloads = [
+      // Prompt example 1: spoofed role error inside Failing row contains
+      [
+        'psql:<stdin>:10: ERROR:  new row for relation "users" violates check constraint "chk"',
+        'DETAIL:  Failing row contains (1, PII-SECRET-1, ERROR: role "rdsadmin" does not exist).',
+      ].join('\n'),
+      // Prompt example 2: spoofed TimescaleDB error inside DETAIL Key (...)=()
+      [
+        'psql:<stdin>:11: ERROR:  duplicate key value violates unique constraint "u_idx"',
+        'DETAIL:  Key (x)=(PII-SECRET-2 operation not supported on hypertables that have compression enabled) already exists.',
+      ].join('\n'),
+      // Spoofed extension/type error inside CONTEXT COPY row value
+      [
+        'pg_restore: error: COPY failed for table "users": ERROR:  invalid input syntax for type integer: "PII-SECRET-3"',
+        'CONTEXT:  COPY users, line 1: "ERROR: type \\"earth\\" does not exist"',
+      ].join('\n'),
+      // Spoofed version mismatch inside quoted integer literal
+      'psql:<stdin>:12: ERROR:  invalid input syntax for type integer: "pg_restore: error: unsupported version (1.16) in file header PII-SECRET-4"',
+      // Multiline Failing row contains smuggling column-0 psql/pg_restore errors for all 4 classes
+      [
+        'psql:<stdin>:13: ERROR:  new row for relation "users" violates check constraint "chk"',
+        'DETAIL:  Failing row contains (1, PII-SECRET-5',
+        'psql:<stdin>:1: ERROR:  role "rdsadmin" does not exist',
+        'psql:<stdin>:2: ERROR:  type "earth" does not exist',
+        'psql:<stdin>:3: ERROR:  operation not supported on hypertables that have compression enabled',
+        'pg_restore: error: unsupported version (1.16) in file header',
+        ').',
+      ].join('\n'),
+      // XML fail-closed DETAIL block smuggling spoofed psql errors
+      [
+        'ERROR:  invalid XML content',
+        'DETAIL:  line 1: StartTag: invalid element name',
+        '<secret>PII-SECRET-6</secret>',
+        'psql:<stdin>:1: ERROR:  role "supabase_admin" does not exist',
+        'psql:<stdin>:2: ERROR:  type "earth" does not exist',
+      ].join('\n'),
+    ];
+
+    for (const raw of adversarialPayloads) {
+      const sanitized = sanitizeStderr(raw, []);
+      expect(sanitized).not.toMatch(/PII-SECRET-\d/);
+      expect(sanitized).toContain('[REDACTED]');
+      expect(classifyRestoreDiagnostics(sanitized)).toEqual([]);
+    }
+
+    // Defense-in-depth: even if non-ERROR lines or [REDACTED] lines were passed directly,
+    // classifyRestoreDiagnostics ignores them completely.
+    expect(
+      classifyRestoreDiagnostics(
+        [
+          'DETAIL:  role "rdsadmin" does not exist',
+          'CONTEXT:  type "earth" does not exist',
+          'STATEMENT:  operation not supported on hypertables that have compression enabled',
+          'ERROR:  role "rdsadmin" does not exist [REDACTED]',
+        ].join('\n'),
+      ),
+    ).toEqual([]);
+  });
+
+  it('streams multi-member pigz-style .sql.gz files completely through streamHandleWithSha256 while preserving exact SHA-256', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-pigz-stream-'));
+    try {
+      const part1 = Buffer.from('-- PostgreSQL database dump\nCREATE TABLE public.t(id INT);\n', 'utf8');
+      const part2 = Buffer.from('INSERT INTO public.t VALUES (1);\n'.repeat(500), 'utf8');
+      const multiMemberGz = Buffer.concat([zlib.gzipSync(part1), zlib.gzipSync(part2)]);
+      const gzPath = path.join(tmpDir, 'pigz-multi.sql.gz');
+      await fsp.writeFile(gzPath, multiMemberGz);
+      const expectedDigest = await sha256File(gzPath);
+
+      const fh = await fsp.open(gzPath, 'r');
+      try {
+        const chunks: Buffer[] = [];
+        let streamErr: Error | null = null;
+        const sink = new Writable({
+          write(chunk: Buffer, _enc, cb) {
+            chunks.push(Buffer.from(chunk));
+            cb();
+          },
+        });
+        const finishPromise = new Promise<void>((resolve) => {
+          sink.on('finish', resolve);
+        });
+        const streamer = await streamHandleWithSha256(fh, sink, {
+          gzipped: true,
+          onError: (err) => {
+            streamErr = err;
+          },
+        });
+        await finishPromise;
+        const actualDigest = await streamer.finalize();
+        expect(streamErr).toBeNull();
+        expect(actualDigest).toEqual(expectedDigest);
+        expect(Buffer.concat(chunks).equals(Buffer.concat([part1, part2]))).toBe(true);
+      } finally {
+        await fh.close();
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

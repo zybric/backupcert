@@ -303,15 +303,32 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     expect(envelope.report.environment.networkMode).toBe('none');
     expect(envelope.report.environment.containerDestroyed).toBe(true);
     expect(envelope.report.timing.rtoWithinTarget).toBe(true);
+    expect(envelope.report.restore.tool).toBe('pg_restore');
+    expect(envelope.report.restore.flags).toEqual([
+      '--format=c',
+      '--no-owner',
+      '--no-privileges',
+      '--exit-on-error',
+    ]);
+    expect(envelope.report.restore.exitOnError).toBe(true);
+    expect(envelope.report.restore.noOwner).toBe(true);
+    expect(envelope.report.restore.noPrivileges).toBe(true);
+    expect(envelope.report.restore.diagnostics).toEqual([]);
+    expect(envelope.report.inventory.emptyTableCount).toBe(0);
+    expect(envelope.report.inventory.extensions?.some((e) => e.name === 'plpgsql')).toBe(true);
 
     const mdContent = await fsp.readFile(reportMdPath, 'utf8');
     expect(mdContent).toContain('e2e-custom-dump');
     expect(mdContent).toContain('SOC2-A1.3');
+    expect(mdContent).toContain('pg_restore --format=c --no-owner --no-privileges --exit-on-error');
+    expect(mdContent).toContain('`plpgsql`');
     expect(mdContent).toContain('Only `backupcert-report.json` is cryptographically signed with Ed25519');
 
     const htmlContent = await fsp.readFile(reportHtmlPath, 'utf8');
     expect(htmlContent).not.toMatch(/https?:\/\//i);
     expect(htmlContent).toContain('@media print');
+    expect(htmlContent).toContain('pg_restore --format=c --no-owner --no-privileges --exit-on-error');
+    expect(htmlContent).toContain('<code>plpgsql</code>');
     expect(htmlContent).toContain(
       'Only <code>backupcert-report.json</code> is cryptographically signed with Ed25519',
     );
@@ -356,6 +373,12 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     const envelope = JSON.parse(await fsp.readFile(reportJsonPath, 'utf8')) as SignedReportEnvelope;
     expect(envelope.report.backup.detectedFormat).toBe('plain');
     expect(envelope.report.signing.keyMode).toBe('ephemeral');
+    expect(envelope.report.restore.tool).toBe('psql');
+    expect(envelope.report.restore.flags).toEqual(['-X', '-v', 'ON_ERROR_STOP=1']);
+    expect(envelope.report.restore.exitOnError).toBe(true);
+    expect(envelope.report.restore.noOwner).toBe(false);
+    expect(envelope.report.restore.noPrivileges).toBe(false);
+    expect(envelope.report.inventory.extensions?.some((e) => e.name === 'plpgsql')).toBe(true);
 
     const verifySigRes = await runBin(['verify-sig', reportJsonPath, '--pubkey', ephemeralPubPath]);
     expect(verifySigRes.code).toBe(0);
@@ -407,6 +430,13 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     const reportJsonPath = path.join(outDir, 'backupcert-report.json');
     const envelope = JSON.parse(await fsp.readFile(reportJsonPath, 'utf8')) as SignedReportEnvelope;
     expect(envelope.report.backup.detectedFormat).toBe('tar');
+    expect(envelope.report.restore.tool).toBe('pg_restore');
+    expect(envelope.report.restore.flags).toEqual([
+      '--format=t',
+      '--no-owner',
+      '--no-privileges',
+      '--exit-on-error',
+    ]);
     expect(envelope.report.inventory.totalRows).toBe(10);
     expect((await runBin(['verify-sig', reportJsonPath, '--pubkey', pubKeyPath])).code).toBe(0);
     expect(await listManagedContainers()).toEqual([]);
@@ -599,6 +629,94 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     expect(gzEnvelope.report.status).toBe('FAIL');
     expect(gzEnvelope.report.restore.success).toBe(false);
     expect(gzEnvelope.report.environment.containerDestroyed).toBe(true);
+    expect(await listManagedContainers()).toEqual([]);
+  });
+
+  it('captures restored pg_extension inventory and empty-table counts, and emits zero-PII missing_role_or_ownership diagnostics on managed-Postgres role errors', async () => {
+    // 1. Plain SQL backup with contrib extension (pg_trgm) and 1 populated + 1 empty table
+    const extSqlPath = path.join(workDir, 'extensions-and-empty.sql');
+    await fsp.writeFile(
+      extSqlPath,
+      [
+        'CREATE EXTENSION IF NOT EXISTS pg_trgm;',
+        'CREATE TABLE public.docs (id SERIAL PRIMARY KEY, title TEXT NOT NULL);',
+        'CREATE TABLE public.empty_audit_log (id SERIAL PRIMARY KEY, event TEXT);',
+        "INSERT INTO public.docs (title) VALUES ('handbook'), ('runbook');",
+      ].join('\n'),
+      'utf8',
+    );
+
+    const extOutDir = path.join(workDir, 'out-ext-empty');
+    const extRes = await runBin([
+      'verify',
+      extSqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      extOutDir,
+      '--json',
+    ]);
+    expect(extRes.code).toBe(0);
+
+    const extReportPath = path.join(extOutDir, 'backupcert-report.json');
+    const extEnvelope = JSON.parse(
+      await fsp.readFile(extReportPath, 'utf8'),
+    ) as SignedReportEnvelope;
+    expect(extEnvelope.report.status).toBe('PASS');
+    expect(extEnvelope.report.inventory.tableCount).toBe(2);
+    expect(extEnvelope.report.inventory.emptyTableCount).toBe(1);
+    expect(extEnvelope.report.inventory.totalRows).toBe(2);
+    expect(extEnvelope.report.inventory.extensions?.some((e) => e.name === 'pg_trgm')).toBe(true);
+    expect(extEnvelope.report.inventory.extensions?.some((e) => e.name === 'plpgsql')).toBe(true);
+    expect((await runBin(['verify-sig', extReportPath, '--pubkey', pubKeyPath])).code).toBe(0);
+
+    // 2. Plain SQL backup with managed-Postgres missing role (rdsadmin) fails closed and emits diagnostic
+    const rdsRoleSqlPath = path.join(workDir, 'rds-missing-role.sql');
+    await fsp.writeFile(
+      rdsRoleSqlPath,
+      [
+        'CREATE TABLE public.accounts (id INT PRIMARY KEY);',
+        'ALTER TABLE public.accounts OWNER TO rdsadmin;',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const rdsOutDir = path.join(workDir, 'out-rds-role-fail');
+    const rdsRes = await runBin([
+      'verify',
+      rdsRoleSqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      rdsOutDir,
+      '--json',
+    ]);
+    expect(rdsRes.code).toBe(1);
+
+    const rdsReportPath = path.join(rdsOutDir, 'backupcert-report.json');
+    const rdsEnvelope = JSON.parse(
+      await fsp.readFile(rdsReportPath, 'utf8'),
+    ) as SignedReportEnvelope;
+    expect(rdsEnvelope.report.status).toBe('FAIL');
+    expect(rdsEnvelope.report.restore.success).toBe(false);
+    expect(rdsEnvelope.report.restore.tool).toBe('psql');
+    expect(rdsEnvelope.report.restore.exitOnError).toBe(true);
+    expect(rdsEnvelope.report.restore.diagnostics?.map((d) => d.code)).toEqual([
+      'missing_role_or_ownership',
+    ]);
+    expect(rdsEnvelope.report.restore.diagnostics?.[0]?.hint).not.toContain('rdsadmin');
+
+    const rdsMd = await fsp.readFile(path.join(rdsOutDir, 'backupcert-report.md'), 'utf8');
+    const rdsHtml = await fsp.readFile(path.join(rdsOutDir, 'backupcert-report.html'), 'utf8');
+    expect(rdsMd).toContain('missing_role_or_ownership');
+    expect(rdsHtml).toContain('missing_role_or_ownership');
+    expect(rdsHtml).not.toMatch(/https?:\/\//i);
+
+    expect((await runBin(['verify-sig', rdsReportPath, '--pubkey', pubKeyPath])).code).toBe(0);
     expect(await listManagedContainers()).toEqual([]);
   });
 });
