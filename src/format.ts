@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import { Transform } from 'node:stream';
 import zlib from 'node:zlib';
 import { BackupFormat, FormatOption } from './types.js';
 
@@ -10,6 +11,8 @@ const HEADER_READ_BYTES = 4096;
 export const MAX_GZIP_HEADER_BYTES = 128 * 1024;
 export const MAX_GZIP_PREFLIGHT_MEMBERS = 64;
 export const MAX_GZIP_PREFLIGHT_DEFLATE_BYTES = 64 * 1024;
+export const TAR_BLOCK_SIZE = 512;
+export const MAX_TAR_PAX_HEADER_BYTES = 256 * 1024;
 const MAX_GZIP_PEEK_OUTPUT_BYTES = 64 * 1024;
 const GZIP_PEEK_SLICE_BYTES = 512;
 const GZIP_MIN_MAGIC_INSPECT_BYTES = 262;
@@ -20,6 +23,417 @@ export class UnsupportedBackupFormatError extends Error {
     super(message);
     this.name = 'UnsupportedBackupFormatError';
   }
+}
+
+export class TarValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TarValidationError';
+  }
+}
+
+function isAllZeroTarBlock(block: Buffer): boolean {
+  for (let i = 0; i < TAR_BLOCK_SIZE; i++) {
+    if (block[i] !== 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Strictly parses a POSIX ASCII octal header field (optional leading spaces,
+ * one or more octal digits [0-7], optional trailing spaces/NULs only).
+ * Rejects empty fields, invalid bytes, negative signs, and safe-integer overflow.
+ */
+function parseTarOctalStrict(field: Buffer, fieldName: string): number {
+  let i = 0;
+  while (i < field.length && field[i] === 0x20) {
+    i++;
+  }
+
+  let digits = 0;
+  let val = 0n;
+  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+
+  while (i < field.length) {
+    const b = field[i] ?? 0;
+    if (b >= 0x30 && b <= 0x37) {
+      val = (val << 3n) | BigInt(b - 0x30);
+      if (val > maxSafe) {
+        throw new TarValidationError(`Invalid tar archive: ${fieldName} exceeds safe integer limit`);
+      }
+      digits++;
+      i++;
+    } else {
+      break;
+    }
+  }
+
+  if (digits === 0) {
+    throw new TarValidationError(`Invalid tar archive: missing or invalid ${fieldName}`);
+  }
+
+  while (i < field.length) {
+    const b = field[i] ?? 0;
+    if (b !== 0x00 && b !== 0x20) {
+      throw new TarValidationError(`Invalid tar archive: malformed ${fieldName}`);
+    }
+    i++;
+  }
+
+  return Number(val);
+}
+
+function verifyTarHeaderChecksum(header: Buffer): void {
+  const declared = parseTarOctalStrict(header.subarray(148, 156), 'header checksum');
+  let unsignedSum = 0;
+  for (let i = 0; i < TAR_BLOCK_SIZE; i++) {
+    unsignedSum += i >= 148 && i < 156 ? 0x20 : (header[i] ?? 0);
+  }
+  if (declared !== unsignedSum) {
+    throw new TarValidationError('Invalid tar archive: header checksum mismatch');
+  }
+}
+
+/**
+ * Parses a tar member size from header bytes 124..135, supporting standard
+ * POSIX ASCII octal and GNU non-negative base-256 binary encoding (high bit 0x80).
+ */
+function parseTarHeaderSize(header: Buffer): number {
+  const field = header.subarray(124, 136);
+  const firstByte = field[0] ?? 0;
+
+  if ((firstByte & 0x80) !== 0) {
+    // GNU base-256 encoding: bit 6 (0x40) indicates a negative two's complement value.
+    if ((firstByte & 0x40) !== 0) {
+      throw new TarValidationError('Invalid tar archive: negative GNU base-256 member size');
+    }
+    let val = BigInt(firstByte & 0x7f);
+    const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+    for (let i = 1; i < field.length; i++) {
+      val = (val << 8n) | BigInt(field[i] ?? 0);
+      if (val > maxSafe) {
+        throw new TarValidationError(
+          'Invalid tar archive: GNU base-256 member size exceeds safe integer limit',
+        );
+      }
+    }
+    return Number(val);
+  }
+
+  return parseTarOctalStrict(field, 'member size');
+}
+
+/**
+ * Strictly parses POSIX PAX extended header records (`<len> <key>=<value>\n`)
+ * from a bounded payload buffer and extracts any `size=<decimal>` override.
+ */
+function parsePaxExtendedHeaderSize(
+  paxPayload: Buffer,
+  isGlobal: boolean,
+): { hasSize: boolean; size: number | null } {
+  let offset = 0;
+  let hasSize = false;
+  let size: number | null = null;
+  const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+
+  while (offset < paxPayload.length) {
+    const scanLimit = Math.min(paxPayload.length, offset + 12);
+    let spaceIdx = -1;
+    for (let i = offset; i < scanLimit; i++) {
+      const b = paxPayload[i] ?? 0;
+      if (b === 0x20) {
+        spaceIdx = i;
+        break;
+      }
+      if (b < 0x30 || b > 0x39) {
+        throw new TarValidationError(
+          'Invalid tar archive: malformed PAX extended header record length',
+        );
+      }
+    }
+    if (spaceIdx <= offset) {
+      throw new TarValidationError(
+        'Invalid tar archive: malformed PAX extended header record length',
+      );
+    }
+
+    const lenDigits = spaceIdx - offset;
+    const recordLen = Number(paxPayload.subarray(offset, spaceIdx).toString('ascii'));
+    if (
+      !Number.isSafeInteger(recordLen) ||
+      recordLen < lenDigits + 3 ||
+      offset + recordLen > paxPayload.length ||
+      paxPayload[offset + recordLen - 1] !== 0x0a
+    ) {
+      throw new TarValidationError(
+        'Invalid tar archive: truncated or invalid PAX extended header record',
+      );
+    }
+
+    const body = paxPayload.subarray(spaceIdx + 1, offset + recordLen - 1);
+    const eqIdx = body.indexOf(0x3d);
+    if (eqIdx <= 0) {
+      throw new TarValidationError(
+        'Invalid tar archive: malformed PAX extended header key/value entry',
+      );
+    }
+
+    const key = body.subarray(0, eqIdx).toString('utf8');
+    if (key === 'size') {
+      const valStr = body.subarray(eqIdx + 1).toString('utf8');
+      if (valStr.length === 0) {
+        if (isGlobal) {
+          hasSize = true;
+          size = null;
+        } else {
+          throw new TarValidationError('Invalid tar archive: empty PAX size attribute');
+        }
+      } else {
+        if (!/^\d+$/.test(valStr)) {
+          throw new TarValidationError('Invalid tar archive: invalid non-decimal PAX size attribute');
+        }
+        const valBig = BigInt(valStr);
+        if (valBig > maxSafe) {
+          throw new TarValidationError(
+            'Invalid tar archive: PAX size attribute exceeds safe integer limit',
+          );
+        }
+        hasSize = true;
+        size = Number(valBig);
+      }
+    }
+
+    offset += recordLen;
+  }
+
+  return { hasSize, size };
+}
+
+/**
+ * Linear O(N), bounded-memory streaming POSIX/GNU/PAX tar frame validator.
+ * Passes input bytes through unchanged while enforcing 512-byte block alignment,
+ * strict tar header checksums, POSIX octal / GNU base-256 / PAX `size=` lengths,
+ * complete member payloads + 512-byte padding, at least one valid tar member,
+ * and at least two consecutive 512-byte all-zero EOF blocks with zero non-zero
+ * trailing garbage.
+ */
+export function createTarFrameValidatorTransform(options?: {
+  onValidatedEof?: () => void;
+}): Transform {
+  const headerBuf = Buffer.allocUnsafe(TAR_BLOCK_SIZE);
+  let headerOffset = 0;
+  let state: 'header' | 'payload' | 'padding' = 'header';
+  let totalBytes = 0;
+  let remainingPayloadBytes = 0;
+  let remainingPaddingBytes = 0;
+  let memberCount = 0;
+  let zeroBlockCount = 0;
+  let currentPaxKind: 'none' | 'x' | 'g' = 'none';
+  let paxBuf: Buffer | null = null;
+  let paxOffset = 0;
+  let pendingPaxLocal = false;
+  let pendingPaxLocalSize: number | null = null;
+  let paxGlobalSize: number | null = null;
+
+  const finalizePaxPayload = (): void => {
+    if (currentPaxKind === 'none') {
+      return;
+    }
+    const payload = paxBuf ?? Buffer.alloc(0);
+    const parsed = parsePaxExtendedHeaderSize(payload, currentPaxKind === 'g');
+    if (currentPaxKind === 'x') {
+      pendingPaxLocal = true;
+      pendingPaxLocalSize = parsed.hasSize ? parsed.size : null;
+    } else if (parsed.hasSize) {
+      paxGlobalSize = parsed.size;
+    }
+    currentPaxKind = 'none';
+    paxBuf = null;
+    paxOffset = 0;
+  };
+
+  const processHeaderBlock = (): void => {
+    if (isAllZeroTarBlock(headerBuf)) {
+      if (pendingPaxLocal) {
+        throw new TarValidationError(
+          'Truncated tar archive: dangling PAX extended header before EOF marker',
+        );
+      }
+      zeroBlockCount++;
+      return;
+    }
+
+    if (zeroBlockCount > 0) {
+      if (zeroBlockCount === 1) {
+        throw new TarValidationError(
+          'Invalid tar archive: unexpected non-zero block after single all-zero EOF block',
+        );
+      }
+      throw new TarValidationError(
+        'Invalid tar archive: trailing non-zero garbage detected after double-zero EOF blocks',
+      );
+    }
+
+    verifyTarHeaderChecksum(headerBuf);
+    const headerSize = parseTarHeaderSize(headerBuf);
+    const typeflag = headerBuf[156] ?? 0;
+
+    // PAX local ('x' = 0x78) or global ('g' = 0x67) extended header
+    if (typeflag === 0x78 || typeflag === 0x67) {
+      if (typeflag === 0x67 && pendingPaxLocal) {
+        throw new TarValidationError(
+          'Invalid tar archive: PAX global header cannot immediately follow a PAX extended header',
+        );
+      }
+      if (headerSize > MAX_TAR_PAX_HEADER_BYTES) {
+        throw new TarValidationError(
+          `Invalid tar archive: PAX extended header exceeds safety limit of ${MAX_TAR_PAX_HEADER_BYTES} bytes`,
+        );
+      }
+      currentPaxKind = typeflag === 0x78 ? 'x' : 'g';
+      paxBuf = headerSize > 0 ? Buffer.allocUnsafe(headerSize) : Buffer.alloc(0);
+      paxOffset = 0;
+      if (headerSize === 0) {
+        finalizePaxPayload();
+        state = 'header';
+        return;
+      }
+      remainingPayloadBytes = headerSize;
+      const rem = headerSize % TAR_BLOCK_SIZE;
+      remainingPaddingBytes = rem === 0 ? 0 : TAR_BLOCK_SIZE - rem;
+      state = 'payload';
+      return;
+    }
+
+    let effectiveSize: number;
+    if (pendingPaxLocal) {
+      effectiveSize = pendingPaxLocalSize !== null ? pendingPaxLocalSize : headerSize;
+      pendingPaxLocal = false;
+      pendingPaxLocalSize = null;
+    } else if (paxGlobalSize !== null) {
+      effectiveSize = paxGlobalSize;
+    } else {
+      effectiveSize = headerSize;
+    }
+
+    // GNU longname ('L' = 0x4c) / longlink ('K' = 0x4b) are metadata headers, not standalone members.
+    if (typeflag !== 0x4c && typeflag !== 0x4b) {
+      memberCount++;
+    }
+
+    remainingPayloadBytes = effectiveSize;
+    const rem = effectiveSize % TAR_BLOCK_SIZE;
+    remainingPaddingBytes = rem === 0 ? 0 : TAR_BLOCK_SIZE - rem;
+    state = remainingPayloadBytes > 0 ? 'payload' : 'header';
+  };
+
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      try {
+        totalBytes += chunk.length;
+        let pos = 0;
+
+        while (pos < chunk.length) {
+          if (state === 'header') {
+            const need = TAR_BLOCK_SIZE - headerOffset;
+            const take = Math.min(need, chunk.length - pos);
+            chunk.copy(headerBuf, headerOffset, pos, pos + take);
+            headerOffset += take;
+            pos += take;
+            if (headerOffset === TAR_BLOCK_SIZE) {
+              headerOffset = 0;
+              processHeaderBlock();
+            }
+          } else if (state === 'payload') {
+            const take = Math.min(remainingPayloadBytes, chunk.length - pos);
+            if (paxBuf !== null) {
+              chunk.copy(paxBuf, paxOffset, pos, pos + take);
+              paxOffset += take;
+            }
+            remainingPayloadBytes -= take;
+            pos += take;
+            if (remainingPayloadBytes === 0) {
+              finalizePaxPayload();
+              state = remainingPaddingBytes > 0 ? 'padding' : 'header';
+            }
+          } else {
+            const take = Math.min(remainingPaddingBytes, chunk.length - pos);
+            remainingPaddingBytes -= take;
+            pos += take;
+            if (remainingPaddingBytes === 0) {
+              state = 'header';
+            }
+          }
+        }
+
+        callback(null, chunk);
+      } catch (err) {
+        callback(err instanceof Error ? err : new Error(String(err)));
+      }
+    },
+    flush(callback) {
+      if (totalBytes === 0) {
+        callback(new TarValidationError('Invalid tar archive: stream is empty (0 bytes)'));
+        return;
+      }
+      if (state === 'payload' && remainingPayloadBytes > 0) {
+        callback(
+          new TarValidationError(
+            'Truncated tar archive: member payload ended prematurely before EOF',
+          ),
+        );
+        return;
+      }
+      if (state === 'padding' && remainingPaddingBytes > 0) {
+        callback(
+          new TarValidationError(
+            'Truncated tar archive: member 512-byte alignment padding ended prematurely before EOF',
+          ),
+        );
+        return;
+      }
+      if (headerOffset !== 0 || totalBytes % TAR_BLOCK_SIZE !== 0) {
+        callback(
+          new TarValidationError(
+            'Truncated tar archive: total stream length is not a multiple of 512 bytes',
+          ),
+        );
+        return;
+      }
+      if (pendingPaxLocal) {
+        callback(
+          new TarValidationError(
+            'Truncated tar archive: dangling PAX extended header with no following member',
+          ),
+        );
+        return;
+      }
+      if (memberCount === 0) {
+        callback(new TarValidationError('Invalid tar archive: archive contains 0 tar members'));
+        return;
+      }
+      if (zeroBlockCount === 0) {
+        callback(
+          new TarValidationError(
+            'Truncated tar archive: missing required double 512-byte all-zero EOF blocks',
+          ),
+        );
+        return;
+      }
+      if (zeroBlockCount === 1) {
+        callback(
+          new TarValidationError(
+            'Truncated tar archive: found only 1 all-zero EOF block (2 required)',
+          ),
+        );
+        return;
+      }
+      options?.onValidatedEof?.();
+      callback();
+    },
+  });
 }
 
 /**
