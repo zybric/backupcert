@@ -21,8 +21,8 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      # Pin BackupCert to the latest verified `main` commit SHA or release tag before running in production CI
-      BACKUPCERT_REF: c64e0b0363156e037a8b12d881a306ba4b14ac13
+      # Pin BackupCert to the latest verified `main` commit SHA before running in production CI
+      BACKUPCERT_REF: 5e300a90440f606008b9d46204189e0b51e1fb80
 
     steps:
       - name: Checkout repository
