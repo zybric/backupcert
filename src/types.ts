@@ -10,6 +10,18 @@ export type BackupFormat = 'custom' | 'tar' | 'plain' | 'plain-gz';
 export type FormatOption = 'auto' | BackupFormat;
 export type SigningKeyMode = 'provided' | 'ephemeral';
 export type RowOperator = '>=' | '==' | '>' | '<=' | '<';
+export type RestoreTool = 'pg_restore' | 'psql';
+
+export type RestoreDiagnosticCode =
+  | 'missing_extension_or_search_path'
+  | 'missing_role_or_ownership'
+  | 'timescaledb_compressed_hypertable'
+  | 'pg_version_mismatch';
+
+export interface RestoreFailureDiagnostic {
+  code: RestoreDiagnosticCode;
+  hint: string;
+}
 
 export interface RowAssertionSpec {
   raw: string;
@@ -30,6 +42,12 @@ export interface TableInventoryEntry {
   table: string;
   columnCount: number;
   rowCount: number;
+}
+
+export interface ExtensionInventoryEntry {
+  name: string;
+  version: string;
+  schema: string | null;
 }
 
 export interface AssertionResult {
@@ -77,12 +95,20 @@ export interface BackupCertReport {
     success: boolean;
     exitCode: number | null;
     errorSummary: string | null;
+    tool?: RestoreTool;
+    flags?: string[];
+    exitOnError?: boolean;
+    noOwner?: boolean;
+    noPrivileges?: boolean;
+    diagnostics?: RestoreFailureDiagnostic[];
   };
   inventory: {
     schemaCount: number;
     tableCount: number;
+    emptyTableCount?: number;
     totalRows: number;
     tables: TableInventoryEntry[];
+    extensions?: ExtensionInventoryEntry[];
   };
   assertions: AssertionResult[];
   signing: {

@@ -110,6 +110,7 @@ describe('static security guards (BC-FZ-04 Map/Set dictionary discipline)', () =
       { file: 'crypto.ts', identifier: 'ALLOWED_ENVELOPE_KEYS', ctor: 'Set' },
       { file: 'crypto.ts', identifier: 'ALLOWED_SIGNATURE_KEYS', ctor: 'Set' },
       { file: 'verify.ts', identifier: 'DARWIN_SYSTEM_ROOT_SYMLINKS', ctor: 'Map' },
+      { file: 'docker.ts', identifier: 'RESTORE_DIAGNOSTIC_HINTS', ctor: 'Map' },
     ];
 
     for (const { file, identifier, ctor } of expectedCollections) {

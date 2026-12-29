@@ -11,11 +11,13 @@ import {
   signReport,
 } from './crypto.js';
 import {
+  buildRestoreInvocationSpec,
   checkDockerAvailable,
   destroyContainer,
   destroyContainerSync,
   EphemeralContainer,
   generateContainerName,
+  inspectRestoredExtensions,
   inspectRestoredInventory,
   queryPostgresVersion,
   remainingTimeoutMs,
@@ -31,6 +33,9 @@ import {
   AssertionResult,
   BackupCertReport,
   BackupFormat,
+  ExtensionInventoryEntry,
+  RestoreFailureDiagnostic,
+  RestoreTool,
   SignedReportEnvelope,
   SigningKeyMode,
   TableInventoryEntry,
@@ -67,8 +72,15 @@ export interface ReportBuildInput {
     success: boolean;
     exitCode: number | null;
     errorSummary: string | null;
+    tool?: RestoreTool;
+    flags?: string[];
+    exitOnError?: boolean;
+    noOwner?: boolean;
+    noPrivileges?: boolean;
+    diagnostics?: RestoreFailureDiagnostic[];
   };
   tables: TableInventoryEntry[];
+  extensions?: ExtensionInventoryEntry[];
   assertions: AssertionResult[];
   signing: {
     privateKey: crypto.KeyObject;
@@ -98,7 +110,9 @@ export function buildAndSignVerificationReport(input: ReportBuildInput): SignedR
   }
 
   const uniqueSchemas = new Set(input.tables.map((t) => t.schema));
+  const emptyTableCount = input.tables.filter((t) => t.rowCount === 0).length;
   const totalRows = input.tables.reduce((acc, t) => acc + t.rowCount, 0);
+  const defaultSpec = buildRestoreInvocationSpec(input.backup.formatUsed);
 
   const allAssertionsPassed = assertions.every((a) => a.passed);
   const rtoPassed = rtoWithinTarget === null ? true : rtoWithinTarget;
@@ -131,12 +145,24 @@ export function buildAndSignVerificationReport(input: ReportBuildInput): SignedR
       rtoTargetMs,
       rtoWithinTarget,
     },
-    restore: input.restore,
+    restore: {
+      success: input.restore.success,
+      exitCode: input.restore.exitCode,
+      errorSummary: input.restore.errorSummary,
+      tool: input.restore.tool ?? defaultSpec.tool,
+      flags: input.restore.flags ? [...input.restore.flags] : [...defaultSpec.flags],
+      exitOnError: input.restore.exitOnError ?? defaultSpec.exitOnError,
+      noOwner: input.restore.noOwner ?? defaultSpec.noOwner,
+      noPrivileges: input.restore.noPrivileges ?? defaultSpec.noPrivileges,
+      diagnostics: input.restore.diagnostics ? [...input.restore.diagnostics] : [],
+    },
     inventory: {
       schemaCount: uniqueSchemas.size,
       tableCount: input.tables.length,
+      emptyTableCount,
       totalRows,
       tables: input.tables,
+      extensions: input.extensions ? [...input.extensions] : [],
     },
     assertions,
     signing: {
@@ -515,10 +541,15 @@ export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyW
         );
 
         let tables: TableInventoryEntry[] = [];
+        let extensions: ExtensionInventoryEntry[] = [];
         const assertionResults: AssertionResult[] = [];
 
         if (restoreResult.success) {
           tables = await inspectRestoredInventory(container, deadlineMs);
+          extensions = await inspectRestoredExtensions(
+            container,
+            remainingTimeoutMs(deadlineMs),
+          );
 
           for (const rowSpec of options.rowAssertions) {
             assertionResults.push(evaluateRowAssertion(rowSpec, tables));
@@ -567,6 +598,7 @@ export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyW
           postgresVersion,
           restoreResult,
           tables,
+          extensions,
           assertionResults,
         };
       },
@@ -601,8 +633,15 @@ export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyW
         success: drillData.restoreResult.success,
         exitCode: drillData.restoreResult.exitCode,
         errorSummary: drillData.restoreResult.errorSummary,
+        tool: drillData.restoreResult.tool,
+        flags: drillData.restoreResult.flags,
+        exitOnError: drillData.restoreResult.exitOnError,
+        noOwner: drillData.restoreResult.noOwner,
+        noPrivileges: drillData.restoreResult.noPrivileges,
+        diagnostics: drillData.restoreResult.diagnostics,
       },
       tables: drillData.tables,
+      extensions: drillData.extensions,
       assertions: drillData.assertionResults,
       signing: {
         privateKey,

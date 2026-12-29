@@ -117,6 +117,21 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB (${bytes} B)`;
 }
 
+function formatRestoreCommandSummary(restore: SignedReportEnvelope['report']['restore']): string | null {
+  if (!restore.tool) {
+    return null;
+  }
+  const flags = restore.flags && restore.flags.length > 0 ? ` ${restore.flags.join(' ')}` : '';
+  return `${restore.tool}${flags}`;
+}
+
+function resolveEmptyTableCount(inventory: SignedReportEnvelope['report']['inventory']): number {
+  if (typeof inventory.emptyTableCount === 'number') {
+    return inventory.emptyTableCount;
+  }
+  return inventory.tables.filter((t) => t.rowCount === 0).length;
+}
+
 export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
   const { report, signature } = envelope;
   const lines: string[] = [];
@@ -188,6 +203,23 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
   lines.push(
     `| Ephemeral Container Destroyed | \`${report.environment.containerDestroyed ? 'true' : 'false'}\` |`,
   );
+  const restoreCmdSummary = formatRestoreCommandSummary(report.restore);
+  lines.push(
+    `| Restore Tool & Enforced Flags | ${restoreCmdSummary ? formatMarkdownInlineCode(restoreCmdSummary, { inTableCell: true }) : '_Not recorded_'} |`,
+  );
+  if (typeof report.restore.exitOnError === 'boolean') {
+    lines.push(
+      `| Strict Error Stop | \`exitOnError=${report.restore.exitOnError ? 'true' : 'false'}\` |`,
+    );
+  }
+  if (
+    typeof report.restore.noOwner === 'boolean' &&
+    typeof report.restore.noPrivileges === 'boolean'
+  ) {
+    lines.push(
+      `| Ownership & Privilege Isolation | \`noOwner=${report.restore.noOwner ? 'true' : 'false'}, noPrivileges=${report.restore.noPrivileges ? 'true' : 'false'}\` |`,
+    );
+  }
   lines.push(
     `| Restore Outcome | \`${report.restore.success ? 'SUCCESS' : 'FAILED'}\` (exit code \`${report.restore.exitCode ?? 'n/a'}\`) |`,
   );
@@ -200,10 +232,24 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
     lines.push('');
   }
 
+  if (report.restore.diagnostics && report.restore.diagnostics.length > 0) {
+    lines.push('### Restore Failure Diagnostics (Zero-PII)');
+    lines.push('');
+    lines.push('| Diagnostic Code | Remediation Guidance |');
+    lines.push('| --- | --- |');
+    for (const diag of report.restore.diagnostics) {
+      lines.push(
+        `| ${formatMarkdownInlineCode(diag.code, { inTableCell: true })} | ${escapeMarkdownText(diag.hint)} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  const emptyTableCount = resolveEmptyTableCount(report.inventory);
   lines.push('## Database Structural Inventory');
   lines.push('');
   lines.push(
-    `Verified **${report.inventory.schemaCount}** schema(s), **${report.inventory.tableCount}** table(s), and **${report.inventory.totalRows}** total row(s). _No raw row contents are captured or stored._`,
+    `Verified **${report.inventory.schemaCount}** schema(s), **${report.inventory.tableCount}** table(s) (**${emptyTableCount}** empty), and **${report.inventory.totalRows}** total row(s). _No raw row contents are captured or stored._`,
   );
   lines.push('');
   if (report.inventory.tables.length > 0) {
@@ -218,6 +264,29 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
     lines.push('_No user tables discovered._');
   }
   lines.push('');
+
+  if (report.inventory.extensions !== undefined) {
+    lines.push('### Restored PostgreSQL Extensions');
+    lines.push('');
+    if (report.inventory.extensions.length > 0) {
+      lines.push('| Extension | Version | Schema |');
+      lines.push('| --- | --- | --- |');
+      for (const ext of report.inventory.extensions) {
+        const versionCell = ext.version
+          ? formatMarkdownInlineCode(ext.version, { inTableCell: true })
+          : '_n/a_';
+        const schemaCell = ext.schema
+          ? formatMarkdownInlineCode(ext.schema, { inTableCell: true })
+          : '_n/a_';
+        lines.push(
+          `| ${formatMarkdownInlineCode(ext.name, { inTableCell: true })} | ${versionCell} | ${schemaCell} |`,
+        );
+      }
+    } else {
+      lines.push('_No PostgreSQL extensions reported._');
+    }
+    lines.push('');
+  }
 
   lines.push('## Verification Assertions');
   lines.push('');
@@ -321,12 +390,76 @@ export function renderHtmlReport(envelope: SignedReportEnvelope): string {
           .join('\n')
       : '<tr><td colspan="6" class="muted">No custom assertions configured for this drill.</td></tr>';
 
+  const emptyTableCount = resolveEmptyTableCount(report.inventory);
+  const restoreCmdSummary = formatRestoreCommandSummary(report.restore);
+
   const errorBlockHtml = report.restore.errorSummary
     ? `<section class="card error-box">
         <h2>Restore Error Summary</h2>
         <pre class="mono-block">${escapeHtml(report.restore.errorSummary)}</pre>
       </section>`
     : '';
+
+  const diagnosticsBlockHtml =
+    report.restore.diagnostics && report.restore.diagnostics.length > 0
+      ? `<section class="card error-box">
+          <h2>Restore Failure Diagnostics (Zero-PII)</h2>
+          <table>
+            <thead>
+              <tr><th>Diagnostic Code</th><th>Remediation Guidance</th></tr>
+            </thead>
+            <tbody>
+              ${report.restore.diagnostics
+                .map(
+                  (d) =>
+                    `<tr><td><code>${escapeHtml(d.code)}</code></td><td>${escapeHtml(d.hint)}</td></tr>`,
+                )
+                .join('\n')}
+            </tbody>
+          </table>
+        </section>`
+      : '';
+
+  const extensionsSectionHtml =
+    report.inventory.extensions !== undefined
+      ? `<section class="card">
+          <h2>Restored PostgreSQL Extensions (Metadata Only)</h2>
+          <p class="muted" style="margin:0 0 8px;">Installed extensions captured from <code>pg_catalog.pg_extension</code> post-restore.</p>
+          <table>
+            <thead>
+              <tr><th>Extension</th><th>Version</th><th>Schema</th></tr>
+            </thead>
+            <tbody>
+              ${
+                report.inventory.extensions.length > 0
+                  ? report.inventory.extensions
+                      .map(
+                        (ext) =>
+                          `<tr><td><code>${escapeHtml(ext.name)}</code></td><td><code>${escapeHtml(ext.version || 'n/a')}</code></td><td><code>${escapeHtml(ext.schema ?? 'n/a')}</code></td></tr>`,
+                      )
+                      .join('\n')
+                  : '<tr><td colspan="3" class="muted">No PostgreSQL extensions reported.</td></tr>'
+              }
+            </tbody>
+          </table>
+        </section>`
+      : '';
+
+  const restoreProvenanceRowsHtml = [
+    `<tr><th>Restore Tool &amp; Enforced Flags</th><td><code>${escapeHtml(restoreCmdSummary ?? 'Not recorded')}</code></td></tr>`,
+    ...(typeof report.restore.exitOnError === 'boolean'
+      ? [
+          `<tr><th>Strict Error Stop</th><td><code>exitOnError=${report.restore.exitOnError ? 'true' : 'false'}</code></td></tr>`,
+        ]
+      : []),
+    ...(typeof report.restore.noOwner === 'boolean' &&
+    typeof report.restore.noPrivileges === 'boolean'
+      ? [
+          `<tr><th>Ownership &amp; Privilege Isolation</th><td><code>noOwner=${report.restore.noOwner ? 'true' : 'false'}, noPrivileges=${report.restore.noPrivileges ? 'true' : 'false'}</code></td></tr>`,
+        ]
+      : []),
+    `<tr><th>Restore Outcome</th><td><code>${report.restore.success ? 'SUCCESS' : 'FAILED'}</code> (exit code <code>${escapeHtml(String(report.restore.exitCode ?? 'n/a'))}</code>)</td></tr>`,
+  ].join('\n          ');
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -584,6 +717,8 @@ export function renderHtmlReport(envelope: SignedReportEnvelope): string {
 
     ${errorBlockHtml}
 
+    ${diagnosticsBlockHtml}
+
     <section class="card">
       <h2>Recovery Timing &amp; RTO Breakdown</h2>
       <table>
@@ -609,13 +744,14 @@ export function renderHtmlReport(envelope: SignedReportEnvelope): string {
           <tr><th>PostgreSQL Version</th><td><code>${escapeHtml(report.environment.postgresVersion ?? 'Unavailable')}</code></td></tr>
           <tr><th>Network Isolation</th><td><code>--network ${escapeHtml(report.environment.networkMode)}</code> (zero outbound egress)</td></tr>
           <tr><th>Ephemeral Container Destroyed</th><td><code>${report.environment.containerDestroyed ? 'true' : 'false'}</code></td></tr>
+          ${restoreProvenanceRowsHtml}
         </tbody>
       </table>
     </section>
 
     <section class="card">
       <h2>Database Structural Inventory (Metadata Only)</h2>
-      <p class="muted" style="margin:0 0 8px;">Exact schema, table, column, and row counts verified post-restore. No raw row data is included.</p>
+      <p class="muted" style="margin:0 0 8px;">Verified <strong>${report.inventory.schemaCount}</strong> schema(s), <strong>${report.inventory.tableCount}</strong> table(s) (<strong>${emptyTableCount}</strong> empty), and <strong>${report.inventory.totalRows}</strong> total row(s). No raw row data is included.</p>
       <table>
         <thead>
           <tr><th>Schema</th><th>Table</th><th class="num">Columns</th><th class="num">Exact Row Count</th></tr>
@@ -625,6 +761,8 @@ export function renderHtmlReport(envelope: SignedReportEnvelope): string {
         </tbody>
       </table>
     </section>
+
+    ${extensionsSectionHtml}
 
     <section class="card">
       <h2>Verification Assertions</h2>

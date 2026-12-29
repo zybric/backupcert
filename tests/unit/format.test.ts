@@ -511,4 +511,36 @@ describe('detectFormatFromBuffer', () => {
       await fsp.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('detects POSIX PAX tar archives (pax_global_header) and large multi-member pigz-style .sql.gz streams', async () => {
+    // PAX global header (typeflag 'g' at offset 156, ustar magic at offset 257)
+    const paxHeader = Buffer.alloc(512, 0);
+    paxHeader.write('pax_global_header', 0, 'ascii');
+    paxHeader[156] = 'g'.charCodeAt(0);
+    paxHeader.write('ustar\0', 257, 'ascii');
+    paxHeader.write('00', 263, 'ascii');
+    expect(detectFormatFromBuffer(paxHeader, 'pg-backup.tar')).toBe('tar');
+    expect(detectFormatFromBuffer(paxHeader, 'archive.bin')).toBe('tar');
+
+    // Multi-member pigz-style .sql.gz: short SQL header member + large (>64 KiB decompressed) SQL member
+    const pigzStyle = Buffer.concat([
+      zlib.gzipSync(Buffer.from('-- PostgreSQL database dump\nSET search_path = \'\';\n', 'utf8')),
+      zlib.gzipSync(Buffer.from('INSERT INTO public.items VALUES (1);\n'.repeat(3000), 'utf8')),
+    ]);
+    expect(detectFormatFromBuffer(pigzStyle, 'pigz-dump.sql.gz')).toBe('plain-gz');
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-fmt-pigz-'));
+    try {
+      const pigzPath = path.join(tmpDir, 'pigz-dump.sql.gz');
+      await fsp.writeFile(pigzPath, pigzStyle);
+      const fh = await fsp.open(pigzPath, 'r');
+      try {
+        expect(await detectBackupFormatFromHandle(fh, pigzPath)).toBe('plain-gz');
+      } finally {
+        await fh.close();
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

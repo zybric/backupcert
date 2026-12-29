@@ -1043,4 +1043,168 @@ describe('CLI commands: keygen and verify-sig', () => {
       process.env.PATH = prevPath;
     }
   });
+
+  it('records signed restore provenance, pg_extension inventory, emptyTableCount, and zero-PII failure diagnostics end-to-end across JSON/MD/HTML', async () => {
+    const mockBinDir = path.join(tmpDir, 'mock-bin-provenance');
+    await fsp.mkdir(mockBinDir, { recursive: true });
+
+    // 1. Successful custom .dump restore with 1 populated table, 1 empty table, and 2 extensions
+    await fsp.writeFile(
+      path.join(mockBinDir, 'docker'),
+      [
+        '#!/bin/sh',
+        'cmd="$1"',
+        'case "$cmd" in',
+        '  info) echo "27.0.0"; exit 0 ;;',
+        '  run) echo "mock-cid-prov-pass"; exit 0 ;;',
+        '  rm) exit 0 ;;',
+        '  inspect) exit 1 ;;',
+        '  exec)',
+        '    case "$*" in',
+        '      *pg_isready*) exit 0 ;;',
+        '      *"SELECT 1"*) echo "1"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.6 on x86_64-pc-linux-musl"; exit 0 ;;',
+        '      *"cat >"*) cat >/dev/null; exit 0 ;;',
+        '      *pg_restore*) exit 0 ;;',
+        '      *pg_extension*) echo \'[{"ext_name":"pg_trgm","ext_version":"1.6","ext_schema":"public"},{"ext_name":"plpgsql","ext_version":"1.0","ext_schema":"pg_catalog"}]\'; exit 0 ;;',
+        '      *pg_class*) echo \'[{"schema_name":"public","table_name":"users","column_count":3,"row_count":10},{"schema_name":"public","table_name":"empty_logs","column_count":2,"row_count":0}]\'; exit 0 ;;',
+        '      *) exit 0 ;;',
+        '    esac',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const dumpFile = path.join(tmpDir, 'sample.dump');
+    await fsp.writeFile(dumpFile, Buffer.from('PGDMP\x01\x0e\x00mock-custom-dump', 'binary'));
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+    try {
+      const outPass = path.join(tmpDir, 'out-prov-pass');
+      const capPass = createMemoryIo();
+      expect(await runCli(['verify', dumpFile, '--out-dir', outPass, '--json'], capPass.io)).toBe(0);
+
+      const summary = JSON.parse(capPass.stdout) as {
+        status: string;
+        tableCount: number;
+        emptyTableCount: number;
+        extensionCount: number;
+        restoreTool: string;
+        restoreFlags: string[];
+        diagnosticCodes: string[];
+      };
+      expect(summary.status).toBe('PASS');
+      expect(summary.tableCount).toBe(2);
+      expect(summary.emptyTableCount).toBe(1);
+      expect(summary.extensionCount).toBe(2);
+      expect(summary.restoreTool).toBe('pg_restore');
+      expect(summary.restoreFlags).toEqual([
+        '--format=c',
+        '--no-owner',
+        '--no-privileges',
+        '--exit-on-error',
+      ]);
+      expect(summary.diagnosticCodes).toEqual([]);
+
+      const reportJsonPath = path.join(outPass, 'backupcert-report.json');
+      const pubKeyPath = path.join(outPass, 'backupcert.pub');
+      const capVerifySig = createMemoryIo();
+      expect(
+        await runCli(['verify-sig', reportJsonPath, '--pubkey', pubKeyPath], capVerifySig.io),
+      ).toBe(0);
+
+      const md = await fsp.readFile(path.join(outPass, 'backupcert-report.md'), 'utf8');
+      const html = await fsp.readFile(path.join(outPass, 'backupcert-report.html'), 'utf8');
+      expect(md).toContain('`pg_restore --format=c --no-owner --no-privileges --exit-on-error`');
+      expect(md).toContain('(**1** empty)');
+      expect(md).toContain('| `pg_trgm` | `1.6` | `public` |');
+      expect(html).toContain('<code>pg_restore --format=c --no-owner --no-privileges --exit-on-error</code>');
+      expect(html).toContain('(<strong>1</strong> empty)');
+      expect(html).toContain('<code>pg_trgm</code>');
+      expect(html).not.toMatch(/https?:\/\//i);
+
+      // 2. Failing plain SQL restore with managed-Postgres missing role (rdsadmin)
+      await fsp.writeFile(
+        path.join(mockBinDir, 'docker'),
+        [
+          '#!/bin/sh',
+          'cmd="$1"',
+          'case "$cmd" in',
+          '  info) echo "27.0.0"; exit 0 ;;',
+          '  run) echo "mock-cid-prov-fail"; exit 0 ;;',
+          '  rm) exit 0 ;;',
+          '  inspect) exit 1 ;;',
+          '  exec)',
+          '    case "$*" in',
+          '      *pg_isready*) exit 0 ;;',
+          '      *"SELECT 1"*) echo "1"; exit 0 ;;',
+          '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+          '      *ON_ERROR_STOP=1*)',
+          '        cat >/dev/null',
+          '        printf "%s\\n" \'psql:<stdin>:14: ERROR:  role "rdsadmin" does not exist\' >&2',
+          '        exit 3 ;;',
+          '      *) exit 0 ;;',
+          '    esac',
+          '    ;;',
+          '  *) exit 0 ;;',
+          'esac',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+
+      const sqlFile = path.join(tmpDir, 'rds-plain.sql');
+      await fsp.writeFile(sqlFile, 'ALTER TABLE public.users OWNER TO rdsadmin;\n', 'utf8');
+      const outFail = path.join(tmpDir, 'out-prov-fail');
+      const capFail = createMemoryIo();
+      expect(await runCli(['verify', sqlFile, '--out-dir', outFail, '--json'], capFail.io)).toBe(1);
+
+      const failSummary = JSON.parse(capFail.stdout) as {
+        status: string;
+        restoreTool: string;
+        restoreFlags: string[];
+        diagnosticCodes: string[];
+      };
+      expect(failSummary.status).toBe('FAIL');
+      expect(failSummary.restoreTool).toBe('psql');
+      expect(failSummary.restoreFlags).toEqual(['-X', '-v', 'ON_ERROR_STOP=1']);
+      expect(failSummary.diagnosticCodes).toEqual(['missing_role_or_ownership']);
+
+      const failEnvelope = JSON.parse(
+        await fsp.readFile(path.join(outFail, 'backupcert-report.json'), 'utf8'),
+      ) as {
+        report: {
+          restore: {
+            exitOnError: boolean;
+            noOwner: boolean;
+            noPrivileges: boolean;
+            diagnostics: Array<{ code: string; hint: string }>;
+          };
+        };
+      };
+      expect(failEnvelope.report.restore.exitOnError).toBe(true);
+      expect(failEnvelope.report.restore.noOwner).toBe(false);
+      expect(failEnvelope.report.restore.noPrivileges).toBe(false);
+      expect(failEnvelope.report.restore.diagnostics).toHaveLength(1);
+      expect(failEnvelope.report.restore.diagnostics[0]?.code).toBe('missing_role_or_ownership');
+      expect(failEnvelope.report.restore.diagnostics[0]?.hint).not.toContain('rdsadmin');
+
+      const capVerifyFailSig = createMemoryIo();
+      expect(
+        await runCli(
+          [
+            'verify-sig',
+            path.join(outFail, 'backupcert-report.json'),
+            '--pubkey',
+            path.join(outFail, 'backupcert.pub'),
+          ],
+          capVerifyFailSig.io,
+        ),
+      ).toBe(0);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
 });

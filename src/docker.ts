@@ -6,11 +6,15 @@ import { performance } from 'node:perf_hooks';
 import { Readable, Transform } from 'node:stream';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { evaluateSqlStdout } from './assertions.js';
+import { evaluateSqlStdout, sanitizeScalarValue } from './assertions.js';
 import { assertSupportedDecompressedGzipPayload } from './format.js';
 import {
   AssertionResult,
   BackupFormat,
+  ExtensionInventoryEntry,
+  RestoreDiagnosticCode,
+  RestoreFailureDiagnostic,
+  RestoreTool,
   SqlAssertionSpec,
   TableInventoryEntry,
 } from './types.js';
@@ -2796,10 +2800,157 @@ export async function waitForPostgresReady(
   }
 }
 
+export interface RestoreInvocationSpec {
+  tool: RestoreTool;
+  flags: readonly string[];
+  exitOnError: boolean;
+  noOwner: boolean;
+  noPrivileges: boolean;
+}
+
+/**
+ * Single source of truth for restore tool selection and enforced strict/isolated
+ * flags so runtime execution and signed compliance provenance can never drift.
+ */
+export function buildRestoreInvocationSpec(format: BackupFormat): RestoreInvocationSpec {
+  if (format === 'plain' || format === 'plain-gz') {
+    return {
+      tool: 'psql',
+      flags: ['-X', '-v', 'ON_ERROR_STOP=1'],
+      exitOnError: true,
+      noOwner: false,
+      noPrivileges: false,
+    };
+  }
+  const formatFlag = format === 'custom' ? '--format=c' : '--format=t';
+  return {
+    tool: 'pg_restore',
+    flags: [formatFlag, '--no-owner', '--no-privileges', '--exit-on-error'],
+    exitOnError: true,
+    noOwner: true,
+    noPrivileges: true,
+  };
+}
+
+const RESTORE_DIAGNOSTIC_HINTS = new Map<RestoreDiagnosticCode, string>([
+  [
+    'missing_extension_or_search_path',
+    'PostgreSQL could not resolve a required extension, type, function, operator, or access method (often caused by missing extensions in the target --pg-image or pg_dump setting search_path to empty). Use a PostgreSQL image containing the required extensions or verify schema-qualified object references in the dump.',
+  ],
+  [
+    'missing_role_or_ownership',
+    'The backup references a source database role or ownership statement that does not exist in the isolated PostgreSQL container (common in plain SQL dumps from managed providers such as AWS RDS, Supabase, or CloudNativePG). Prefer custom-format dumps (pg_dump -Fc) so BackupCert can isolate ownership with --no-owner --no-privileges, or generate plain SQL dumps with --no-owner --no-privileges.',
+  ],
+  [
+    'timescaledb_compressed_hypertable',
+    'The backup triggered a TimescaleDB compressed hypertable restore restriction. Use a compatible TimescaleDB target image and follow TimescaleDB backup/restore guidance (for example, pre-restore/post-restore hooks or decompressing chunks before restore).',
+  ],
+  [
+    'pg_version_mismatch',
+    'The backup was created by a newer PostgreSQL major version than the target --pg-image container. Re-run backupcert verify with a matching or newer PostgreSQL image via --pg-image.',
+  ],
+]);
+
+const PG_RESTORE_ARCHIVER_VERSION_RE =
+  /^pg_restore:\s{1,4}\[archiver\]\s{1,4}unsupported version \([^)\n]{1,32}\) in file header/i;
+
+const MISSING_EXTENSION_OR_SEARCH_PATH_RES: readonly RegExp[] = [
+  /^extension "(?:[^"\n]|""){1,128}" is not available\b/i,
+  /^could not open extension control file\b/i,
+  /^could not access file "\$libdir\/[^"\n]{1,128}"/i,
+  /^type "(?:[^"\n]|""){1,128}" does not exist\b/i,
+  /^function [^\n]{1,256} does not exist\b/i,
+  /^operator does not exist:/i,
+  /^operator class "(?:[^"\n]|""){1,128}" does not exist\b/i,
+  /^access method "(?:[^"\n]|""){1,128}" does not exist\b/i,
+];
+
+const MISSING_ROLE_OR_OWNERSHIP_RES: readonly RegExp[] = [
+  /^role "(?:[^"\n]|""){1,128}" does not exist\b/i,
+  /^must be member of role "(?:[^"\n]|""){1,128}"/i,
+  /^must be owner of (?:table|relation|schema|sequence|function|procedure|view|materialized view|type|domain|extension|index|trigger|aggregate|language|foreign-data wrapper|server)\b/i,
+];
+
+const TIMESCALEDB_COMPRESSED_HYPERTABLE_RES: readonly RegExp[] = [
+  /operation not supported on hypertables? that have compression enabled/i,
+  /cannot (?:insert|update|delete|modify)[^\n]{0,128}compressed chunk/i,
+  /hypertable[^\n]{0,128}compression enabled/i,
+];
+
+const PG_VERSION_MISMATCH_RES: readonly RegExp[] = [
+  /unsupported version \([^)\n]{1,32}\) in file header/i,
+  /^unrecognized configuration parameter "(?:transaction_timeout|idle_session_timeout|default_table_access_method|restrict_key)"/i,
+];
+
+/**
+ * Classifies verified PostgreSQL restore failure classes strictly from already-sanitized
+ * stderr (`sanitizedStderr`). Emits ONLY static allowlisted codes and static remediation
+ * hints — never interpolating raw stderr, identifiers, or row data — and ignores any
+ * redacted, DETAIL, CONTEXT, or statement lines so fail-closed PII blocks can never
+ * leak or spoof diagnostics.
+ */
+export function classifyRestoreDiagnostics(sanitizedStderr: string): RestoreFailureDiagnostic[] {
+  if (!sanitizedStderr || sanitizedStderr.trim().length === 0) {
+    return [];
+  }
+
+  const matched = new Set<RestoreDiagnosticCode>();
+  const lines = sanitizedStderr.replace(/\r\n?/g, '\n').split('\n');
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (line.length === 0 || line.includes('[REDACTED]')) {
+      continue;
+    }
+
+    if (PG_RESTORE_ARCHIVER_VERSION_RE.test(line.slice(0, MAX_HEADER_SCAN_CHARS))) {
+      matched.add('pg_version_mismatch');
+      continue;
+    }
+
+    const parsed = parsePgDiagnosticLine(line, 'none');
+    if (
+      parsed.kind !== 'diagnostic' ||
+      (parsed.tag !== 'ERROR' && parsed.tag !== 'FATAL' && parsed.tag !== 'PANIC')
+    ) {
+      continue;
+    }
+
+    const bodyWindow = parsed.body.slice(0, MAX_HEADER_SCAN_CHARS);
+
+    if (MISSING_EXTENSION_OR_SEARCH_PATH_RES.some((re) => re.test(bodyWindow))) {
+      matched.add('missing_extension_or_search_path');
+    }
+    if (MISSING_ROLE_OR_OWNERSHIP_RES.some((re) => re.test(bodyWindow))) {
+      matched.add('missing_role_or_ownership');
+    }
+    if (TIMESCALEDB_COMPRESSED_HYPERTABLE_RES.some((re) => re.test(bodyWindow))) {
+      matched.add('timescaledb_compressed_hypertable');
+    }
+    if (PG_VERSION_MISMATCH_RES.some((re) => re.test(bodyWindow))) {
+      matched.add('pg_version_mismatch');
+    }
+  }
+
+  const diagnostics: RestoreFailureDiagnostic[] = [];
+  for (const [code, hint] of RESTORE_DIAGNOSTIC_HINTS) {
+    if (matched.has(code)) {
+      diagnostics.push({ code, hint });
+    }
+  }
+  return diagnostics;
+}
+
 export interface RestoreBackupResult {
   success: boolean;
   exitCode: number;
   errorSummary: string | null;
+  tool: RestoreTool;
+  flags: string[];
+  exitOnError: boolean;
+  noOwner: boolean;
+  noPrivileges: boolean;
+  diagnostics: RestoreFailureDiagnostic[];
   sha256: string;
   sizeBytes: number;
 }
@@ -2810,6 +2961,15 @@ export async function restoreBackupIntoContainer(
   format: BackupFormat,
   timeoutMs: number,
 ): Promise<RestoreBackupResult> {
+  const spec = buildRestoreInvocationSpec(format);
+  const provenance = {
+    tool: spec.tool,
+    flags: [...spec.flags],
+    exitOnError: spec.exitOnError,
+    noOwner: spec.noOwner,
+    noPrivileges: spec.noPrivileges,
+  };
+
   const ownsHandle = typeof backupSource === 'string';
   let fh: fsp.FileHandle;
   if (ownsHandle) {
@@ -2842,16 +3002,14 @@ export async function restoreBackupIntoContainer(
           '-e',
           'PGPASSWORD',
           container.containerId,
-          'psql',
+          spec.tool,
           '-h',
           '127.0.0.1',
           '-U',
           PG_USER,
           '-d',
           PG_DB,
-          '-X',
-          '-v',
-          'ON_ERROR_STOP=1',
+          ...spec.flags,
         ],
         {
           env: { PGPASSWORD: container.password },
@@ -2868,6 +3026,8 @@ export async function restoreBackupIntoContainer(
             format === 'plain-gz'
               ? 'Gzipped SQL backup decompressed to 0 bytes (empty payload)'
               : 'Backup file is empty (0 bytes)',
+          ...provenance,
+          diagnostics: [],
           sha256: res.sha256,
           sizeBytes: res.sizeBytes,
         };
@@ -2875,10 +3035,13 @@ export async function restoreBackupIntoContainer(
       const cleanedErr = sanitizeStderr(res.stderr, getContainerSecrets(container), {
         truncated: res.stderrTruncated,
       });
+      const failed = res.exitCode !== 0;
       return {
-        success: res.exitCode === 0,
+        success: !failed,
         exitCode: res.exitCode,
-        errorSummary: res.exitCode === 0 ? null : cleanedErr || `psql exited with code ${res.exitCode}`,
+        errorSummary: failed ? cleanedErr || `psql exited with code ${res.exitCode}` : null,
+        ...provenance,
+        diagnostics: failed ? classifyRestoreDiagnostics(cleanedErr) : [],
         sha256: res.sha256,
         sizeBytes: res.sizeBytes,
       };
@@ -2915,6 +3078,8 @@ export async function restoreBackupIntoContainer(
         success: false,
         exitCode: copyRes.exitCode,
         errorSummary: `Failed to transfer backup into container: ${cleanedErr}`,
+        ...provenance,
+        diagnostics: [],
         sha256: copyRes.sha256,
         sizeBytes: copyRes.sizeBytes,
       };
@@ -2924,12 +3089,13 @@ export async function restoreBackupIntoContainer(
         success: false,
         exitCode: 1,
         errorSummary: 'Backup file is empty (0 bytes)',
+        ...provenance,
+        diagnostics: [],
         sha256: copyRes.sha256,
         sizeBytes: 0,
       };
     }
 
-    const formatFlag = format === 'custom' ? '--format=c' : '--format=t';
     const restoreResult = await runProcess(
       'docker',
       [
@@ -2939,17 +3105,14 @@ export async function restoreBackupIntoContainer(
         '-e',
         'PGPASSWORD',
         container.containerId,
-        'pg_restore',
+        spec.tool,
         '-h',
         '127.0.0.1',
         '-U',
         PG_USER,
         '-d',
         PG_DB,
-        formatFlag,
-        '--no-owner',
-        '--no-privileges',
-        '--exit-on-error',
+        ...spec.flags,
         containerBackupPath,
       ],
       {
@@ -2961,13 +3124,15 @@ export async function restoreBackupIntoContainer(
     const cleanedErr = sanitizeStderr(restoreResult.stderr, getContainerSecrets(container), {
       truncated: restoreResult.stderrTruncated,
     });
+    const failed = restoreResult.exitCode !== 0;
     return {
-      success: restoreResult.exitCode === 0,
+      success: !failed,
       exitCode: restoreResult.exitCode,
-      errorSummary:
-        restoreResult.exitCode === 0
-          ? null
-          : cleanedErr || `pg_restore exited with code ${restoreResult.exitCode}`,
+      errorSummary: failed
+        ? cleanedErr || `pg_restore exited with code ${restoreResult.exitCode}`
+        : null,
+      ...provenance,
+      diagnostics: failed ? classifyRestoreDiagnostics(cleanedErr) : [],
       sha256: copyRes.sha256,
       sizeBytes: copyRes.sizeBytes,
     };
@@ -3216,6 +3381,92 @@ FROM (
     AND n.nspname NOT LIKE 'pg_temp_%'
 ) t
 `;
+
+export const EXTENSIONS_INVENTORY_SQL = `
+SELECT COALESCE(pg_catalog.json_agg(e ORDER BY e.ext_name), '[]'::pg_catalog.json)
+FROM (
+  SELECT
+    ext.extname AS ext_name,
+    ext.extversion AS ext_version,
+    n.nspname AS ext_schema
+  FROM pg_catalog.pg_extension ext
+  LEFT JOIN pg_catalog.pg_namespace n ON n.oid = ext.extnamespace
+) e
+`;
+
+export const MAX_EXTENSIONS_INVENTORY = 256;
+
+/**
+ * Parses and sanitizes structural PostgreSQL extension inventory metadata returned
+ * by EXTENSIONS_INVENTORY_SQL. Strips ANSI/control/bidi characters, bounds entry
+ * count and scalar lengths, and sorts deterministically by extension name.
+ */
+export function parseRestoredExtensionsJson(stdout: string): ExtensionInventoryEntry[] {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return [];
+  }
+  const parsed: unknown = JSON.parse(trimmed);
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+
+  const entries: ExtensionInventoryEntry[] = [];
+  for (const item of parsed) {
+    if (entries.length >= MAX_EXTENSIONS_INVENTORY) {
+      break;
+    }
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.ext_name !== 'string') {
+      continue;
+    }
+    const name = sanitizeScalarValue(rec.ext_name);
+    if (!name) {
+      continue;
+    }
+    const version =
+      typeof rec.ext_version === 'string' ? sanitizeScalarValue(rec.ext_version) : '';
+    const schemaRaw =
+      typeof rec.ext_schema === 'string' ? sanitizeScalarValue(rec.ext_schema) : '';
+    entries.push({
+      name,
+      version,
+      schema: schemaRaw || null,
+    });
+  }
+
+  entries.sort((a, b) => {
+    if (a.name < b.name) {
+      return -1;
+    }
+    if (a.name > b.name) {
+      return 1;
+    }
+    return a.version < b.version ? -1 : a.version > b.version ? 1 : 0;
+  });
+
+  return entries;
+}
+
+export async function inspectRestoredExtensions(
+  container: EphemeralContainer,
+  timeoutMs: number,
+): Promise<ExtensionInventoryEntry[]> {
+  const res = await runReadOnlyPsql(container, EXTENSIONS_INVENTORY_SQL, timeoutMs, {
+    statementTimeoutMs: Math.min(10000, timeoutMs),
+    searchPath: 'pg_catalog',
+  });
+  if (res.exitCode !== 0) {
+    const cleaned = sanitizeStderr(res.stderr, getContainerSecrets(container), {
+      truncated: res.stderrTruncated,
+    });
+    throw new Error(`Failed to inspect restored PostgreSQL extensions: ${cleaned}`);
+  }
+  return parseRestoredExtensionsJson(res.stdout);
+}
 
 export function quotePgIdentifier(ident: string): string {
   if (ident.includes('\0')) {
