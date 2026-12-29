@@ -981,6 +981,64 @@ describe('CLI commands: keygen and verify-sig', () => {
         expect(content, reportFile).not.toContain('SSN-123-45-6789');
         expect(content, reportFile).toContain('[REDACTED]');
       }
+
+      // 3. PR #8 Round 1 P1 #1 end-to-end: trailing-quote with same-kind bare ERROR closer ->
+      //    verify emits validly signed reports with 0 PII in .json, .md, and .html
+      await fsp.writeFile(
+        path.join(mockBinDir, 'docker'),
+        [
+          '#!/bin/sh',
+          'cmd="$1"',
+          'case "$cmd" in',
+          '  info) echo "27.0.0"; exit 0 ;;',
+          '  run) echo "mock-cid-r2-p1"; exit 0 ;;',
+          '  rm) exit 0 ;;',
+          '  inspect) exit 1 ;;',
+          '  exec)',
+          '    case "$*" in',
+          '      *pg_isready*) exit 0 ;;',
+          '      *"SELECT 1"*) echo "1"; exit 0 ;;',
+          '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+          '      *ON_ERROR_STOP=1*)',
+          '        cat >/dev/null',
+          '        printf "%s\\n" \'psql:<stdin>:1: ERROR:  invalid input syntax for type integer: "1"\' \'WARNING:  alice@corp.example\' \'raw_row=SSN-123-45-6789\' \'ERROR:  invalid input syntax for type integer: "2"\' >&2',
+          '        exit 3 ;;',
+          '      *) exit 0 ;;',
+          '    esac',
+          '    ;;',
+          '  *) exit 0 ;;',
+          'esac',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+
+      const outR2P1 = path.join(tmpDir, 'out-r2-p1-trailing-quote');
+      const capR2P1 = createMemoryIo();
+      expect(await runCli(['verify', validSql, '--out-dir', outR2P1, '--json'], capR2P1.io)).toBe(1);
+
+      const capVerifySigP1 = createMemoryIo();
+      expect(
+        await runCli(
+          [
+            'verify-sig',
+            path.join(outR2P1, 'backupcert-report.json'),
+            '--pubkey',
+            path.join(outR2P1, 'backupcert.pub'),
+          ],
+          capVerifySigP1.io,
+        ),
+      ).toBe(0);
+
+      for (const reportFile of [
+        'backupcert-report.json',
+        'backupcert-report.md',
+        'backupcert-report.html',
+      ]) {
+        const content = await fsp.readFile(path.join(outR2P1, reportFile), 'utf8');
+        expect(content, reportFile).not.toContain('alice@corp.example');
+        expect(content, reportFile).not.toContain('SSN-123-45-6789');
+        expect(content, reportFile).toContain('[REDACTED]');
+      }
     } finally {
       process.env.PATH = prevPath;
     }
