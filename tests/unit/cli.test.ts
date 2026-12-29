@@ -2171,7 +2171,7 @@ describe('CLI commands: keygen and verify-sig', () => {
       expect((JSON.parse(capNoSemi.stdout) as { status: string }).status).toBe('PASS');
       const capturedNoSemiStdin = await fsp.readFile(capturedStdinPath, 'utf8');
       expect(capturedNoSemiStdin).toMatch(/^\\restrict [0-9a-f]{32}\n/);
-      expect(capturedNoSemiStdin).toMatch(/\n;\n\\unrestrict [0-9a-f]{32}\n$/);
+      expect(capturedNoSemiStdin).toMatch(/\n\\unrestrict [0-9a-f]{32}\n$/);
       expect(capturedNoSemiStdin).not.toContain('backupcert_eof_');
 
       // Legitimate PG 16.10+/17.6+/18+/19+ pg_dump with native \restrict/\unrestrict and COPY data containing meta-command strings must PASS

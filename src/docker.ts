@@ -2374,7 +2374,7 @@ function extractSafeMetaCommandToken(cmdLine: string): string {
 export function createPlainSqlRestoreGuard(options: {
   supersedePgDumpRestrict: boolean;
   eofPrefix?: Buffer;
-  eofTrailer?: Buffer;
+  eofTrailer?: Buffer | ((hasPendingSqlStatement: boolean) => Buffer);
   onComplete?: () => void;
 }): Transform {
   type LexState =
@@ -2415,6 +2415,7 @@ export function createPlainSqlRestoreGuard(options: {
   let pendingCommentStar = false;
 
   // Statement trackers (COPY ... FROM stdin; and standard_conforming_strings toggles)
+  let hasPendingSqlStatement = false;
   let parenDepth = 0;
   let currentWord = '';
   let stmtFirstWord = '';
@@ -2437,6 +2438,7 @@ export function createPlainSqlRestoreGuard(options: {
   let activeDumpRestrictKey: string | null = null;
 
   const resetStatementTracking = () => {
+    hasPendingSqlStatement = false;
     currentWord = '';
     stmtFirstWord = '';
     copySawFrom = false;
@@ -2784,6 +2786,7 @@ export function createPlainSqlRestoreGuard(options: {
           pendingDollar = null;
           dollarMatchPos = 0;
           state = 'dollar_quote';
+          hasPendingSqlStatement = true;
           atLineStart = false;
           prevWasIdentChar = false;
           copySawFrom = false;
@@ -2798,6 +2801,7 @@ export function createPlainSqlRestoreGuard(options: {
         }
         // Not a dollar-quote (e.g. $1 positional parameter) — abandon pendingDollar and re-process `ch`
         pendingDollar = null;
+        hasPendingSqlStatement = true;
         prevWasIdentChar = false;
         i--;
         continue;
@@ -2810,6 +2814,7 @@ export function createPlainSqlRestoreGuard(options: {
           atLineStart = false;
           continue;
         }
+        hasPendingSqlStatement = true;
         i--;
         continue;
       }
@@ -2824,6 +2829,7 @@ export function createPlainSqlRestoreGuard(options: {
           atLineStart = false;
           continue;
         }
+        hasPendingSqlStatement = true;
         i--;
         continue;
       }
@@ -2833,6 +2839,7 @@ export function createPlainSqlRestoreGuard(options: {
         if (ch === "'") {
           currentWord = '';
           state = 'single_quote';
+          hasPendingSqlStatement = true;
           singleQuoteEscape = true;
           pendingQuoteBackslash = false;
           pendingSingleQuoteClose = false;
@@ -2895,6 +2902,7 @@ export function createPlainSqlRestoreGuard(options: {
       if (ch === "'") {
         finishWord();
         state = 'single_quote';
+        hasPendingSqlStatement = true;
         singleQuoteEscape = !standardConformingStrings;
         pendingQuoteBackslash = false;
         pendingSingleQuoteClose = false;
@@ -2915,6 +2923,7 @@ export function createPlainSqlRestoreGuard(options: {
       if (ch === '"') {
         finishWord();
         state = 'double_quote';
+        hasPendingSqlStatement = true;
         pendingDoubleQuoteClose = false;
         copySawFrom = false;
         atLineStart = false;
@@ -2931,6 +2940,7 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (ch === '(') {
         finishWord();
+        hasPendingSqlStatement = true;
         if (setConfigStage === 1) {
           setConfigStage = 2;
         }
@@ -2942,6 +2952,7 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (ch === ')') {
         finishWord();
+        hasPendingSqlStatement = true;
         if (parenDepth > 0) {
           parenDepth--;
         }
@@ -2969,6 +2980,7 @@ export function createPlainSqlRestoreGuard(options: {
       }
 
       if (isSqlIdentPartChar(ch)) {
+        hasPendingSqlStatement = true;
         if (!prevWasIdentChar && (ch === 'E' || ch === 'e')) {
           pendingEscapeE = true;
         }
@@ -2981,6 +2993,7 @@ export function createPlainSqlRestoreGuard(options: {
       }
 
       finishWord();
+      hasPendingSqlStatement = true;
       atLineStart = false;
       prevWasIdentChar = false;
     }
@@ -3088,8 +3101,14 @@ export function createPlainSqlRestoreGuard(options: {
       if (outParts.length > 0) {
         this.push(Buffer.from(outParts.join(''), 'utf8'));
       }
-      if (sawAnyData && options.eofTrailer && options.eofTrailer.length > 0) {
-        this.push(options.eofTrailer);
+      if (sawAnyData && options.eofTrailer) {
+        const trailerBuf =
+          typeof options.eofTrailer === 'function'
+            ? options.eofTrailer(hasPendingSqlStatement)
+            : options.eofTrailer;
+        if (trailerBuf.length > 0) {
+          this.push(trailerBuf);
+        }
       }
       options.onComplete?.();
       callback();
@@ -3118,7 +3137,7 @@ export async function streamHandleWithSha256(
     maxExpansionRatio?: number;
     minRatioCheckBytes?: number;
     eofPrefix?: Buffer;
-    eofTrailer?: Buffer;
+    eofTrailer?: Buffer | ((hasPendingSqlStatement: boolean) => Buffer);
     plainSqlGuard?: { supersedePgDumpRestrict: boolean };
     onError?: (err: Error) => void;
   },
@@ -3174,7 +3193,11 @@ export async function streamHandleWithSha256(
         if (!gunzipStream && !sqlGuard) {
           streamCompletedCleanly = true;
           if (options?.eofTrailer && outputBytes > 0) {
-            this.push(options.eofTrailer);
+            const trailerBuf =
+              typeof options.eofTrailer === 'function'
+                ? options.eofTrailer(true)
+                : options.eofTrailer;
+            this.push(trailerBuf);
           }
         }
       }
@@ -3271,7 +3294,11 @@ export async function streamHandleWithSha256(
         if (!stopped && !errorReported && hashStreamFinished && !sqlGuard) {
           streamCompletedCleanly = true;
           if (options?.eofTrailer && outputBytes > 0) {
-            this.push(options.eofTrailer);
+            const trailerBuf =
+              typeof options.eofTrailer === 'function'
+                ? options.eofTrailer(true)
+                : options.eofTrailer;
+            this.push(trailerBuf);
           }
         }
         callback();
@@ -3368,9 +3395,13 @@ export function formatExpectedEofSentinelLine(eofSentinel: string): string {
   return `${eofSentinel} 1`;
 }
 
-export function buildPlainSqlEofTrailer(eofSentinel: string): Buffer {
+export function buildPlainSqlEofTrailer(
+  eofSentinel: string,
+  options?: { flushPendingStatement?: boolean },
+): Buffer {
+  const flushPrefix = options?.flushPendingStatement === false ? '\n' : '\n;\n';
   return Buffer.from(
-    `\n;\nDISCARD ALL;\n\\echo ${eofSentinel} :ON_ERROR_STOP\n`,
+    `${flushPrefix}DISCARD ALL;\n\\echo ${eofSentinel} :ON_ERROR_STOP\n`,
     'utf8',
   );
 }
@@ -3408,7 +3439,7 @@ async function streamHandleToDocker(
     env?: NodeJS.ProcessEnv;
     gzipped: boolean;
     eofPrefix?: Buffer;
-    eofTrailer?: Buffer;
+    eofTrailer?: Buffer | ((hasPendingSqlStatement: boolean) => Buffer);
     expectedEofLine?: string;
     plainSqlGuard?: { supersedePgDumpRestrict: boolean };
     failOnStderrPgError?: boolean;
@@ -4089,16 +4120,19 @@ export async function restoreBackupIntoContainer(
 
       let dockerArgs: string[];
       let eofPrefix: Buffer | undefined;
-      let eofTrailer: Buffer;
+      let eofTrailer: Buffer | ((hasPendingSqlStatement: boolean) => Buffer);
 
       if (supportsRestrict) {
         // Native psql \restrict locks out all backslash meta-commands inside the untrusted stream,
         // and the EOF sentinel is delivered out-of-band via `-c` after `-f -` so stdin never
-        // contains the sentinel. Unterminated COPY/quotes/comments leave \restrict active so the
-        // trailing `-c \echo` fails closed, and `-c DISCARD ALL;` fails inside any open transaction.
+        // contains the sentinel. `-f -` flushes any pending trailing SQL statement automatically
+        // at EOF without emitting a bare `;` (which would otherwise make psql re-execute a
+        // preceding COPY ... FROM stdin; statement). Unterminated COPY/quotes/comments leave
+        // \restrict active so the trailing `-c \echo` fails closed, and `-c DISCARD ALL;` fails
+        // inside any open transaction.
         const restrictKey = crypto.randomBytes(16).toString('hex');
         eofPrefix = Buffer.from(`\\restrict ${restrictKey}\n`, 'utf8');
-        eofTrailer = Buffer.from(`\n;\n\\unrestrict ${restrictKey}\n`, 'utf8');
+        eofTrailer = Buffer.from(`\n\\unrestrict ${restrictKey}\n`, 'utf8');
         dockerArgs = [
           'exec',
           '-i',
@@ -4125,8 +4159,11 @@ export async function restoreBackupIntoContainer(
       } else {
         // Legacy psql without \restrict: streaming guard blocks disallowed top-level meta-commands
         // and unterminated COPY before bytes reach psql, while the stdin trailer flushes pending
-        // statements, verifies no open transaction via DISCARD ALL;, and checks :ON_ERROR_STOP=1.
-        eofTrailer = buildPlainSqlEofTrailer(eofSentinel);
+        // statements (only emitting `;` when an unterminated SQL statement is pending so a bare `;`
+        // after COPY ... \. never re-executes COPY), verifies no open transaction via DISCARD ALL;,
+        // and checks :ON_ERROR_STOP=1.
+        eofTrailer = (hasPendingSqlStatement: boolean) =>
+          buildPlainSqlEofTrailer(eofSentinel, { flushPendingStatement: hasPendingSqlStatement });
         dockerArgs = [
           'exec',
           '-i',

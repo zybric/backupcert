@@ -3674,10 +3674,35 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
     expect(expectedLine).toBe(`${sentinel} 1`);
     const trailerText = buildPlainSqlEofTrailer(sentinel).toString('utf8');
     expect(trailerText).toBe(`\n;\nDISCARD ALL;\n\\echo ${sentinel} :ON_ERROR_STOP\n`);
+    const trailerNoSemi = buildPlainSqlEofTrailer(sentinel, { flushPendingStatement: false }).toString('utf8');
+    expect(trailerNoSemi).toBe(`\nDISCARD ALL;\n\\echo ${sentinel} :ON_ERROR_STOP\n`);
     expect(hasTrailingEofSentinel(`DISCARD ALL\n${sentinel} 1\n`, expectedLine)).toBe(true);
     expect(hasTrailingEofSentinel(`DISCARD ALL\n${sentinel} off\n`, expectedLine)).toBe(false);
     expect(hasTrailingEofSentinel(`DISCARD ALL\n${sentinel} 0\n`, expectedLine)).toBe(false);
     expect(hasTrailingEofSentinel(`DISCARD ALL\n${sentinel}\n`, expectedLine)).toBe(false);
+
+    // Dynamic trailer omits bare `;` after COPY ... \. so psql never re-executes COPY, and includes `;` for trailing no-semi SQL
+    const runDynamicTrailer = async (sql: string): Promise<string> => {
+      const guard = createPlainSqlRestoreGuard({
+        supersedePgDumpRestrict: false,
+        eofTrailer: (hasPending) =>
+          buildPlainSqlEofTrailer(sentinel, { flushPendingStatement: hasPending }),
+      });
+      const out: Buffer[] = [];
+      return new Promise((resolve, reject) => {
+        guard.on('data', (c: Buffer) => out.push(c));
+        guard.on('error', reject);
+        guard.on('end', () => resolve(Buffer.concat(out).toString('utf8')));
+        guard.end(Buffer.from(sql, 'utf8'));
+      });
+    };
+    const afterCopyOut = await runDynamicTrailer(
+      'CREATE TABLE t(id int);\nCOPY t FROM stdin;\n1\n\\.\n-- trailing comment\n',
+    );
+    expect(afterCopyOut.endsWith(`\nDISCARD ALL;\n\\echo ${sentinel} :ON_ERROR_STOP\n`)).toBe(true);
+    expect(afterCopyOut).not.toContain('\n;\nDISCARD ALL;');
+    const afterNoSemiOut = await runDynamicTrailer("CREATE TABLE t(id int);\nSELECT 'ok'");
+    expect(afterNoSemiOut.endsWith(`\n;\nDISCARD ALL;\n\\echo ${sentinel} :ON_ERROR_STOP\n`)).toBe(true);
 
     // 4. Raw stderr error line matcher (top-level and psql:-prefixed ERROR/FATAL/PANIC)
     for (const errLine of [
