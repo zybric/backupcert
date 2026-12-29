@@ -176,6 +176,37 @@ describe('CLI argument parsing', () => {
     expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16\x7falpine'])).toThrow(
       CliUsageError,
     );
+    // BC-R8-03: reject C1, BiDi, Unicode line separators, and lone surrogates in --pg-image
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16\x9b31m'])).toThrow(
+      CliUsageError,
+    );
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16\u202e'])).toThrow(
+      CliUsageError,
+    );
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16\u2066alpine'])).toThrow(
+      CliUsageError,
+    );
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16\ud800alpine'])).toThrow(
+      CliUsageError,
+    );
+
+    // P2: whitespace-only path args, -h as option value, duplicate security flags, and keygen --
+    expect(() => parseCliArgs(['verify', 'a.sql', '--out-dir', '   '])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['verify', 'a.sql', '--key', '   '])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['keygen', '--out-dir', '   '])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['verify-sig', 'r.json', '--pubkey', '   '])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['verify-sig', 'r.json', '--pubkey', '-h'])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['verify-sig', 'r.json', '--pubkey', 'a.pub', '--pubkey', 'b.pub'])).toThrow(
+      CliUsageError,
+    );
+    expect(() => parseCliArgs(['verify', 'a.sql', '--key', 'a.key', '--key', 'b.key'])).toThrow(
+      CliUsageError,
+    );
+    expect(() =>
+      parseCliArgs(['verify', 'a.sql', '--rto-target-seconds', '10', '--rto-target-seconds', '20']),
+    ).toThrow(CliUsageError);
+    expect(parseCliArgs(['keygen', '--'])).toMatchObject({ command: 'keygen', outDir: '.' });
+    expect(() => parseCliArgs(['keygen', '--', 'extra'])).toThrow(CliUsageError);
 
     const defaults = parseCliArgs(['verify', 'a.sql']);
     expect(defaults.command).toBe('verify');
@@ -1064,7 +1095,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         '      *pg_isready*) exit 0 ;;',
         '      *"SELECT 1"*) echo "1"; exit 0 ;;',
         '      *"version()"*) echo "PostgreSQL 16.6 on x86_64-pc-linux-musl"; exit 0 ;;',
-        '      *"cat >"*) cat >/dev/null; exit 0 ;;',
+        '      *"cat >"*) wc -c; exit 0 ;;',
         '      *pg_restore*) exit 0 ;;',
         '      *pg_extension*) echo \'[{"ext_name":"pg_trgm","ext_version":"1.6","ext_schema":"public"},{"ext_name":"plpgsql","ext_version":"1.0","ext_schema":"pg_catalog"}]\'; exit 0 ;;',
         '      *pg_class*) echo \'[{"schema_name":"public","table_name":"users","column_count":3,"row_count":10},{"schema_name":"public","table_name":"empty_logs","column_count":2,"row_count":0}]\'; exit 0 ;;',
@@ -1295,7 +1326,8 @@ describe('CLI commands: keygen and verify-sig', () => {
     await fsp.mkdir(mockBinDir, { recursive: true });
 
     // Mock docker where psql stops reading stdin and exits 0 immediately upon encountering a `\q` line
-    // (matching real psql behavior), otherwise drains stdin completely to EOF and exits 0.
+    // (matching real psql behavior), echoes `\echo <msg>` lines to stdout (matching real psql),
+    // and otherwise drains stdin completely to EOF and exits 0.
     const mockPsqlHelper = path.join(mockBinDir, 'mock-psql.mjs');
     await fsp.writeFile(
       mockPsqlHelper,
@@ -1303,11 +1335,14 @@ describe('CLI commands: keygen and verify-sig', () => {
         'import readline from "node:readline";',
         'const rl = readline.createInterface({ input: process.stdin });',
         'rl.on("line", (line) => {',
-        '  if (line.trim() === "\\\\q") {',
+        '  const trimmed = line.trim();',
+        '  if (trimmed === "\\\\q") {',
         '    process.exit(0);',
         '  }',
+        '  if (line.startsWith("\\\\echo ")) {',
+        '    process.stdout.write(line.slice(6) + "\\n");',
+        '  }',
         '});',
-        'rl.on("close", () => process.exit(0));',
       ].join('\n'),
       'utf8',
     );
@@ -1419,7 +1454,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         expect(reportEnv.report.restore.success, label).toBe(false);
         expect(reportEnv.report.restore.exitCode, label).toBe(1);
         expect(reportEnv.report.restore.errorSummary, label).toMatch(
-          /Restore process exited before consuming the entire backup stream|Failed to decompress gzipped SQL backup/,
+          /Restore process exited before consuming the entire backup stream|Restore process exited without confirming end-of-stream EOF sentinel|Failed to decompress gzipped SQL backup/,
         );
 
         // Even FAIL reports remain validly signed
@@ -1563,6 +1598,578 @@ describe('CLI commands: keygen and verify-sig', () => {
       expect(capValid.stdout).toContain('Drill ID:               drill- -clean');
       expect(capValid.stdout).not.toMatch(unsafeCharRe);
       expect(capValid.stderr).not.toMatch(unsafeCharRe);
+    }
+  });
+
+  it('blocks OS 64 KiB pipe-buffer \\q bypass, unterminated COPY, and .dump/.tar container size mismatch while passing valid restores with large stdout (BC-R8-01)', async () => {
+    const mockBinDir = path.join(tmpDir, 'mock-bin-r8-01');
+    await fsp.mkdir(mockBinDir, { recursive: true });
+
+    const mockPsqlHelper = path.join(mockBinDir, 'mock-psql-r8.mjs');
+    await fsp.writeFile(
+      mockPsqlHelper,
+      [
+        'import readline from "node:readline";',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'let inCopy = false;',
+        'rl.on("line", (line) => {',
+        '  if (inCopy) {',
+        '    if (line === "\\\\.") { inCopy = false; }',
+        '    return;',
+        '  }',
+        '  const trimmed = line.trim();',
+        '  if (/^COPY\\b.*FROM\\s+stdin;/i.test(trimmed)) {',
+        '    inCopy = true;',
+        '    return;',
+        '  }',
+        '  if (trimmed === "\\\\q") {',
+        '    process.exit(0);',
+        '  }',
+        '  if (trimmed.includes("BROKEN_SQL")) {',
+        '    process.stderr.write("ERROR: syntax error\\n");',
+        '    process.exit(3);',
+        '  }',
+        '  if (trimmed === "-- EMIT_HUGE_STDOUT") {',
+        '    process.stdout.write("INSERT 0 1\\n".repeat(16000));',
+        '    return;',
+        '  }',
+        '  if (line.startsWith("\\\\echo ")) {',
+        '    process.stdout.write(line.slice(6) + "\\n");',
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const truncateFlagFile = path.join(tmpDir, 'truncate-transfer.flag');
+    await fsp.writeFile(
+      path.join(mockBinDir, 'docker'),
+      [
+        '#!/bin/sh',
+        'cmd="$1"',
+        'case "$cmd" in',
+        '  info) echo "27.0.0"; exit 0 ;;',
+        '  run) echo "mock-cid-r8-01"; exit 0 ;;',
+        '  rm) exit 0 ;;',
+        '  inspect) exit 1 ;;',
+        '  exec)',
+        '    case "$*" in',
+        '      *pg_isready*) exit 0 ;;',
+        '      *"SELECT 1"*) echo "1"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *pg_extension*) echo \'[]\'; exit 0 ;;',
+        '      *pg_class*) echo \'[{"schema_name":"public","table_name":"t","column_count":1,"row_count":1}]\'; exit 0 ;;',
+        '      *"cat >"*)',
+        `        if [ -f "${truncateFlagFile}" ]; then cat >/dev/null; echo "5"; exit 0; fi`,
+        '        wc -c; exit 0 ;;',
+        '      *pg_restore*) exit 0 ;;',
+        `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" ;;`,
+        '      *) exit 0 ;;',
+        '    esac',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const makeEarlyQuitSql = (tailBytes: number, prefixBytes = 0): Buffer => {
+      const prefix = prefixBytes > 0 ? '-- ok\n'.repeat(Math.ceil(prefixBytes / 6)) : '';
+      const line = 'BROKEN_SQL;\n';
+      const repeats = Math.max(1, Math.ceil(tailBytes / line.length));
+      return Buffer.from(`${prefix}CREATE TABLE t(id int);\n\\q\n${line.repeat(repeats)}`, 'utf8');
+    };
+
+    const attackCases: Array<[string, Buffer]> = [
+      ['q-100b.sql', makeEarlyQuitSql(100)],
+      ['q-16k.sql', makeEarlyQuitSql(16 * 1024)],
+      ['q-60k.sql', makeEarlyQuitSql(60 * 1024)],
+      ['q-300k-tail-10k.sql', makeEarlyQuitSql(10 * 1024, 300 * 1024)],
+      ['q-100b.sql.gz', zlib.gzipSync(makeEarlyQuitSql(100))],
+      ['q-16k.sql.gz', zlib.gzipSync(makeEarlyQuitSql(16 * 1024))],
+      ['q-60k.sql.gz', zlib.gzipSync(makeEarlyQuitSql(60 * 1024))],
+      [
+        'unterminated-copy.sql',
+        Buffer.from('CREATE TABLE t(id int);\nCOPY public.t FROM stdin;\n1\n', 'utf8'),
+      ],
+    ];
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+    try {
+      for (const [name, buf] of attackCases) {
+        const f = path.join(tmpDir, name);
+        await fsp.writeFile(f, buf);
+        const outDir = path.join(tmpDir, `out-${name}`);
+        const cap = createMemoryIo();
+        const code = await runCli(['verify', f, '--out-dir', outDir, '--json'], cap.io);
+        expect(code, name).toBe(1);
+        const summary = JSON.parse(cap.stdout) as { status: string };
+        expect(summary.status, name).toBe('FAIL');
+
+        const reportEnv = JSON.parse(
+          await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
+        ) as { report: { status: string; restore: { success: boolean; errorSummary: string | null } } };
+        expect(reportEnv.report.status, name).toBe('FAIL');
+        expect(reportEnv.report.restore.success, name).toBe(false);
+        expect(reportEnv.report.restore.errorSummary, name).toMatch(/EOF sentinel|consuming the entire backup stream/);
+      }
+
+      // Valid SQL producing > 160 KiB of stdout before the trailing sentinel must PASS (rolling tail window)
+      const validLargeOutSql = path.join(tmpDir, 'valid-huge-stdout.sql');
+      await fsp.writeFile(
+        validLargeOutSql,
+        'CREATE TABLE t(id int);\n-- EMIT_HUGE_STDOUT\nINSERT INTO t VALUES (1);\n',
+        'utf8',
+      );
+      const capValid = createMemoryIo();
+      expect(
+        await runCli(
+          ['verify', validLargeOutSql, '--out-dir', path.join(tmpDir, 'out-valid-huge-stdout'), '--json'],
+          capValid.io,
+        ),
+      ).toBe(0);
+      expect((JSON.parse(capValid.stdout) as { status: string }).status).toBe('PASS');
+
+      // .dump and .tar transfer byte-size mismatch inside container must FAIL cleanly
+      const dumpFile = path.join(tmpDir, 'size-mismatch.dump');
+      await fsp.writeFile(dumpFile, Buffer.from('PGDMP\x01\x0e\x00custom-payload-bytes', 'binary'));
+      const tarHeader = Buffer.alloc(512, 0);
+      tarHeader.write('toc.dat', 0, 'ascii');
+      tarHeader.write('ustar', 257, 'ascii');
+      const tarFile = path.join(tmpDir, 'size-mismatch.tar');
+      await fsp.writeFile(tarFile, tarHeader);
+
+      await fsp.writeFile(truncateFlagFile, '1', 'utf8');
+      for (const [label, filePath] of [
+        ['dump-mismatch', dumpFile],
+        ['tar-mismatch', tarFile],
+      ] as const) {
+        const outDir = path.join(tmpDir, `out-${label}`);
+        const cap = createMemoryIo();
+        expect(await runCli(['verify', filePath, '--out-dir', outDir, '--json'], cap.io), label).toBe(
+          1,
+        );
+        expect((JSON.parse(cap.stdout) as { status: string }).status, label).toBe('FAIL');
+        const env = JSON.parse(
+          await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
+        ) as { report: { restore: { errorSummary: string | null } } };
+        expect(env.report.restore.errorSummary, label).toContain('size mismatch inside container');
+      }
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+
+  it('prevents BC-R8-02 inventory alias/shadow bypass end-to-end and omits rawSchema/rawTable from emitted reports', async () => {
+    const mockBinDir = path.join(tmpDir, 'mock-bin-r8-02');
+    await fsp.mkdir(mockBinDir, { recursive: true });
+    const mockPsqlHelper = path.join(mockBinDir, 'mock-psql-r8-02.mjs');
+    await fsp.writeFile(
+      mockPsqlHelper,
+      [
+        'import readline from "node:readline";',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (line.startsWith("\\\\echo ")) process.stdout.write(line.slice(6) + "\\n");',
+        '});',
+        'rl.on("close", () => process.exit(0));',
+      ].join('\n'),
+      'utf8',
+    );
+    const inventoryJson = JSON.stringify([
+      { schema_name: 'public', table_name: '\x1b[31musers', column_count: 1, row_count: 500 },
+      { schema_name: 'public', table_name: 'users', column_count: 1, row_count: 0 },
+      { schema_name: 'public\u202e', table_name: '\u202eorders', column_count: 2, row_count: 900 },
+    ]);
+    const invPath = path.join(tmpDir, 'inv-r8-02.json');
+    await fsp.writeFile(invPath, inventoryJson, 'utf8');
+    await fsp.writeFile(
+      path.join(mockBinDir, 'docker'),
+      [
+        '#!/bin/sh',
+        'cmd="$1"',
+        'case "$cmd" in',
+        '  info) echo "27.0.0"; exit 0 ;;',
+        '  run) echo "mock-cid-r8-02"; exit 0 ;;',
+        '  rm) exit 0 ;;',
+        '  inspect) exit 1 ;;',
+        '  exec)',
+        '    case "$*" in',
+        '      *pg_isready*) exit 0 ;;',
+        '      *"SELECT 1"*) echo "1"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *pg_extension*) echo \'[]\'; exit 0 ;;',
+        `      *pg_class*) cat "${invPath}"; exit 0 ;;`,
+        `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" ;;`,
+        '      *) exit 0 ;;',
+        '    esac',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const sqlPath = path.join(tmpDir, 'shadow.sql');
+    await fsp.writeFile(sqlPath, 'SELECT 1;\n', 'utf8');
+    const outDir = path.join(tmpDir, 'out-r8-02');
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+    try {
+      const cap = createMemoryIo();
+      const code = await runCli(
+        [
+          'verify',
+          sqlPath,
+          '--assert-rows',
+          'users>=100',
+          '--assert-rows',
+          'orders>=100',
+          '--out-dir',
+          outDir,
+          '--json',
+        ],
+        cap.io,
+      );
+      expect(code).toBe(1);
+      const summary = JSON.parse(cap.stdout) as { status: string; assertionsPassed: number };
+      expect(summary.status).toBe('FAIL');
+      expect(summary.assertionsPassed).toBe(0);
+
+      for (const file of ['backupcert-report.json', 'backupcert-report.md', 'backupcert-report.html']) {
+        const content = await fsp.readFile(path.join(outDir, file), 'utf8');
+        expect(content, file).not.toContain('\x1b');
+        expect(content, file).not.toContain('\u202e');
+        expect(content, file).not.toContain('rawSchema');
+        expect(content, file).not.toContain('rawTable');
+      }
+
+      const reportEnv = JSON.parse(
+        await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
+      ) as {
+        report: {
+          inventory: { schemaCount: number };
+          assertions: Array<{ name: string; passed: boolean; actual: number | null }>;
+        };
+      };
+      expect(reportEnv.report.inventory.schemaCount).toBe(2);
+      expect(reportEnv.report.assertions[0]).toMatchObject({
+        name: 'public.users>=100',
+        passed: false,
+        actual: 0,
+      });
+      expect(reportEnv.report.assertions[1]).toMatchObject({
+        name: 'public.orders>=100',
+        passed: false,
+        actual: null,
+      });
+
+      const capSig = createMemoryIo();
+      expect(
+        await runCli(
+          [
+            'verify-sig',
+            path.join(outDir, 'backupcert-report.json'),
+            '--pubkey',
+            path.join(outDir, 'backupcert.pub'),
+          ],
+          capSig.io,
+        ),
+      ).toBe(0);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+
+  it('sanitizes keygen, verify text, and verify --json stdout/stderr against ANSI/C1/BiDi/newline spoofing and rejects C1/BiDi --pg-image (BC-R8-03)', async () => {
+    const unsafeControlOrBidiRe =
+      /[\x00-\x08\x0b\x0c\x0d\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+
+    // 1. keygen with ANSI/C1/BiDi/newline in --out-dir
+    const dirtyKeyDir = path.join(tmpDir, 'k-\x1b[31mRED\x1b[0m-\u202eBIDI-\x9b31m\nSPOOFED_LINE');
+    const capKeygen = createMemoryIo();
+    expect(await runCli(['keygen', '--out-dir', dirtyKeyDir], capKeygen.io)).toBe(0);
+    expect(capKeygen.stdout).not.toMatch(unsafeControlOrBidiRe);
+    expect(capKeygen.stderr).not.toMatch(unsafeControlOrBidiRe);
+    expect(capKeygen.stdout).not.toContain('\nSPOOFED_LINE');
+
+    // 2. --pg-image with C1/BiDi must fail at preflight with exit 2 and sanitized stderr
+    const sqlPath = path.join(tmpDir, 'clean.sql');
+    await fsp.writeFile(sqlPath, 'SELECT 1;\n', 'utf8');
+    const capBadImg = createMemoryIo();
+    expect(
+      await runCli(['verify', sqlPath, '--pg-image', 'postgres:16\x9b31m\u202e'], capBadImg.io),
+    ).toBe(2);
+    expect(capBadImg.stderr).not.toMatch(unsafeControlOrBidiRe);
+
+    // Mock docker for verify text & --json tests
+    const mockBinDir = path.join(tmpDir, 'mock-bin-r8-03');
+    await fsp.mkdir(mockBinDir, { recursive: true });
+    const mockPsqlHelper = path.join(mockBinDir, 'mock-psql-r8-03.mjs');
+    await fsp.writeFile(
+      mockPsqlHelper,
+      [
+        'import readline from "node:readline";',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (line.startsWith("\\\\echo ")) process.stdout.write(line.slice(6) + "\\n");',
+        '});',
+        'rl.on("close", () => process.exit(0));',
+      ].join('\n'),
+      'utf8',
+    );
+    await fsp.writeFile(
+      path.join(mockBinDir, 'docker'),
+      [
+        '#!/bin/sh',
+        'cmd="$1"',
+        'case "$cmd" in',
+        '  info) echo "27.0.0"; exit 0 ;;',
+        '  run) echo "mock-cid-r8-03"; exit 0 ;;',
+        '  rm) exit 0 ;;',
+        '  inspect) exit 1 ;;',
+        '  exec)',
+        '    case "$*" in',
+        '      *pg_isready*) exit 0 ;;',
+        '      *"SELECT 1"*) echo "1"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *pg_extension*) echo \'[]\'; exit 0 ;;',
+        '      *pg_class*) echo \'[]\'; exit 0 ;;',
+        `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" ;;`,
+        '      *) exit 0 ;;',
+        '    esac',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+    try {
+      // 3. verify text mode FAIL run with malicious --out-dir attempting to spoof PASS line
+      const spoofOutDir = path.join(
+        tmpDir,
+        'dir\x1b[2J\x1b[H\nBackupCert Verification PASS\n\u202e\x9b31m',
+      );
+      const capTextFail = createMemoryIo();
+      const textCode = await runCli(
+        ['verify', sqlPath, '--assert-rows', 'missing>=1', '--out-dir', spoofOutDir],
+        capTextFail.io,
+      );
+      expect(textCode).toBe(1);
+      expect(capTextFail.stdout).toContain('BackupCert Verification FAIL');
+      expect(capTextFail.stdout.split('\n')).not.toContain('BackupCert Verification PASS');
+      expect(capTextFail.stdout).not.toMatch(unsafeControlOrBidiRe);
+      expect(capTextFail.stderr).not.toMatch(unsafeControlOrBidiRe);
+
+      // 4. verify --json with malicious --label and --out-dir
+      const jsonOutDir = path.join(tmpDir, 'jout-\u202e\x9b31m\x1b[31m');
+      const capJson = createMemoryIo();
+      const jsonCode = await runCli(
+        ['verify', sqlPath, '--label', 'lbl\x9b32m\u202e\x1b[31m', '--out-dir', jsonOutDir, '--json'],
+        capJson.io,
+      );
+      expect(jsonCode).toBe(0);
+      expect(capJson.stdout).not.toMatch(unsafeControlOrBidiRe);
+      expect(capJson.stderr).not.toMatch(unsafeControlOrBidiRe);
+      const parsedJson = JSON.parse(capJson.stdout) as { status: string; label: string };
+      expect(parsedJson.status).toBe('PASS');
+      expect(parsedJson.label).toBe('lbl');
+
+      // Verify emitted report signature remains valid
+      const capSig = createMemoryIo();
+      expect(
+        await runCli(
+          [
+            'verify-sig',
+            path.join(jsonOutDir, 'backupcert-report.json'),
+            '--pubkey',
+            path.join(jsonOutDir, 'backupcert.pub'),
+          ],
+          capSig.io,
+        ),
+      ).toBe(0);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+
+  it('rejects minimal and contradictory PASS envelopes via verify-sig with exit 1 (BC-R8-04)', async () => {
+    const pair = generateEd25519KeyPair();
+    const pubPath = path.join(tmpDir, 'trusted-r8-04.pub');
+    await fsp.writeFile(pubPath, pair.publicKeyPem, 'utf8');
+    const { signReport } = await import('../../src/crypto.js');
+
+    // Minimal envelope
+    const minEnv = signReport(
+      {
+        status: 'PASS',
+        signing: {
+          keyMode: 'provided',
+          algorithm: 'Ed25519',
+          publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+        },
+      } as unknown as Parameters<typeof signReport>[0],
+      pair.privateKey,
+      'provided',
+    );
+    const minPath = path.join(tmpDir, 'minimal-pass.json');
+    await fsp.writeFile(minPath, JSON.stringify(minEnv), 'utf8');
+    const capMin = createMemoryIo();
+    expect(await runCli(['verify-sig', minPath, '--pubkey', pubPath], capMin.io)).toBe(1);
+    expect(capMin.stderr).toContain('Signature INVALID:');
+
+    // Contradictory PASS envelope (networkMode: 'host', restore.success: false, failed assertion)
+    const badEnv = signReport(
+      {
+        tool: { name: 'backupcert', version: '0.1.1' },
+        drillId: '11111111-2222-3333-4444-555555555555',
+        timestampUtc: '2026-12-29T00:00:00Z',
+        label: null,
+        status: 'PASS',
+        frameworks: ['SOC2-A1.3'],
+        backup: {
+          fileName: 'a.sql',
+          sizeBytes: 10,
+          sha256: 'a'.repeat(64),
+          detectedFormat: 'plain',
+          formatUsed: 'plain',
+        },
+        environment: {
+          pgImage: 'postgres:16-alpine',
+          postgresVersion: '16.4',
+          networkMode: 'host' as unknown as 'none',
+          containerDestroyed: true,
+          keepContainer: false,
+        },
+        timing: {
+          bootDurationMs: 1,
+          restoreDurationMs: 1,
+          verificationDurationMs: 1,
+          rtoMs: 3,
+          rtoTargetMs: 1,
+          rtoWithinTarget: false,
+        },
+        restore: { success: false, exitCode: 3, errorSummary: 'failed' },
+        inventory: { schemaCount: 0, tableCount: 0, totalRows: 0, tables: [] },
+        assertions: [
+          {
+            type: 'rows',
+            name: 'users>=1',
+            passed: false,
+            expected: '>= 1',
+            actual: 0,
+            detail: 'fail',
+          },
+        ],
+        signing: {
+          keyMode: 'ephemeral',
+          algorithm: 'Ed25519',
+          publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+        },
+      },
+      pair.privateKey,
+      'ephemeral',
+    );
+    const badPath = path.join(tmpDir, 'contradictory-pass.json');
+    await fsp.writeFile(badPath, JSON.stringify(badEnv), 'utf8');
+    const capBad = createMemoryIo();
+    expect(await runCli(['verify-sig', badPath, '--json'], capBad.io)).toBe(1);
+    const badParsed = JSON.parse(capBad.stdout) as { valid: boolean; errors: string[] };
+    expect(badParsed.valid).toBe(false);
+    expect(badParsed.errors.length).toBeGreaterThanOrEqual(4);
+
+    // Blocking #1: array networkMode with ANSI/C1/BiDi/U+2028 must exit 1 with sanitized JSON stdout
+    const arrayNetReport = {
+      tool: { name: 'backupcert', version: '0.1.1' },
+      drillId: '11111111-2222-3333-4444-555555555555',
+      timestampUtc: '2026-12-29T00:00:00Z',
+      label: null,
+      status: 'PASS' as const,
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'a.sql',
+        sizeBytes: 10,
+        sha256: 'a'.repeat(64),
+        detectedFormat: 'plain' as const,
+        formatUsed: 'plain' as const,
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: '16.4',
+        networkMode: ['\x1b[31mRED\x9b31m\u202e\u2028SPOOF'] as unknown as 'none',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 1,
+        restoreDurationMs: 1,
+        verificationDurationMs: 1,
+        rtoMs: 3,
+        rtoTargetMs: null,
+        rtoWithinTarget: null,
+      },
+      restore: { success: true, exitCode: 0, errorSummary: null },
+      inventory: { schemaCount: 0, tableCount: 0, totalRows: 0, tables: [] },
+      assertions: [],
+      signing: {
+        keyMode: 'provided' as const,
+        algorithm: 'Ed25519' as const,
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    };
+    const arrayNetPath = path.join(tmpDir, 'array-network-mode.json');
+    await fsp.writeFile(
+      arrayNetPath,
+      JSON.stringify(signReport(arrayNetReport, pair.privateKey, 'provided')),
+      'utf8',
+    );
+    const capArrNet = createMemoryIo();
+    expect(await runCli(['verify-sig', arrayNetPath, '--pubkey', pubPath, '--json'], capArrNet.io)).toBe(1);
+    expect(capArrNet.stdout).not.toMatch(/[\x1b\x9b\u202e\u2028\u2029]/);
+    expect(capArrNet.stdout).not.toContain('SPOOF');
+    expect(capArrNet.stdout).not.toContain('RED');
+    const arrNetParsed = JSON.parse(capArrNet.stdout) as { valid: boolean; errors: string[] };
+    expect(arrNetParsed.valid).toBe(false);
+    expect(arrNetParsed.errors).toContain(
+      'Invalid report.environment.networkMode object (expected "none")',
+    );
+
+    // Blocking #2: PASS + exitCode !== 0 (3 or null) and forged inventory summary counts must exit 1
+    for (const [label, mutate] of [
+      [
+        'pass-exit-3',
+        (r: typeof arrayNetReport) => {
+          r.environment.networkMode = 'none';
+          r.restore = { success: true, exitCode: 3, errorSummary: 'ERROR: syntax error' } as unknown as typeof r.restore;
+        },
+      ],
+      [
+        'pass-exit-null',
+        (r: typeof arrayNetReport) => {
+          r.environment.networkMode = 'none';
+          r.restore = { success: true, exitCode: null, errorSummary: null } as unknown as typeof r.restore;
+        },
+      ],
+      [
+        'forged-inventory',
+        (r: typeof arrayNetReport) => {
+          r.environment.networkMode = 'none';
+          r.inventory = { schemaCount: 0, tableCount: 999, totalRows: 999999, tables: [] };
+        },
+      ],
+    ] as const) {
+      const cloned = structuredClone(arrayNetReport);
+      mutate(cloned);
+      const p = path.join(tmpDir, `${label}.json`);
+      await fsp.writeFile(p, JSON.stringify(signReport(cloned, pair.privateKey, 'provided')), 'utf8');
+      const cap = createMemoryIo();
+      expect(await runCli(['verify-sig', p, '--pubkey', pubPath, '--json'], cap.io), label).toBe(1);
+      expect((JSON.parse(cap.stdout) as { valid: boolean }).valid, label).toBe(false);
     }
   });
 

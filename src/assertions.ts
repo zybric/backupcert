@@ -69,6 +69,11 @@ export function parseRowAssertion(raw: string): RowAssertionSpec {
 }
 
 export function parseSqlAssertion(raw: string): SqlAssertionSpec {
+  if (raw.includes('\0')) {
+    throw new AssertionValidationError(
+      'Invalid --assert-sql specification: NUL bytes are not allowed',
+    );
+  }
   const trimmed = raw.trim();
   const eqIndex = trimmed.indexOf('=');
   if (eqIndex <= 0) {
@@ -97,12 +102,19 @@ export function parseSqlAssertion(raw: string): SqlAssertionSpec {
   };
 }
 
+export interface RowAssertionInventoryEntry extends TableInventoryEntry {
+  rawSchema?: string;
+  rawTable?: string;
+}
+
 export function evaluateRowAssertion(
   spec: RowAssertionSpec,
-  tables: TableInventoryEntry[],
+  tables: ReadonlyArray<RowAssertionInventoryEntry>,
 ): AssertionResult {
   const fqName = `${spec.schema}.${spec.table}`;
-  const entry = tables.find((t) => t.schema === spec.schema && t.table === spec.table);
+  const entry = tables.find(
+    (t) => (t.rawSchema ?? t.schema) === spec.schema && (t.rawTable ?? t.table) === spec.table,
+  );
   const expected = `${spec.operator} ${spec.expectedCount}`;
 
   if (!entry) {
@@ -209,15 +221,15 @@ export function evaluateSqlStdout(spec: SqlAssertionSpec, stdout: string): Asser
 
   const firstRow = rows[0] ?? '';
   const firstColRaw = firstRow.split('\t')[0] ?? '';
-  const trimmed = firstColRaw.trim();
-  const lowered = trimmed.toLowerCase();
-  const safeScalar = sanitizeScalarValue(trimmed);
+  const cleanedFull = stripUnsafeControlAndBidi(firstColRaw).trim();
+  const lowered = cleanedFull.toLowerCase();
+  const safeScalar = sanitizeScalarValue(firstColRaw);
 
   let passed: boolean;
   if (FALSY_SQL_VALUES.has(lowered)) {
     passed = false;
-  } else if (NUMERIC_LITERAL_RE.test(trimmed)) {
-    passed = isNumericLiteralNonZero(trimmed);
+  } else if (NUMERIC_LITERAL_RE.test(cleanedFull)) {
+    passed = isNumericLiteralNonZero(cleanedFull);
   } else {
     passed = true;
   }

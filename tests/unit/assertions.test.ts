@@ -9,6 +9,7 @@ import {
   sanitizeScalarValue,
 } from '../../src/assertions.js';
 import { generateEd25519KeyPair, verifySignedReport } from '../../src/crypto.js';
+import { parseRestoredInventoryJson } from '../../src/docker.js';
 import { TableInventoryEntry } from '../../src/types.js';
 import { buildAndSignVerificationReport } from '../../src/verify.js';
 
@@ -95,6 +96,79 @@ describe('evaluateRowAssertion', () => {
     expect(res.actual).toBeNull();
     expect(res.detail).toContain('not found');
   });
+
+  it('prevents ANSI/BiDi inventory alias/shadow bypass of --assert-rows and counts distinct raw schemas (BC-R8-02)', () => {
+    // 1. Shadowed real table: public."\x1b[31musers" (500 rows) must NOT shadow public.users (0 rows)
+    const shadowed = parseRestoredInventoryJson(
+      JSON.stringify([
+        { schema_name: 'public', table_name: '\x1b[31musers', column_count: 1, row_count: 500 },
+        { schema_name: 'public', table_name: 'users', column_count: 1, row_count: 0 },
+      ]),
+    );
+    const shadowedRes = evaluateRowAssertion(parseRowAssertion('users>=100'), shadowed);
+    expect(shadowedRes.passed).toBe(false);
+    expect(shadowedRes.actual).toBe(0);
+
+    // 2. Missing target aliased via BiDi control: public."\u202eusers" (500 rows) must NOT match public.users
+    const aliased = parseRestoredInventoryJson(
+      JSON.stringify([
+        { schema_name: 'public', table_name: '\u202eusers', column_count: 1, row_count: 500 },
+      ]),
+    );
+    const aliasedRes = evaluateRowAssertion(parseRowAssertion('users>=100'), aliased);
+    expect(aliasedRes.passed).toBe(false);
+    expect(aliasedRes.actual).toBeNull();
+
+    // 3. Distinct raw schemas with ANSI/BiDi differences count separately in schemaCount,
+    //    while serialized report.inventory.tables omits internal rawSchema/rawTable keys
+    const multiSchema = parseRestoredInventoryJson(
+      JSON.stringify([
+        { schema_name: 'public', table_name: 't1', column_count: 1, row_count: 1 },
+        { schema_name: 'public\x1b[31m', table_name: 't2', column_count: 1, row_count: 2 },
+        { schema_name: 'public\u202e', table_name: 't3', column_count: 1, row_count: 3 },
+      ]),
+    );
+    const pair = generateEd25519KeyPair();
+    const env = buildAndSignVerificationReport({
+      label: 'schema-count-test',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'a.sql',
+        sizeBytes: 32,
+        sha256: 'a'.repeat(64),
+        detectedFormat: 'plain',
+        formatUsed: 'plain',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 100,
+        restoreDurationMs: 100,
+        verificationDurationMs: 50,
+        rtoMs: 250,
+        rtoTargetSeconds: null,
+      },
+      restore: { success: true, exitCode: 0, errorSummary: null },
+      tables: multiSchema,
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+    expect(env.report.inventory.schemaCount).toBe(3);
+    const serialized = JSON.stringify(env);
+    expect(serialized).not.toContain('rawSchema');
+    expect(serialized).not.toContain('rawTable');
+    expect(serialized).not.toContain('\x1b');
+    expect(serialized).not.toContain('\u202e');
+    expect(verifySignedReport(env, pair.publicKeyPem).valid).toBe(true);
+  });
 });
 
 describe('parseSqlAssertion & evaluateSqlStdout', () => {
@@ -104,10 +178,12 @@ describe('parseSqlAssertion & evaluateSqlStdout', () => {
     expect(parsed.sql).toBe("SELECT count(*) > 0 FROM users WHERE role = 'admin'");
   });
 
-  it('rejects malformed SQL assertion specs', () => {
+  it('rejects malformed SQL assertion specs and NUL bytes at preflight (P2)', () => {
     expect(() => parseSqlAssertion('no_equals_sign')).toThrow(AssertionValidationError);
     expect(() => parseSqlAssertion('bad name=SELECT 1')).toThrow(AssertionValidationError);
     expect(() => parseSqlAssertion('empty_sql=   ')).toThrow(AssertionValidationError);
+    expect(() => parseSqlAssertion('nul_check=SELECT 1\0')).toThrow(AssertionValidationError);
+    expect(() => parseSqlAssertion('nul\0name=SELECT 1')).toThrow(AssertionValidationError);
   });
 
   it('evaluates truthy and falsy query outputs correctly', () => {
@@ -155,6 +231,20 @@ describe('parseSqlAssertion & evaluateSqlStdout', () => {
     expect(evaluateSqlStdout(spec, highPrecisionDecimal).passed).toBe(true);
     expect(evaluateSqlStdout(spec, '1e309\n').passed).toBe(true);
     expect(evaluateSqlStdout(spec, '-42.5\n').passed).toBe(true);
+
+    // 5. P2: Pure ANSI/BiDi escape output and escape-wrapped falsy literals must evaluate as falsy
+    const pureAnsi = evaluateSqlStdout(spec, '\x1b[31m\n');
+    expect(pureAnsi.passed).toBe(false);
+    expect(pureAnsi.actual).toBe('');
+    const pureBidi = evaluateSqlStdout(spec, '\u202e\x1b[0m\n');
+    expect(pureBidi.passed).toBe(false);
+    expect(pureBidi.actual).toBe('');
+    const ansiFalse = evaluateSqlStdout(spec, '\x1b[31mfalse\x1b[0m\n');
+    expect(ansiFalse.passed).toBe(false);
+    expect(ansiFalse.actual).toBe('false');
+    const ansiZero = evaluateSqlStdout(spec, '\x1b[32m0.00\x1b[0m\n');
+    expect(ansiZero.passed).toBe(false);
+    expect(ansiZero.actual).toBe('0.00');
   });
 
   it('hardens sanitizeScalarValue with surrogate-pair-safe truncation and strips BiDi/ANSI/NUL controls (P2)', () => {

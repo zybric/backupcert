@@ -15,6 +15,7 @@ import {
   CONTAINER_PIDS_LIMIT,
   CONTAINER_REQUIRED_CAPS,
   EXTENSIONS_INVENTORY_SQL,
+  hasTrailingEofSentinel,
   INVENTORY_METADATA_ONLY_SQL,
   INVENTORY_WITH_XPATH_SQL,
   MAX_EXTENSIONS_INVENTORY,
@@ -3397,8 +3398,22 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
       },
     ]);
     expect(parseRestoredInventoryJson(validRaw)).toEqual([
-      { schema: 'public', table: 'users', columnCount: 4, rowCount: 100 },
-      { schema: 'billing', table: 'invoices', columnCount: 0, rowCount: 0 },
+      {
+        rawSchema: 'public\x1b[31m\u202e\x00',
+        rawTable: 'users\x1b]0;title\x07\u2066\x85',
+        schema: 'public',
+        table: 'users',
+        columnCount: 4,
+        rowCount: 100,
+      },
+      {
+        rawSchema: 'billing',
+        rawTable: 'invoices',
+        schema: 'billing',
+        table: 'invoices',
+        columnCount: 0,
+        rowCount: 0,
+      },
     ]);
     expect(parseRestoredInventoryJson('')).toEqual([]);
     expect(parseRestoredInventoryJson('[]')).toEqual([]);
@@ -3502,9 +3517,55 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
       sanitizeStderr('ERROR: failed pos\x1b[31mtgres://user:secret@host/db', []),
     ).toBe('ERROR: failed postgres://[REDACTED]@host/db');
 
+    // P2: Redacts passwords containing unencoded `@` up to the last `@` in the authority segment,
+    // without crossing `#` fragment delimiters
+    expect(
+      sanitizeStderr('ERROR: failed postgres://dbuser:p@ss@w0rd@db.internal:5432/prod?ssl=1', []),
+    ).toBe('ERROR: failed postgres://[REDACTED]@db.internal:5432/prod?ssl=1');
+    expect(
+      sanitizeStderr('ERROR: failed postgres://dbuser:p@ss@w0rd@db.internal:5432/prod', []),
+    ).not.toContain('w0rd');
+    expect(
+      sanitizeStderr('ERROR: failed postgres://dbuser:p@ss@db.internal:5432#section', []),
+    ).toBe('ERROR: failed postgres://[REDACTED]@db.internal:5432#section');
+    expect(
+      sanitizeStderr('ERROR: failed postgres://host:5432#user@example.com', []),
+    ).toBe('ERROR: failed postgres://host:5432#user@example.com');
+
     // Linear O(N) performance on adversarial non-matching URI-like input
     const startMs = performance.now();
     sanitizeStderr(`ERROR: postgres://${'a:'.repeat(25000)}no_at_sign`, [secret]);
     expect(performance.now() - startMs).toBeLessThan(50);
+  });
+
+  it('verifies trailing EOF sentinel strictly and rejects C1/BiDi/surrogates in buildDockerRunArgs (BC-R8-01 & BC-R8-03)', () => {
+    const sentinel = 'backupcert_eof_0123456789abcdef0123456789abcdef';
+    expect(hasTrailingEofSentinel(`CREATE TABLE\n${sentinel}\n`, sentinel)).toBe(true);
+    expect(hasTrailingEofSentinel(`${sentinel}\r\n\r\n`, sentinel)).toBe(true);
+    expect(hasTrailingEofSentinel('', sentinel)).toBe(false);
+    expect(hasTrailingEofSentinel(`CREATE TABLE\n`, sentinel)).toBe(false);
+    expect(hasTrailingEofSentinel(`${sentinel}\nEXTRA_OUTPUT\n`, sentinel)).toBe(false);
+    expect(hasTrailingEofSentinel(`prefix ${sentinel}\n`, sentinel)).toBe(false);
+    expect(hasTrailingEofSentinel(`${sentinel} \n`, sentinel)).toBe(false);
+
+    // Defense-in-depth: buildDockerRunArgs rejects C1, BiDi, lone surrogates, and newlines
+    for (const badImage of [
+      'postgres:16\x9b31m',
+      'postgres:16\u202e',
+      'postgres:16\u2066alpine',
+      'postgres:16\u2028alpine',
+      'postgres:16\ud800alpine',
+      'postgres:16\n',
+    ]) {
+      expect(
+        () =>
+          buildDockerRunArgs({
+            pgImage: badImage,
+            keepContainer: false,
+            containerName: 'backupcert-test',
+          }),
+        badImage,
+      ).toThrow();
+    }
   });
 });
