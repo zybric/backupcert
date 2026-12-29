@@ -17,6 +17,7 @@ import {
   generateEd25519KeyPair,
   KeyError,
   loadPublicKey,
+  MAX_REPORT_FILE_BYTES,
   parseJsonNoDuplicateKeys,
   readRegularFileUtf8,
   ReportFormatError,
@@ -63,8 +64,15 @@ async function assertSafeKeyDestination(
   }
 }
 
+const JSON_CAPABLE_COMMANDS = new Set(['verify', 'verify-sig']);
+
 function hasJsonFlag(argv: string[]): boolean {
-  for (const token of argv) {
+  const cmd = argv[0];
+  if (!cmd || !JSON_CAPABLE_COMMANDS.has(cmd)) {
+    return false;
+  }
+  for (let i = 1; i < argv.length; i++) {
+    const token = argv[i];
     if (token === '--') {
       break;
     }
@@ -189,7 +197,7 @@ async function handleKeygen(options: KeygenOptions, io: CliIo): Promise<number> 
 async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<number> {
   let rawJson: string;
   try {
-    rawJson = await readRegularFileUtf8(path.resolve(options.reportPath));
+    rawJson = await readRegularFileUtf8(path.resolve(options.reportPath), MAX_REPORT_FILE_BYTES);
   } catch (err) {
     return emitPreflightError(
       io,
@@ -206,7 +214,7 @@ async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<nu
     if (err instanceof DuplicateJsonKeyError) {
       const invalidResult: VerifySigResult = {
         valid: false,
-        usedPinnedKey: Boolean(options.pubkeyPath),
+        usedPinnedKey: options.pubkeyPath !== null,
         warning: null,
         errors: [err.message],
         payloadSha256: null,
@@ -232,7 +240,7 @@ async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<nu
   }
 
   let pinnedPublicKeyPem: string | undefined;
-  if (options.pubkeyPath) {
+  if (options.pubkeyPath !== null) {
     const loadedPub = await loadPublicKey(options.pubkeyPath);
     pinnedPublicKeyPem = loadedPub.publicKeyPem;
   }

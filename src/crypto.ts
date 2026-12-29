@@ -270,15 +270,27 @@ export function sha256Hex(data: Buffer | string): string {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
 
+export const MAX_KEY_FILE_BYTES = 1024 * 1024;
+export const MAX_REPORT_FILE_BYTES = 32 * 1024 * 1024;
+
 /**
- * Reads a UTF-8 regular file without blocking on POSIX FIFOs or special device files.
+ * Reads a UTF-8 regular file without blocking on POSIX FIFOs or special device files,
+ * enforcing a bounded maximum byte limit to prevent OOM on oversized files.
  * Follows symlinks to regular files while rejecting FIFOs, sockets, devices, directories,
  * and symlinks targeting non-regular files.
  */
-export async function readRegularFileUtf8(filePath: string): Promise<string> {
+export async function readRegularFileUtf8(
+  filePath: string,
+  maxBytes = MAX_REPORT_FILE_BYTES,
+): Promise<string> {
   const preStats = await fsp.stat(filePath);
   if (!preStats.isFile()) {
     throw new Error(`Path is not a regular file: ${filePath}`);
+  }
+  if (preStats.size > maxBytes) {
+    throw new Error(
+      `File "${filePath}" exceeds maximum allowed size of ${maxBytes} bytes (${preStats.size} bytes)`,
+    );
   }
   const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0);
   const fh = await fsp.open(filePath, openFlags);
@@ -287,7 +299,29 @@ export async function readRegularFileUtf8(filePath: string): Promise<string> {
     if (!stats.isFile()) {
       throw new Error(`Path is not a regular file: ${filePath}`);
     }
-    return await fh.readFile({ encoding: 'utf8' });
+    if (stats.size > maxBytes) {
+      throw new Error(
+        `File "${filePath}" exceeds maximum allowed size of ${maxBytes} bytes (${stats.size} bytes)`,
+      );
+    }
+    const chunks: Buffer[] = [];
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024);
+    let totalBytes = 0;
+    while (true) {
+      const toRead = Math.min(chunkBuf.length, maxBytes - totalBytes + 1);
+      const { bytesRead } = await fh.read(chunkBuf, 0, toRead, totalBytes);
+      if (bytesRead === 0) {
+        break;
+      }
+      totalBytes += bytesRead;
+      if (totalBytes > maxBytes) {
+        throw new Error(
+          `File "${filePath}" exceeds maximum allowed size of ${maxBytes} bytes`,
+        );
+      }
+      chunks.push(Buffer.from(chunkBuf.subarray(0, bytesRead)));
+    }
+    return Buffer.concat(chunks, totalBytes).toString('utf8');
   } finally {
     await fh.close();
   }
@@ -401,7 +435,7 @@ export async function loadPrivateKey(keyPath: string): Promise<{
 }> {
   let pem: string;
   try {
-    pem = await readRegularFileUtf8(keyPath);
+    pem = await readRegularFileUtf8(keyPath, MAX_KEY_FILE_BYTES);
   } catch (err) {
     throw new KeyError(`Failed to read private key file "${keyPath}": ${(err as Error).message}`);
   }
@@ -438,7 +472,7 @@ export async function loadPublicKey(pubKeyPath: string): Promise<{
 }> {
   let pem: string;
   try {
-    pem = await readRegularFileUtf8(pubKeyPath);
+    pem = await readRegularFileUtf8(pubKeyPath, MAX_KEY_FILE_BYTES);
   } catch (err) {
     throw new KeyError(`Failed to read public key file "${pubKeyPath}": ${(err as Error).message}`);
   }
@@ -540,7 +574,10 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
   }
 
   const errors: string[] = [];
-  const usedPinnedKey = typeof pinnedPublicKeyPem === 'string' && pinnedPublicKeyPem.length > 0;
+  const usedPinnedKey = pinnedPublicKeyPem !== undefined;
+  if (usedPinnedKey && (typeof pinnedPublicKeyPem !== 'string' || pinnedPublicKeyPem.trim().length === 0)) {
+    throw new KeyError('Pinned --pubkey must be a non-empty Ed25519 SPKI PUBLIC KEY PEM');
+  }
   const drillId = typeof report.drillId === 'string' ? report.drillId : null;
   const status = typeof report.status === 'string' ? report.status : null;
 
@@ -597,7 +634,7 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
 
   let verifyingKey: crypto.KeyObject | null = embeddedKey;
   if (usedPinnedKey) {
-    const pinnedKey = parseStrictEd25519PublicKeyPem(pinnedPublicKeyPem, 'Pinned --pubkey');
+    const pinnedKey = parseStrictEd25519PublicKeyPem(pinnedPublicKeyPem as string, 'Pinned --pubkey');
 
     const pinnedDer = pinnedKey.export({ type: 'spki', format: 'der' });
     if (embeddedKey) {

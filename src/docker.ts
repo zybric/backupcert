@@ -6,7 +6,7 @@ import { performance } from 'node:perf_hooks';
 import { Readable, Transform } from 'node:stream';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { evaluateSqlStdout, sanitizeScalarValue } from './assertions.js';
+import { evaluateSqlStdout, sanitizeScalarValue, stripUnsafeControlAndBidi } from './assertions.js';
 import { assertSupportedDecompressedGzipPayload } from './format.js';
 import {
   AssertionResult,
@@ -123,7 +123,8 @@ const ANSI_STR_CTRL_RE =
 const ANSI_CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
 const ANSI_NF_ESC_RE = /\x1b[ -/]+[0-~]/g;
 const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
-const CTRL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+const CTRL_CHARS_RE =
+  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 const FAILING_ROW_PREFIX_RE = /^(?:Partition key of the\s{1,8})?Failing row contains\s{0,8}\(/i;
 const DETAIL_KEY_START_RE = /^Key\s{1,8}\(/i;
@@ -208,6 +209,12 @@ const PG_INLINE_QUOTED_PATTERNS: readonly InlineQuotedPattern[] = [
     prefixRe: /^"/,
     suffixNeedles: ['" is out of range for type', '" is too long for type'],
     validSuffixRe: PG_INLINE_VALUE_SUFFIX_RE,
+    requireSuffixOrLaterClose: true,
+  },
+  {
+    prefixRe: /^"/,
+    suffixNeedles: ['" is not a valid binary digit', '" is not a valid hexadecimal digit'],
+    validSuffixRe: /^" is not a valid (?:binary|hexadecimal) digit\.?$/i,
     requireSuffixOrLaterClose: true,
   },
   {
@@ -2094,7 +2101,12 @@ export function sanitizeStderr(
 
   const joined = sanitizedLines.join('\n').trim();
   if (joined.length > MAX_STDERR_CHARS) {
-    return `...${joined.slice(joined.length - MAX_STDERR_CHARS)}`;
+    let start = joined.length - MAX_STDERR_CHARS;
+    const firstCode = joined.charCodeAt(start);
+    if (firstCode >= 0xdc00 && firstCode <= 0xdfff) {
+      start++;
+    }
+    return `...${joined.slice(start)}`;
   }
   return joined;
 }
@@ -2293,12 +2305,14 @@ export async function streamHandleWithSha256(
 ): Promise<{
   abort: () => void;
   getOutputBytes: () => number;
+  isCompleted: () => boolean;
   finalize: () => Promise<{ sha256: string; sizeBytes: number }>;
 }> {
   const hash = crypto.createHash('sha256');
   let bytesHashed = 0;
   let outputBytes = 0;
   let hashStreamFinished = false;
+  let streamCompletedCleanly = false;
   let stopped = false;
   let errorReported = false;
 
@@ -2308,6 +2322,7 @@ export async function streamHandleWithSha256(
   const minRatioCheckBytes = options?.minRatioCheckBytes ?? DEFAULT_MIN_GZIP_RATIO_CHECK_BYTES;
 
   const { stream: fileStream, waitIdle } = createNonClosingHandleReadStream(fh);
+  const gunzipStream = options?.gzipped ? zlib.createGunzip({ chunkSize: 64 * 1024 }) : null;
   const hashingTap = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       if (stopped) {
@@ -2322,13 +2337,15 @@ export async function streamHandleWithSha256(
       callback(null, chunk);
     },
     flush(callback) {
-      if (!stopped) {
+      if (!stopped && !errorReported) {
         hashStreamFinished = true;
+        if (!gunzipStream) {
+          streamCompletedCleanly = true;
+        }
       }
       callback();
     },
   });
-  const gunzipStream = options?.gzipped ? zlib.createGunzip({ chunkSize: 64 * 1024 }) : null;
 
   // For gzipped streams, inspect up to the first 262 decompressed bytes before
   // forwarding to psql so binary archives (PGDMP/tar/nested gzip) and 0-byte
@@ -2416,6 +2433,9 @@ export async function streamHandleWithSha256(
           inspectedHeader = true;
           this.push(combined);
         }
+        if (!stopped && !errorReported && hashStreamFinished) {
+          streamCompletedCleanly = true;
+        }
         callback();
       },
     });
@@ -2442,6 +2462,7 @@ export async function streamHandleWithSha256(
   };
 
   const reportError = (err: Error) => {
+    streamCompletedCleanly = false;
     abort();
     if (!errorReported) {
       errorReported = true;
@@ -2472,6 +2493,7 @@ export async function streamHandleWithSha256(
   return {
     abort,
     getOutputBytes: () => outputBytes,
+    isCompleted: () => streamCompletedCleanly,
     finalize: async () => {
       await waitIdle();
       if (hashStreamFinished) {
@@ -2513,6 +2535,7 @@ async function streamHandleToDocker(
     let stderrTruncated = false;
     let timedOut = false;
     let streamError: Error | null = null;
+    let stdinBrokenPipe = false;
     const maxCapture = 2 * 1024 * 1024;
 
     const timer = setTimeout(() => {
@@ -2555,6 +2578,7 @@ async function streamHandleToDocker(
 
     child.stdin.on('error', (err: NodeJS.ErrnoException) => {
       if (err.code === 'EPIPE' || err.code === 'ERR_STREAM_DESTROYED') {
+        stdinBrokenPipe = true;
         void streamerPromise.then((s) => s.abort());
       } else {
         if (!streamError) {
@@ -2574,6 +2598,9 @@ async function streamHandleToDocker(
       clearTimeout(timer);
       void streamerPromise
         .then(async (streamer) => {
+          const completed = streamer.isCompleted();
+          const stdinCompleted =
+            !stdinBrokenPipe && child.stdin.writableEnded && child.stdin.writableLength === 0;
           streamer.abort();
           if (timedOut) {
             reject(new TimeoutError(`${options.timeoutLabel} timed out after ${options.timeoutMs}ms`));
@@ -2586,6 +2613,19 @@ async function streamHandleToDocker(
               exitCode: code && code !== 0 ? code : 1,
               stdout: Buffer.concat(stdoutChunks).toString('utf8'),
               stderr: `${streamError.message}\n${Buffer.concat(stderrChunks).toString('utf8')}`.trim(),
+              stderrTruncated,
+              ...digest,
+              outputBytes,
+            });
+            return;
+          }
+          if (code === 0 && (!completed || !stdinCompleted)) {
+            const detail = 'Restore process exited before consuming the entire backup stream';
+            const existingStderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+            resolve({
+              exitCode: 1,
+              stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+              stderr: existingStderr ? `${detail}\n${existingStderr}` : detail,
               stderrTruncated,
               ...digest,
               outputBytes,
@@ -3411,11 +3451,21 @@ export function parseRestoredExtensionsJson(stdout: string): ExtensionInventoryE
     return [];
   }
 
-  const entries: ExtensionInventoryEntry[] = [];
-  for (const item of parsed) {
-    if (entries.length >= MAX_EXTENSIONS_INVENTORY) {
-      break;
+  const compareExtensions = (a: ExtensionInventoryEntry, b: ExtensionInventoryEntry): number => {
+    if (a.name !== b.name) {
+      return a.name < b.name ? -1 : 1;
     }
+    if (a.version !== b.version) {
+      return a.version < b.version ? -1 : 1;
+    }
+    const sa = a.schema ?? '';
+    const sb = b.schema ?? '';
+    return sa < sb ? -1 : sa > sb ? 1 : 0;
+  };
+
+  const entries: ExtensionInventoryEntry[] = [];
+  const compactionThreshold = MAX_EXTENSIONS_INVENTORY * 4;
+  for (const item of parsed) {
     if (typeof item !== 'object' || item === null || Array.isArray(item)) {
       continue;
     }
@@ -3436,17 +3486,16 @@ export function parseRestoredExtensionsJson(stdout: string): ExtensionInventoryE
       version,
       schema: schemaRaw || null,
     });
+    if (entries.length >= compactionThreshold) {
+      entries.sort(compareExtensions);
+      entries.length = MAX_EXTENSIONS_INVENTORY;
+    }
   }
 
-  entries.sort((a, b) => {
-    if (a.name < b.name) {
-      return -1;
-    }
-    if (a.name > b.name) {
-      return 1;
-    }
-    return a.version < b.version ? -1 : a.version > b.version ? 1 : 0;
-  });
+  entries.sort(compareExtensions);
+  if (entries.length > MAX_EXTENSIONS_INVENTORY) {
+    entries.length = MAX_EXTENSIONS_INVENTORY;
+  }
 
   return entries;
 }
@@ -3475,6 +3524,112 @@ export function quotePgIdentifier(ident: string): string {
   return `"${ident.replace(/"/g, '""')}"`;
 }
 
+function parseNonNegativeSafeInt(value: unknown, fieldName: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(
+      `Invalid ${fieldName} in restored inventory JSON: expected a non-negative safe integer`,
+    );
+  }
+  return value;
+}
+
+function parseNonNegativeSafeIntString(raw: string, fieldName: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid ${fieldName} in restored inventory output: expected a non-negative safe integer`,
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(
+      `Invalid ${fieldName} in restored inventory output: value exceeds MAX_SAFE_INTEGER`,
+    );
+  }
+  return parsed;
+}
+
+/**
+ * Parses and sanitizes restored table inventory JSON returned by INVENTORY_WITH_XPATH_SQL.
+ * Validates array/object structure and non-negative safe integer counts, and strips
+ * ANSI escape sequences, C0/C1 control characters, Unicode BiDi controls, and lone
+ * UTF-16 surrogates from schema and table names.
+ */
+export function parseRestoredInventoryJson(stdout: string): TableInventoryEntry[] {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return [];
+  }
+  const parsed: unknown = JSON.parse(trimmed);
+  if (!Array.isArray(parsed)) {
+    throw new Error('Invalid restored inventory JSON: expected an array');
+  }
+
+  const entries: TableInventoryEntry[] = [];
+  for (const item of parsed) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new Error('Invalid restored inventory JSON: expected object entries');
+    }
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.schema_name !== 'string' || typeof rec.table_name !== 'string') {
+      throw new Error(
+        'Invalid restored inventory JSON: each entry must have string schema_name and table_name',
+      );
+    }
+    entries.push({
+      schema: stripUnsafeControlAndBidi(rec.schema_name),
+      table: stripUnsafeControlAndBidi(rec.table_name),
+      columnCount: parseNonNegativeSafeInt(rec.column_count, 'column_count'),
+      rowCount: parseNonNegativeSafeInt(rec.row_count, 'row_count'),
+    });
+  }
+  return entries;
+}
+
+function parseRestoredInventoryMetadataJson(stdout: string): Array<{
+  rawSchema: string;
+  rawTable: string;
+  schema: string;
+  table: string;
+  columnCount: number;
+}> {
+  const trimmed = stdout.trim();
+  if (!trimmed) {
+    return [];
+  }
+  const parsed: unknown = JSON.parse(trimmed);
+  if (!Array.isArray(parsed)) {
+    throw new Error('Invalid restored inventory metadata JSON: expected an array');
+  }
+
+  const entries: Array<{
+    rawSchema: string;
+    rawTable: string;
+    schema: string;
+    table: string;
+    columnCount: number;
+  }> = [];
+  for (const item of parsed) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      throw new Error('Invalid restored inventory metadata JSON: expected object entries');
+    }
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.schema_name !== 'string' || typeof rec.table_name !== 'string') {
+      throw new Error(
+        'Invalid restored inventory metadata JSON: each entry must have string schema_name and table_name',
+      );
+    }
+    entries.push({
+      rawSchema: rec.schema_name,
+      rawTable: rec.table_name,
+      schema: stripUnsafeControlAndBidi(rec.schema_name),
+      table: stripUnsafeControlAndBidi(rec.table_name),
+      columnCount: parseNonNegativeSafeInt(rec.column_count, 'column_count'),
+    });
+  }
+  return entries;
+}
+
 export async function inspectRestoredInventory(
   container: EphemeralContainer,
   deadlineMs: number,
@@ -3485,18 +3640,7 @@ export async function inspectRestoredInventory(
     searchPath: 'pg_catalog',
   });
   if (fastRes.exitCode === 0) {
-    const parsed = JSON.parse(fastRes.stdout.trim() || '[]') as Array<{
-      schema_name: string;
-      table_name: string;
-      column_count: number;
-      row_count: number;
-    }>;
-    return parsed.map((row) => ({
-      schema: row.schema_name,
-      table: row.table_name,
-      columnCount: Number(row.column_count),
-      rowCount: Number(row.row_count),
-    }));
+    return parseRestoredInventoryJson(fastRes.stdout);
   }
 
   // Fallback for custom Postgres builds compiled without libxml; uses -c (never stdin)
@@ -3513,16 +3657,12 @@ export async function inspectRestoredInventory(
     throw new Error(`Failed to inspect restored database schema: ${cleaned}`);
   }
 
-  const tables = JSON.parse(metaRes.stdout.trim() || '[]') as Array<{
-    schema_name: string;
-    table_name: string;
-    column_count: number;
-  }>;
+  const tables = parseRestoredInventoryMetadataJson(metaRes.stdout);
 
   const entries: TableInventoryEntry[] = [];
   for (const t of tables) {
     const countTimeout = remainingTimeoutMs(deadlineMs);
-    const countSql = `SELECT pg_catalog.count(*)::bigint FROM ${quotePgIdentifier(t.schema_name)}.${quotePgIdentifier(t.table_name)}`;
+    const countSql = `SELECT pg_catalog.count(*)::bigint FROM ${quotePgIdentifier(t.rawSchema)}.${quotePgIdentifier(t.rawTable)}`;
     const countRes = await runReadOnlyPsql(container, countSql, countTimeout, {
       statementTimeoutMs: Math.min(30000, countTimeout),
       searchPath: 'pg_catalog',
@@ -3531,13 +3671,13 @@ export async function inspectRestoredInventory(
       const cleaned = sanitizeStderr(countRes.stderr, getContainerSecrets(container), {
         truncated: countRes.stderrTruncated,
       });
-      throw new Error(`Failed to count rows in ${t.schema_name}.${t.table_name}: ${cleaned}`);
+      throw new Error(`Failed to count rows in ${t.schema}.${t.table}: ${cleaned}`);
     }
     entries.push({
-      schema: t.schema_name,
-      table: t.table_name,
-      columnCount: Number(t.column_count),
-      rowCount: Number(countRes.stdout.trim()),
+      schema: t.schema,
+      table: t.table,
+      columnCount: t.columnCount,
+      rowCount: parseNonNegativeSafeIntString(countRes.stdout, 'row_count'),
     });
   }
 

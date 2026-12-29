@@ -1,3 +1,4 @@
+import { stripUnsafeControlAndBidi } from './assertions.js';
 import { SignedReportEnvelope } from './types.js';
 
 const FRAMEWORK_DESCRIPTIONS = new Map<string, string>([
@@ -16,7 +17,7 @@ const FRAMEWORK_DESCRIPTIONS = new Map<string, string>([
 ]);
 
 export function escapeHtml(input: string): string {
-  return input
+  return stripUnsafeControlAndBidi(input, { preserveNewlines: true })
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -50,7 +51,10 @@ export function formatMarkdownInlineCode(
   input: string,
   options?: { inTableCell?: boolean },
 ): string {
-  let normalized = input.replace(/\r\n|\r|\n/g, ' ');
+  let normalized = stripUnsafeControlAndBidi(input, { preserveNewlines: true }).replace(
+    /[\n\t]/g,
+    ' ',
+  );
   if (options?.inTableCell) {
     normalized = normalized.replace(/(\\*)\|/g, '$1$1\\|');
   }
@@ -71,10 +75,11 @@ export function formatMarkdownInlineCode(
  * the content, preventing code-fence breakout and Markdown/HTML injection.
  */
 export function formatMarkdownCodeBlock(content: string, info = 'text'): string {
-  const normalized = content.replace(/\r\n|\r/g, '\n');
+  const normalized = stripUnsafeControlAndBidi(content, { preserveNewlines: true });
+  const safeInfo = stripUnsafeControlAndBidi(info).replace(/[^a-zA-Z0-9_+-]/g, '');
   const fenceLen = Math.max(3, longestBacktickRun(normalized) + 1);
   const fence = '`'.repeat(fenceLen);
-  return `${fence}${info}\n${normalized}\n${fence}`;
+  return `${fence}${safeInfo}\n${normalized}\n${fence}`;
 }
 
 /**
@@ -82,8 +87,8 @@ export function formatMarkdownCodeBlock(content: string, info = 'text'): string 
  * cells so injected payloads cannot render images, links, headings, or HTML.
  */
 export function escapeMarkdownText(input: string): string {
-  return input
-    .replace(/\r\n|\r|\n/g, ' ')
+  return stripUnsafeControlAndBidi(input, { preserveNewlines: true })
+    .replace(/[\n\t]/g, ' ')
     .replace(/\\/g, '\\\\')
     .replace(/`/g, '\\`')
     .replace(/\|/g, '\\|')

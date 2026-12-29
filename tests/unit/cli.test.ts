@@ -1216,4 +1216,244 @@ describe('CLI commands: keygen and verify-sig', () => {
     );
     expect(cap.stderr).toBe('');
   });
+
+  it('rejects empty separated flag values (--pubkey "", --key "", --out-dir "") with exit 2 and suppresses JSON stdout on keygen --json (BC-R6-01 & P2)', async () => {
+    const attacker = generateEd25519KeyPair();
+    const forged = buildAndSignVerificationReport({
+      label: 'forged-r6',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'fake.sql',
+        sizeBytes: 10,
+        sha256: '0'.repeat(64),
+        detectedFormat: 'plain',
+        formatUsed: 'plain',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.4',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 1,
+        restoreDurationMs: 1,
+        verificationDurationMs: 1,
+        rtoMs: 3,
+        rtoTargetSeconds: null,
+      },
+      restore: { success: true, exitCode: 0, errorSummary: null },
+      tables: [],
+      assertions: [],
+      signing: {
+        privateKey: attacker.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: attacker.publicKeyFingerprintSha256,
+      },
+    });
+    const forgedPath = path.join(tmpDir, 'forged-r6.json');
+    await fsp.writeFile(forgedPath, JSON.stringify(forged), 'utf8');
+
+    const sqlPath = path.join(tmpDir, 'sample.sql');
+    await fsp.writeFile(sqlPath, 'SELECT 1;\n', 'utf8');
+
+    // verify-sig --pubkey "" --json must exit 2 matching --pubkey=
+    const capSep = createMemoryIo();
+    const capEq = createMemoryIo();
+    expect(await runCli(['verify-sig', forgedPath, '--pubkey', '', '--json'], capSep.io)).toBe(2);
+    expect(await runCli(['verify-sig', forgedPath, '--pubkey=', '--json'], capEq.io)).toBe(2);
+    expect(JSON.parse(capSep.stdout)).toEqual(JSON.parse(capEq.stdout));
+    expect(JSON.parse(capSep.stdout)).toMatchObject({
+      status: 'ERROR',
+      errorType: 'CliUsageError',
+      exitCode: 2,
+    });
+
+    // verify --key "" and --out-dir "" must exit 2
+    const capKey = createMemoryIo();
+    expect(await runCli(['verify', sqlPath, '--key', ''], capKey.io)).toBe(2);
+    expect(capKey.stderr).toContain('requires a non-empty value');
+
+    const capOut = createMemoryIo();
+    expect(await runCli(['verify', sqlPath, '--out-dir', ''], capOut.io)).toBe(2);
+    expect(capOut.stderr).toContain('requires a non-empty value');
+
+    // keygen --out-dir "" must exit 2
+    const capKeygenOut = createMemoryIo();
+    expect(await runCli(['keygen', '--out-dir', ''], capKeygenOut.io)).toBe(2);
+    expect(capKeygenOut.stderr).toContain('requires a non-empty value');
+
+    // P2: keygen does not support --json, so keygen --json exits 2 with stderr only (no JSON stdout)
+    const capKeygenJson = createMemoryIo();
+    expect(await runCli(['keygen', '--json'], capKeygenJson.io)).toBe(2);
+    expect(capKeygenJson.stdout).toBe('');
+    expect(capKeygenJson.stderr).toContain('Unknown argument for keygen');
+  });
+
+  it('fails restore when psql exits 0 early on truncated/corrupt .sql.gz or partially consumed .sql, while passing complete restores (BC-R6-02)', async () => {
+    const mockBinDir = path.join(tmpDir, 'mock-bin-r6-02');
+    await fsp.mkdir(mockBinDir, { recursive: true });
+
+    // Mock docker where psql stops reading stdin and exits 0 immediately upon encountering a `\q` line
+    // (matching real psql behavior), otherwise drains stdin completely to EOF and exits 0.
+    const mockPsqlHelper = path.join(mockBinDir, 'mock-psql.mjs');
+    await fsp.writeFile(
+      mockPsqlHelper,
+      [
+        'import readline from "node:readline";',
+        'const rl = readline.createInterface({ input: process.stdin });',
+        'rl.on("line", (line) => {',
+        '  if (line.trim() === "\\\\q") {',
+        '    process.exit(0);',
+        '  }',
+        '});',
+        'rl.on("close", () => process.exit(0));',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await fsp.writeFile(
+      path.join(mockBinDir, 'docker'),
+      [
+        '#!/bin/sh',
+        'cmd="$1"',
+        'case "$cmd" in',
+        '  info) echo "27.0.0"; exit 0 ;;',
+        '  run) echo "mock-cid-r6-02"; exit 0 ;;',
+        '  rm) exit 0 ;;',
+        '  inspect) exit 1 ;;',
+        '  exec)',
+        '    case "$*" in',
+        '      *pg_isready*) exit 0 ;;',
+        '      *"SELECT 1"*) echo "1"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *pg_extension*) echo \'[{"ext_name":"plpgsql","ext_version":"1.0","ext_schema":"pg_catalog"}]\'; exit 0 ;;',
+        '      *pg_class*) echo \'[{"schema_name":"public","table_name":"t","column_count":1,"row_count":1}]\'; exit 0 ;;',
+        `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" ;;`,
+        '      *) exit 0 ;;',
+        '    esac',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    // Deterministic ~2 MB pseudo-random comment body (incompressible enough to span many chunks)
+    const commentLines: string[] = [];
+    let state = 0x12345678;
+    for (let i = 0; i < 32000; i++) {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      const a = state.toString(16).padStart(8, '0');
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      const b = state.toString(16).padStart(8, '0');
+      commentLines.push(`-- pad-${i}-${a}${b}-${a}${b}-${a}${b}\n`);
+    }
+    const bigTail = commentLines.join('');
+    const earlyQuitSql = Buffer.from(
+      `CREATE TABLE t(id int); INSERT INTO t VALUES (1);\n\\q\n${bigTail}`,
+      'utf8',
+    );
+    const earlyQuitGz = zlib.gzipSync(earlyQuitSql);
+
+    // 1. Truncated .sql.gz (last 1,000 bytes removed; gunzipSync fails)
+    const truncGzBuf = earlyQuitGz.subarray(0, earlyQuitGz.length - 1000);
+    expect(() => zlib.gunzipSync(truncGzBuf)).toThrow();
+    const truncGzPath = path.join(tmpDir, '2mb-trunc-q.sql.gz');
+    await fsp.writeFile(truncGzPath, truncGzBuf);
+
+    // 2. Corrupt-tail .sql.gz (valid gzip + trailing garbage; gunzipSync fails)
+    const corruptTailGzBuf = Buffer.concat([
+      earlyQuitGz,
+      Buffer.from('CORRUPT_TAIL'.repeat(500), 'utf8'),
+    ]);
+    expect(() => zlib.gunzipSync(corruptTailGzBuf)).toThrow();
+    const corruptGzPath = path.join(tmpDir, '2mb-corrupt-q.sql.gz');
+    await fsp.writeFile(corruptGzPath, corruptTailGzBuf);
+
+    // 3. Partially consumed plain .sql (contains \q followed by ~2 MB unconsumed SQL)
+    const partialPlainPath = path.join(tmpDir, '2mb-partial-q.sql');
+    await fsp.writeFile(partialPlainPath, earlyQuitSql);
+
+    // 4. Legitimate small and multi-chunk .sql and .sql.gz consumed completely to EOF
+    const smallValidSql = Buffer.from('CREATE TABLE t(id int); INSERT INTO t VALUES (1);\n', 'utf8');
+    const largeValidSql = Buffer.from(
+      `CREATE TABLE t(id int); INSERT INTO t VALUES (1);\n${bigTail}`,
+      'utf8',
+    );
+    const smallSqlPath = path.join(tmpDir, 'small-valid.sql');
+    const smallGzPath = path.join(tmpDir, 'small-valid.sql.gz');
+    const largeSqlPath = path.join(tmpDir, 'large-valid.sql');
+    const largeGzPath = path.join(tmpDir, 'large-valid.sql.gz');
+    await Promise.all([
+      fsp.writeFile(smallSqlPath, smallValidSql),
+      fsp.writeFile(smallGzPath, zlib.gzipSync(smallValidSql)),
+      fsp.writeFile(largeSqlPath, largeValidSql),
+      fsp.writeFile(largeGzPath, zlib.gzipSync(largeValidSql)),
+    ]);
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+    try {
+      for (const [label, filePath] of [
+        ['trunc-gz', truncGzPath],
+        ['corrupt-gz', corruptGzPath],
+        ['partial-plain', partialPlainPath],
+      ] as const) {
+        const outDir = path.join(tmpDir, `out-${label}`);
+        const cap = createMemoryIo();
+        const exitCode = await runCli(['verify', filePath, '--out-dir', outDir, '--json'], cap.io);
+        expect(exitCode, label).toBe(1);
+        const summary = JSON.parse(cap.stdout) as { status: string };
+        expect(summary.status, label).toBe('FAIL');
+
+        const reportEnv = JSON.parse(
+          await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
+        ) as {
+          report: {
+            status: string;
+            restore: { success: boolean; exitCode: number; errorSummary: string | null };
+          };
+        };
+        expect(reportEnv.report.status, label).toBe('FAIL');
+        expect(reportEnv.report.restore.success, label).toBe(false);
+        expect(reportEnv.report.restore.exitCode, label).toBe(1);
+        expect(reportEnv.report.restore.errorSummary, label).toMatch(
+          /Restore process exited before consuming the entire backup stream|Failed to decompress gzipped SQL backup/,
+        );
+
+        // Even FAIL reports remain validly signed
+        const capSig = createMemoryIo();
+        expect(
+          await runCli(
+            [
+              'verify-sig',
+              path.join(outDir, 'backupcert-report.json'),
+              '--pubkey',
+              path.join(outDir, 'backupcert.pub'),
+            ],
+            capSig.io,
+          ),
+          label,
+        ).toBe(0);
+      }
+
+      // Legitimate small and multi-chunk .sql and .sql.gz must still PASS cleanly
+      for (const [label, filePath] of [
+        ['small-sql', smallSqlPath],
+        ['small-gz', smallGzPath],
+        ['large-sql', largeSqlPath],
+        ['large-gz', largeGzPath],
+      ] as const) {
+        const outDir = path.join(tmpDir, `out-${label}`);
+        const cap = createMemoryIo();
+        const exitCode = await runCli(['verify', filePath, '--out-dir', outDir, '--json'], cap.io);
+        expect(exitCode, label).toBe(0);
+        const summary = JSON.parse(cap.stdout) as { status: string };
+        expect(summary.status, label).toBe('PASS');
+      }
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
 });

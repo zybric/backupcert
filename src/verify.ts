@@ -300,6 +300,9 @@ export async function assertSafeOutputDirectory(
   outDir: string,
   options?: { mustExist?: boolean },
 ): Promise<string> {
+  if (outDir.length === 0) {
+    throw new Error('Output directory path must not be empty');
+  }
   const outDirAbs = path.resolve(outDir);
   const parsed = path.parse(outDirAbs);
   const root = parsed.root;
@@ -466,7 +469,7 @@ export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyW
     let publicKeyFingerprintSha256: string;
     let keyMode: SigningKeyMode;
 
-    if (options.keyPath) {
+    if (options.keyPath !== null) {
       const loaded = await loadPrivateKey(options.keyPath);
       privateKey = loaded.privateKey;
       publicKeyPem = loaded.publicKeyPem;

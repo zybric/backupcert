@@ -19,6 +19,7 @@ import {
   INVENTORY_WITH_XPATH_SQL,
   MAX_EXTENSIONS_INVENTORY,
   parseRestoredExtensionsJson,
+  parseRestoredInventoryJson,
   quotePgIdentifier,
   remainingTimeoutMs,
   sanitizeStderr,
@@ -3282,6 +3283,7 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
           },
         });
         await finishPromise;
+        expect(streamer.isCompleted()).toBe(true);
         const actualDigest = await streamer.finalize();
         expect(streamErr).toBeNull();
         expect(actualDigest).toEqual(expectedDigest);
@@ -3292,5 +3294,177 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('tracks streamHandleWithSha256.isCompleted() accurately across clean EOF, early abort, truncated gzip, and corrupt-tail gzip (BC-R6-02)', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-r6-02-stream-'));
+    try {
+      const payload = Buffer.from(
+        `CREATE TABLE t(id int); INSERT INTO t VALUES (1);\n${'-- comment line\n'.repeat(20000)}`,
+        'utf8',
+      );
+      const validGz = zlib.gzipSync(payload);
+      const truncGz = validGz.subarray(0, validGz.length - 100);
+      const corruptTailGz = Buffer.concat([validGz, Buffer.from('CORRUPT_TAIL'.repeat(100))]);
+
+      const plainPath = path.join(tmpDir, 'valid.sql');
+      const validGzPath = path.join(tmpDir, 'valid.sql.gz');
+      const truncGzPath = path.join(tmpDir, 'trunc.sql.gz');
+      const corruptGzPath = path.join(tmpDir, 'corrupt.sql.gz');
+      await Promise.all([
+        fsp.writeFile(plainPath, payload),
+        fsp.writeFile(validGzPath, validGz),
+        fsp.writeFile(truncGzPath, truncGz),
+        fsp.writeFile(corruptGzPath, corruptTailGz),
+      ]);
+
+      // 1. Clean plain stream -> isCompleted() === true
+      const plainFh = await fsp.open(plainPath, 'r');
+      try {
+        const sink = new Writable({ write(_c, _e, cb) { cb(); } });
+        const done = new Promise<void>((resolve) => sink.on('finish', resolve));
+        const streamer = await streamHandleWithSha256(plainFh, sink);
+        await done;
+        expect(streamer.isCompleted()).toBe(true);
+        await streamer.finalize();
+
+        // Early abort -> isCompleted() === false
+        const slowSink = new Writable({ write(_c, _e, _cb) { /* never drains */ } });
+        const aborted = await streamHandleWithSha256(plainFh, slowSink);
+        aborted.abort();
+        expect(aborted.isCompleted()).toBe(false);
+        await aborted.finalize();
+      } finally {
+        await plainFh.close();
+      }
+
+      // 2. Clean gzip stream -> isCompleted() === true
+      const validGzFh = await fsp.open(validGzPath, 'r');
+      try {
+        const sink = new Writable({ write(_c, _e, cb) { cb(); } });
+        const done = new Promise<void>((resolve) => sink.on('finish', resolve));
+        const streamer = await streamHandleWithSha256(validGzFh, sink, { gzipped: true });
+        await done;
+        expect(streamer.isCompleted()).toBe(true);
+        await streamer.finalize();
+      } finally {
+        await validGzFh.close();
+      }
+
+      // 3. Truncated & corrupt-tail gzip streams -> onError fires and isCompleted() === false
+      for (const badPath of [truncGzPath, corruptGzPath]) {
+        const badFh = await fsp.open(badPath, 'r');
+        try {
+          const sink = new Writable({ write(_c, _e, cb) { cb(); } });
+          let capturedErr: Error | null = null;
+          let streamerRef: Awaited<ReturnType<typeof streamHandleWithSha256>> | null = null;
+          await new Promise<void>((resolve) => {
+            void streamHandleWithSha256(badFh, sink, {
+              gzipped: true,
+              onError: (err) => {
+                capturedErr = err;
+                resolve();
+              },
+            }).then((s) => {
+              streamerRef = s;
+            });
+          });
+          expect(capturedErr, badPath).not.toBeNull();
+          expect(streamerRef!.isCompleted(), badPath).toBe(false);
+          await streamerRef!.finalize();
+        } finally {
+          await badFh.close();
+        }
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('sanitizes ANSI/BiDi/control chars and validates structure & non-negative safe integers in parseRestoredInventoryJson (BC-R6-03 & P2)', () => {
+    const validRaw = JSON.stringify([
+      {
+        schema_name: 'public\x1b[31m\u202e\x00',
+        table_name: 'users\x1b]0;title\x07\u2066\x85',
+        column_count: 4,
+        row_count: 100,
+      },
+      {
+        schema_name: 'billing',
+        table_name: 'invoices',
+        column_count: 0,
+        row_count: 0,
+      },
+    ]);
+    expect(parseRestoredInventoryJson(validRaw)).toEqual([
+      { schema: 'public', table: 'users', columnCount: 4, rowCount: 100 },
+      { schema: 'billing', table: 'invoices', columnCount: 0, rowCount: 0 },
+    ]);
+    expect(parseRestoredInventoryJson('')).toEqual([]);
+    expect(parseRestoredInventoryJson('[]')).toEqual([]);
+
+    // Rejects malformed structures, null/negative/float/unsafe integer counts
+    const invalidInputs = [
+      '{}',
+      '[null]',
+      '["not-an-object"]',
+      '[{"schema_name":123,"table_name":"t","column_count":1,"row_count":1}]',
+      '[{"schema_name":"public","table_name":"t","column_count":null,"row_count":1}]',
+      '[{"schema_name":"public","table_name":"t","column_count":1,"row_count":null}]',
+      '[{"schema_name":"public","table_name":"t","column_count":-1,"row_count":0}]',
+      '[{"schema_name":"public","table_name":"t","column_count":1,"row_count":-5}]',
+      '[{"schema_name":"public","table_name":"t","column_count":1.5,"row_count":0}]',
+      `[{"schema_name":"public","table_name":"t","column_count":1,"row_count":${Number.MAX_SAFE_INTEGER + 100}}]`,
+    ];
+    for (const bad of invalidInputs) {
+      expect(() => parseRestoredInventoryJson(bad), bad).toThrow();
+    }
+  });
+
+  it('sorts parseRestoredExtensionsJson deterministically without input-order sensitivity when exceeding MAX_EXTENSIONS_INVENTORY (P2)', () => {
+    const forward = Array.from({ length: MAX_EXTENSIONS_INVENTORY + 60 }, (_, i) => ({
+      ext_name: `ext_${String(i).padStart(4, '0')}`,
+      ext_version: '1.0',
+      ext_schema: 'public',
+    }));
+    const reversed = [...forward].reverse();
+
+    const resForward = parseRestoredExtensionsJson(JSON.stringify(forward));
+    const resReversed = parseRestoredExtensionsJson(JSON.stringify(reversed));
+
+    expect(resForward).toHaveLength(MAX_EXTENSIONS_INVENTORY);
+    expect(resReversed).toEqual(resForward);
+    expect(resReversed[0]?.name).toBe('ext_0000');
+    expect(resReversed[MAX_EXTENSIONS_INVENTORY - 1]?.name).toBe(
+      `ext_${String(MAX_EXTENSIONS_INVENTORY - 1).padStart(4, '0')}`,
+    );
+  });
+
+  it('strips Unicode BiDi controls, guards UTF-16 surrogate boundaries on tail truncation, and redacts PostgreSQL varbit.c errors in sanitizeStderr (P2)', () => {
+    // 1. BiDi stripping in sanitizeStderr
+    const bidiErr = 'ERROR:  relation "users\u202e\u2066\u061c\u200f" does not exist';
+    const cleanedBidi = sanitizeStderr(bidiErr, []);
+    expect(cleanedBidi).not.toMatch(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/);
+    expect(cleanedBidi).toBe('ERROR:  relation "users" does not exist');
+
+    // 2. Surrogate pair boundary guard on tail truncation at 2000 chars
+    // Place an emoji (2 UTF-16 code units: high surrogate + low surrogate) straddling the 2000-char boundary
+    const emoji = '\u{1F600}';
+    const longErr = `${'a'.repeat(500)}${emoji}${'b'.repeat(1999)}`;
+    const truncated = sanitizeStderr(longErr, []);
+    expect(truncated.startsWith('...')).toBe(true);
+    const firstAfterEllipsis = truncated.charCodeAt(3);
+    expect(firstAfterEllipsis < 0xdc00 || firstAfterEllipsis > 0xdfff).toBe(true);
+    expect(truncated).toBe(`...${'b'.repeat(1999)}`);
+
+    // 3. PostgreSQL varbit.c digit errors redact quoted value literals
+    const binErr = 'psql:<stdin>:4: ERROR:  "9" is not a valid binary digit';
+    const hexErr = 'psql:<stdin>:5: ERROR:  "Z" is not a valid hexadecimal digit';
+    expect(sanitizeStderr(binErr, [])).toBe(
+      'psql:<stdin>:4: ERROR:  "[REDACTED]" is not a valid binary digit',
+    );
+    expect(sanitizeStderr(hexErr, [])).toBe(
+      'psql:<stdin>:5: ERROR:  "[REDACTED]" is not a valid hexadecimal digit',
+    );
   });
 });

@@ -85,6 +85,9 @@ function consumeValue(
   if (next === undefined || next.startsWith('--')) {
     throw new CliUsageError(`Flag ${flag} requires a value`);
   }
+  if (next.length === 0) {
+    throw new CliUsageError(`Flag ${flag} requires a non-empty value`);
+  }
   return { value: next, nextIndex: index + 1 };
 }
 
