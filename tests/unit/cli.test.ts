@@ -1207,4 +1207,13 @@ describe('CLI commands: keygen and verify-sig', () => {
       process.env.PATH = prevPath;
     }
   });
+
+  it('prints support@backupcert.com in CLI root help output', async () => {
+    const cap = createMemoryIo();
+    expect(await runCli(['--help'], cap.io)).toBe(0);
+    expect(cap.stdout).toContain(
+      'Zero-egress local execution by Zybric (https://backupcert.com | support@backupcert.com).',
+    );
+    expect(cap.stderr).toBe('');
+  });
 });

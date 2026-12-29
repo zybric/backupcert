@@ -493,7 +493,7 @@ export function formatHelpText(topic: 'root' | 'keygen' | 'verify' | 'verify-sig
         '  -h, --help       Show help for a command',
         '  -v, --version    Show CLI version',
         '',
-        'Zero-egress local execution by Zybric (https://backupcert.com | support@zybric.com).',
+        'Zero-egress local execution by Zybric (https://backupcert.com | support@backupcert.com).',
       ].join('\n');
   }
 }
