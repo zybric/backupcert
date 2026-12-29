@@ -188,7 +188,7 @@ const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
   /^wrong\s{1,4}position\s{1,4}info\s{1,4}in\s{1,4}tsvector:\s{0,8}"/i,
   /^path\s{1,4}element\s{1,4}at\s{1,4}position\s{1,4}\d{1,12}\s{1,4}is\s{1,4}not\s{1,4}an\s{1,4}integer:\s{0,8}"/i,
   /^JSON\s{1,4}object\s{1,4}does\s{1,4}not\s{1,4}contain\s{1,4}key\s{1,4}"/i,
-  /^datetime\s{1,4}format\s{1,4}is\s{1,4}not\s{1,4}recognized:\s{0,8}"/i,
+  /^(?:datetime|date|time(?:_tz)?|timestamp(?:_tz)?)\s{1,4}format\s{1,4}is\s{1,4}not\s{1,4}recognized:\s{0,8}"/i,
   /^invalid\s{1,4}datetime\s{1,4}format\s{1,4}separator:\s{0,8}"/i,
   /^specifying\s{1,4}both\s{1,4}host\s{1,4}name\s{1,4}and\s{1,4}CIDR\s{1,4}mask\s{1,4}is\s{1,4}invalid:\s{0,8}"/i,
   /^invalid\s{1,4}octet\s{1,4}value\s{1,4}in\s{1,4}"macaddr8?"\s{1,4}value:\s{0,8}"/i,
@@ -3387,14 +3387,26 @@ export function buildReadOnlyPsqlArgs(params: {
   sql: string;
   statementTimeoutMs: number;
   searchPath?: string;
+  disableEventTriggers?: boolean;
 }): string[] {
+  if (params.disableEventTriggers && params.user !== PG_USER) {
+    throw new Error('disableEventTriggers is only permitted for superuser inspection queries');
+  }
   const effectiveStmtTimeout = Math.min(
     MAX_SET_TIMEOUT_MS,
     Math.max(1000, Math.round(params.statementTimeoutMs)),
   );
-  const pgOptions = params.searchPath
-    ? `-c default_transaction_read_only=on -c statement_timeout=${effectiveStmtTimeout} -c search_path=${params.searchPath}`
-    : `-c default_transaction_read_only=on -c statement_timeout=${effectiveStmtTimeout}`;
+  const pgOptionParts = [
+    '-c default_transaction_read_only=on',
+    `-c statement_timeout=${effectiveStmtTimeout}`,
+  ];
+  if (params.searchPath) {
+    pgOptionParts.push(`-c search_path=${params.searchPath}`);
+  }
+  if (params.disableEventTriggers) {
+    pgOptionParts.push('-c event_triggers=off');
+  }
+  const pgOptions = pgOptionParts.join(' ');
   const trimmedSql = params.sql.trim();
   validateReadOnlyAssertionSql(trimmedSql);
   const queryCommand = `BEGIN TRANSACTION READ ONLY;\n${trimmedSql}`;
@@ -3453,6 +3465,7 @@ async function runReadOnlyPsql(
     sql,
     statementTimeoutMs,
     searchPath: options?.searchPath,
+    disableEventTriggers: !useRo,
   });
 
   return runProcess('docker', args, {
@@ -3503,7 +3516,7 @@ $bc_evt$;
       '-e',
       'PGPASSWORD',
       '-e',
-      'PGOPTIONS=-c search_path=pg_catalog -c default_transaction_read_only=off',
+      'PGOPTIONS=-c search_path=pg_catalog -c default_transaction_read_only=off -c event_triggers=off',
       container.containerId,
       'psql',
       '-h',
@@ -3546,7 +3559,11 @@ DO $bc_ro$
 DECLARE
   s RECORD;
   p RECORD;
+  g RECORD;
+  had_usage BOOLEAN;
 BEGIN
+  SET LOCAL search_path = pg_catalog;
+
   EXECUTE pg_catalog.format(
     'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
     '${roUser}',
@@ -3591,16 +3608,18 @@ BEGIN
 
   -- Revoke EXECUTE from PUBLIC on pg_catalog large-object write/IO functions,
   -- pg_catalog.set_config (blocks statement_timeout/GUC bypass), all SECURITY DEFINER
-  -- routines, and all functions/procedures in user schemas.
+  -- routines, and all functions/procedures/window functions/aggregates in user schemas.
+  -- Also revoke any surviving third-party WITH GRANT OPTION grants to PUBLIC by acting
+  -- as each distinct grantor recorded in pg_proc.proacl.
   FOR p IN
     SELECT
+      pr.oid AS proc_oid,
+      n.oid AS nsp_oid,
       n.nspname,
-      pr.proname,
-      pr.prokind,
-      pg_catalog.pg_get_function_identity_arguments(pr.oid) AS args
+      pr.oid::pg_catalog.regprocedure::text AS sig
     FROM pg_catalog.pg_proc pr
     JOIN pg_catalog.pg_namespace n ON n.oid = pr.pronamespace
-    WHERE pr.prokind IN ('f', 'p', 'w')
+    WHERE pr.prokind IN ('f', 'p', 'w', 'a')
       AND (
         (
           n.nspname = 'pg_catalog'
@@ -3627,11 +3646,36 @@ BEGIN
         )
       )
   LOOP
-    IF p.prokind = 'p' THEN
-      EXECUTE pg_catalog.format('REVOKE EXECUTE ON PROCEDURE %I.%I(%s) FROM PUBLIC', p.nspname, p.proname, p.args);
-    ELSE
-      EXECUTE pg_catalog.format('REVOKE EXECUTE ON FUNCTION %I.%I(%s) FROM PUBLIC', p.nspname, p.proname, p.args);
-    END IF;
+    EXECUTE 'REVOKE EXECUTE ON ROUTINE ' || p.sig || ' FROM PUBLIC';
+
+    FOR g IN
+      SELECT DISTINCT r.oid AS role_oid, r.rolname
+      FROM pg_catalog.pg_proc pr2
+      CROSS JOIN LATERAL pg_catalog.aclexplode(pr2.proacl) a
+      JOIN pg_catalog.pg_roles r ON r.oid = a.grantor
+      WHERE pr2.oid = p.proc_oid
+        AND a.grantee = 0
+        AND a.privilege_type = 'EXECUTE'
+    LOOP
+      had_usage := pg_catalog.has_schema_privilege(g.role_oid, p.nsp_oid, 'USAGE');
+      IF NOT had_usage THEN
+        EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', p.nspname, g.rolname);
+      END IF;
+      BEGIN
+        EXECUTE pg_catalog.format('SET LOCAL ROLE %I', g.rolname);
+        EXECUTE 'REVOKE EXECUTE ON ROUTINE ' || p.sig || ' FROM PUBLIC';
+        EXECUTE 'RESET ROLE';
+      EXCEPTION WHEN OTHERS THEN
+        EXECUTE 'RESET ROLE';
+        IF NOT had_usage THEN
+          EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', p.nspname, g.rolname);
+        END IF;
+        RAISE;
+      END;
+      IF NOT had_usage THEN
+        EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', p.nspname, g.rolname);
+      END IF;
+    END LOOP;
   END LOOP;
 END
 $bc_ro$;
@@ -3646,7 +3690,7 @@ $bc_ro$;
       '-e',
       'PGPASSWORD',
       '-e',
-      'PGOPTIONS=-c search_path=pg_catalog -c default_transaction_read_only=off',
+      'PGOPTIONS=-c search_path=pg_catalog -c default_transaction_read_only=off -c event_triggers=off',
       container.containerId,
       'psql',
       '-h',

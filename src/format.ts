@@ -236,6 +236,7 @@ export function createTarFrameValidatorTransform(options?: {
   let pendingPaxLocal = false;
   let pendingPaxLocalSize: number | null = null;
   let paxGlobalSize: number | null = null;
+  let pendingGnuMeta = false;
 
   const finalizePaxPayload = (): void => {
     if (currentPaxKind === 'none') {
@@ -259,6 +260,11 @@ export function createTarFrameValidatorTransform(options?: {
       if (pendingPaxLocal) {
         throw new TarValidationError(
           'Truncated tar archive: dangling PAX extended header before EOF marker',
+        );
+      }
+      if (pendingGnuMeta) {
+        throw new TarValidationError(
+          'Truncated tar archive: dangling GNU longname/longlink metadata header before EOF marker',
         );
       }
       zeroBlockCount++;
@@ -287,6 +293,11 @@ export function createTarFrameValidatorTransform(options?: {
           'Invalid tar archive: PAX global header cannot immediately follow a PAX extended header',
         );
       }
+      if (typeflag === 0x67 && pendingGnuMeta) {
+        throw new TarValidationError(
+          'Invalid tar archive: PAX global header cannot immediately follow a GNU metadata header',
+        );
+      }
       if (headerSize > MAX_TAR_PAX_HEADER_BYTES) {
         throw new TarValidationError(
           `Invalid tar archive: PAX extended header exceeds safety limit of ${MAX_TAR_PAX_HEADER_BYTES} bytes`,
@@ -307,6 +318,18 @@ export function createTarFrameValidatorTransform(options?: {
       return;
     }
 
+    // GNU longname ('L' = 0x4c) / longlink ('K' = 0x4b) are metadata headers for the next
+    // real archive member. They use their own headerSize and must NOT consume a pending
+    // PAX 'x' size override intended for the target member.
+    if (typeflag === 0x4c || typeflag === 0x4b) {
+      pendingGnuMeta = true;
+      remainingPayloadBytes = headerSize;
+      const rem = headerSize % TAR_BLOCK_SIZE;
+      remainingPaddingBytes = rem === 0 ? 0 : TAR_BLOCK_SIZE - rem;
+      state = remainingPayloadBytes > 0 ? 'payload' : 'header';
+      return;
+    }
+
     let effectiveSize: number;
     if (pendingPaxLocal) {
       effectiveSize = pendingPaxLocalSize !== null ? pendingPaxLocalSize : headerSize;
@@ -318,10 +341,8 @@ export function createTarFrameValidatorTransform(options?: {
       effectiveSize = headerSize;
     }
 
-    // GNU longname ('L' = 0x4c) / longlink ('K' = 0x4b) are metadata headers, not standalone members.
-    if (typeflag !== 0x4c && typeflag !== 0x4b) {
-      memberCount++;
-    }
+    pendingGnuMeta = false;
+    memberCount++;
 
     remainingPayloadBytes = effectiveSize;
     const rem = effectiveSize % TAR_BLOCK_SIZE;
@@ -406,6 +427,14 @@ export function createTarFrameValidatorTransform(options?: {
         callback(
           new TarValidationError(
             'Truncated tar archive: dangling PAX extended header with no following member',
+          ),
+        );
+        return;
+      }
+      if (pendingGnuMeta) {
+        callback(
+          new TarValidationError(
+            'Truncated tar archive: dangling GNU longname/longlink metadata header with no following member',
           ),
         );
         return;

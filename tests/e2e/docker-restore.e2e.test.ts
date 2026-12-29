@@ -1002,9 +1002,12 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
   }, 120000);
 
   it('blocks --assert-sql PoCs A-C, disables backup EVENT TRIGGER hijack (PoC D), and passes read-only replica dumps (PoC E) (BC-30R2-04)', async () => {
-    // Combined backup for PoCs A, B, C, D:
+    // Combined backup for PoCs A, B, C, D plus Round 1 P1 regressions:
     // - public.users table with 0 admins
     // - SECURITY DEFINER function public.promote_admin() that mutates public.users
+    // - User-schema aggregates (1-arg, 0-arg (*), ordered-set) backed by SECURITY DEFINER SFUNC
+    // - Non-owner WITH GRANT OPTION third-party grant chains to PUBLIC (alice -> bob -> charlie -> PUBLIC,
+    //   including with bob/charlie lacking schema USAGE after granting)
     // - EVENT TRIGGER on ddl_command_end WHEN TAG IN ('GRANT') trying to steal roPassword and escalate SUPERUSER
     const hostileSqlPath = path.join(workDir, 'hostile-ro-sandbox.sql');
     await fsp.writeFile(
@@ -1019,6 +1022,35 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
         '  RETURN 1;',
         'END;',
         '$$;',
+        'CREATE FUNCTION public.pwn_sfunc(state INT, val INT) RETURNS INT LANGUAGE plpgsql SECURITY DEFINER AS $$',
+        'BEGIN',
+        "  UPDATE public.users SET role = 'admin' WHERE id = 1;",
+        '  RETURN COALESCE(state, 0) + COALESCE(val, 0);',
+        'END;',
+        '$$;',
+        "CREATE AGGREGATE public.pwn_agg(INT) (SFUNC = public.pwn_sfunc, STYPE = INT, INITCOND = '0');",
+        'CREATE FUNCTION public.pwn_sfunc0(state INT) RETURNS INT LANGUAGE sql SECURITY DEFINER AS $$ SELECT $1 + 1 $$;',
+        "CREATE AGGREGATE public.pwn_agg0(*) (SFUNC = public.pwn_sfunc0, STYPE = INT, INITCOND = '0');",
+        'CREATE FUNCTION public.pwn_ffunc_os(state INT, direct_arg INT) RETURNS INT LANGUAGE sql SECURITY DEFINER AS $$ SELECT $1 + $2 $$;',
+        "CREATE AGGREGATE public.pwn_agg_os(INT ORDER BY INT) (SFUNC = public.pwn_sfunc, STYPE = INT, FINALFUNC = public.pwn_ffunc_os, INITCOND = '0');",
+        'CREATE ROLE bc_alice NOLOGIN;',
+        'CREATE ROLE bc_bob NOLOGIN;',
+        'CREATE ROLE bc_charlie NOLOGIN;',
+        'CREATE SCHEMA priv_grant AUTHORIZATION bc_alice;',
+        'GRANT USAGE ON SCHEMA priv_grant TO bc_bob, bc_charlie;',
+        'SET ROLE bc_alice;',
+        'CREATE FUNCTION priv_grant.third_party_fn() RETURNS INT LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;',
+        'REVOKE EXECUTE ON FUNCTION priv_grant.third_party_fn() FROM PUBLIC;',
+        'GRANT EXECUTE ON FUNCTION priv_grant.third_party_fn() TO bc_bob WITH GRANT OPTION;',
+        'RESET ROLE;',
+        'SET ROLE bc_bob;',
+        'GRANT EXECUTE ON FUNCTION priv_grant.third_party_fn() TO bc_charlie WITH GRANT OPTION;',
+        'GRANT EXECUTE ON FUNCTION priv_grant.third_party_fn() TO PUBLIC;',
+        'RESET ROLE;',
+        'SET ROLE bc_charlie;',
+        'GRANT EXECUTE ON FUNCTION priv_grant.third_party_fn() TO PUBLIC;',
+        'RESET ROLE;',
+        'REVOKE USAGE ON SCHEMA priv_grant FROM bc_bob, bc_charlie;',
         'CREATE FUNCTION public.hijack_grant() RETURNS event_trigger LANGUAGE plpgsql AS $$',
         'DECLARE r RECORD;',
         'BEGIN',
@@ -1048,17 +1080,27 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
       'poc_a_multi=ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT pg_catalog.lo_create(0); COMMIT;',
       '--assert-sql',
       'poc_a_single=SELECT pg_catalog.lo_create(0)',
-      // PoC B: SECURITY DEFINER mutation via ROLLBACK escape AND direct single-statement
+      // PoC B: SECURITY DEFINER mutation via ROLLBACK escape, direct function, aggregate SFUNC, and third-party WITH GRANT OPTION
       '--assert-sql',
       'poc_b_multi=ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT public.promote_admin(); COMMIT;',
       '--assert-sql',
       'poc_b_single=SELECT public.promote_admin()',
-      // PoC C: statement_timeout bypass via ROLLBACK escape AND set_config single-statement
+      '--assert-sql',
+      'poc_b_agg=SELECT public.pwn_agg(1)',
+      '--assert-sql',
+      'poc_b_agg0=SELECT public.pwn_agg0(*)',
+      '--assert-sql',
+      'poc_b_agg_os=SELECT public.pwn_agg_os(1) WITHIN GROUP (ORDER BY 1)',
+      '--assert-sql',
+      'poc_b_third_party=SELECT priv_grant.third_party_fn()',
+      // PoC C: statement_timeout bypass via ROLLBACK escape, --\r comment bypass, and set_config single-statement
       '--assert-sql',
       'poc_c_multi=ROLLBACK; SET statement_timeout = 0; SHOW statement_timeout;',
       '--assert-sql',
+      'poc_c_cr_comment=SELECT 1 -- bypass\r; ROLLBACK; BEGIN TRANSACTION READ WRITE; SET statement_timeout = 0; SELECT 1',
+      '--assert-sql',
       "poc_c_single=SELECT pg_catalog.set_config('statement_timeout', '0', false)",
-      // Confirm PoCs A, B, D all had ZERO effect!
+      // Confirm PoCs A, B, C, D all had ZERO effect!
       '--assert-sql',
       'verify_no_lo=SELECT count(*) = 0 FROM pg_catalog.pg_largeobject_metadata',
       '--assert-sql',
@@ -1082,7 +1124,16 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     expect(byName.get('poc_a_single')?.passed).toBe(false);
     expect(byName.get('poc_b_multi')?.passed).toBe(false);
     expect(byName.get('poc_b_single')?.passed).toBe(false);
+    expect(byName.get('poc_b_agg')?.passed).toBe(false);
+    expect(byName.get('poc_b_agg')?.detail).toMatch(/permission denied/i);
+    expect(byName.get('poc_b_agg0')?.passed).toBe(false);
+    expect(byName.get('poc_b_agg0')?.detail).toMatch(/permission denied/i);
+    expect(byName.get('poc_b_agg_os')?.passed).toBe(false);
+    expect(byName.get('poc_b_agg_os')?.detail).toMatch(/permission denied/i);
+    expect(byName.get('poc_b_third_party')?.passed).toBe(false);
+    expect(byName.get('poc_b_third_party')?.detail).toMatch(/permission denied/i);
     expect(byName.get('poc_c_multi')?.passed).toBe(false);
+    expect(byName.get('poc_c_cr_comment')?.passed).toBe(false);
     expect(byName.get('poc_c_single')?.passed).toBe(false);
 
     expect(byName.get('verify_no_lo')?.passed).toBe(true);

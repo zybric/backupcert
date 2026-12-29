@@ -227,10 +227,10 @@ export function validateReadOnlyAssertionSql(sql: string): void {
 
     const ch = sql[i];
 
-    // Single-line SQL comment: -- ... \n
+    // Single-line SQL comment: -- ... (terminated by \n or \r, matching PostgreSQL scan.l)
     if (ch === '-' && sql[i + 1] === '-') {
       i += 2;
-      while (i < len && sql[i] !== '\n') {
+      while (i < len && sql[i] !== '\n' && sql[i] !== '\r') {
         i++;
       }
       continue;

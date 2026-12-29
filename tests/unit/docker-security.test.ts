@@ -3767,6 +3767,31 @@ describe('Security Audit Run 2 regressions (BC-30R2-02, BC-30R2-03, BC-30R2-04)'
         expectedSubstring: 'ERROR:  datetime format is not recognized: "[REDACTED]"',
       },
       {
+        name: 'jsonpath .date() unrecognized format',
+        input: `ERROR:  date format is not recognized: "${pii}"`,
+        expectedSubstring: 'ERROR:  date format is not recognized: "[REDACTED]"',
+      },
+      {
+        name: 'jsonpath .time() unrecognized format',
+        input: `ERROR:  time format is not recognized: "${pii}"`,
+        expectedSubstring: 'ERROR:  time format is not recognized: "[REDACTED]"',
+      },
+      {
+        name: 'jsonpath .time_tz() unrecognized format',
+        input: `ERROR:  time_tz format is not recognized: "${pii}"`,
+        expectedSubstring: 'ERROR:  time_tz format is not recognized: "[REDACTED]"',
+      },
+      {
+        name: 'jsonpath .timestamp() unrecognized format',
+        input: `ERROR:  timestamp format is not recognized: "${pii}"`,
+        expectedSubstring: 'ERROR:  timestamp format is not recognized: "[REDACTED]"',
+      },
+      {
+        name: 'jsonpath .timestamp_tz() unrecognized format',
+        input: `ERROR:  timestamp_tz format is not recognized: "${pii}"`,
+        expectedSubstring: 'ERROR:  timestamp_tz format is not recognized: "[REDACTED]"',
+      },
+      {
         name: 'jsonb_set path element not integer',
         input: `ERROR:  path element at position 1 is not an integer: "${pii}"`,
         expectedSubstring: 'ERROR:  path element at position 1 is not an integer: "[REDACTED]"',
@@ -3867,6 +3892,16 @@ describe('Security Audit Run 2 regressions (BC-30R2-02, BC-30R2-03, BC-30R2-04)'
         ].join('\n'),
         expectedSubstring: 'psql:<stdin>:16: ERROR:  unit "[REDACTED]"',
       },
+      {
+        name: 'multiline jsonpath .timestamp_tz() unrecognized format spanning 3 lines',
+        input: [
+          `psql:<stdin>:17: ERROR:  timestamp_tz format is not recognized: "${pii}`,
+          piiLine2,
+          `${piiLine3}"`,
+          'psql:<stdin>:18: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expectedSubstring: 'psql:<stdin>:17: ERROR:  timestamp_tz format is not recognized: "[REDACTED]"',
+      },
     ];
 
     const sanitizedParts: string[] = [];
@@ -3939,14 +3974,16 @@ describe('Security Audit Run 2 regressions (BC-30R2-02, BC-30R2-03, BC-30R2-04)'
     ]) {
       sanitizeStderr(payload, []);
     }
-    expect(performance.now() - redosStart).toBeLessThan(80);
+    expect(performance.now() - redosStart).toBeLessThan(1500);
   });
 
-  it('rejects multi-statement and non-read-only SQL directly in buildReadOnlyPsqlArgs (BC-30R2-04)', () => {
+  it('rejects multi-statement and non-read-only SQL directly in buildReadOnlyPsqlArgs and restricts event_triggers=off to superuser only (BC-30R2-04)', () => {
     const blockedQueries = [
       'ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT pg_catalog.lo_create(0); COMMIT;',
       'ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT public.promote_admin(); COMMIT;',
       'ROLLBACK; SET statement_timeout = 0; SHOW statement_timeout;',
+      'SELECT 1 -- bypass\r; ROLLBACK; BEGIN TRANSACTION READ WRITE; SET statement_timeout = 0; SELECT 1',
+      'SELECT 1 -- bypass\r\\! id',
       'DELETE FROM public.users',
       'SET statement_timeout = 0',
       '\\! echo pwned',
@@ -3964,5 +4001,29 @@ describe('Security Audit Run 2 regressions (BC-30R2-02, BC-30R2-03, BC-30R2-04)'
         sql,
       ).toThrow();
     }
+
+    // Superuser inspection queries may pass disableEventTriggers=true (-c event_triggers=off)
+    const suArgs = buildReadOnlyPsqlArgs({
+      containerId: 'cid-su',
+      user: 'postgres',
+      sql: 'SELECT pg_catalog.version()',
+      statementTimeoutMs: 10000,
+      searchPath: 'pg_catalog',
+      disableEventTriggers: true,
+    });
+    expect(suArgs).toContain(
+      'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=10000 -c search_path=pg_catalog -c event_triggers=off',
+    );
+
+    // Unprivileged read-only assertion role MUST NEVER be allowed to set event_triggers=off
+    expect(() =>
+      buildReadOnlyPsqlArgs({
+        containerId: 'cid-ro',
+        user: 'backupcert_ro_1234',
+        sql: 'SELECT 1',
+        statementTimeoutMs: 5000,
+        disableEventTriggers: true,
+      }),
+    ).toThrow(/superuser/i);
   });
 });

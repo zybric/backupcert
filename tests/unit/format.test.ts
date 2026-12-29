@@ -694,12 +694,25 @@ describe('createTarFrameValidatorTransform (BC-30R2-01)', () => {
       Buffer.alloc(1024, 0),
     ]);
 
+    // PAX 'x' size override followed by GNU 'L' longname metadata header:
+    // GNU 'L' must use its own header size and preserve the PAX 'x' size override for the real target member
+    const paxPlusGnuPayload = Buffer.alloc(600, 0x44);
+    const paxPlusGnuTar = Buffer.concat([
+      buildTarMember('PaxHeaders/longmember', buildPaxRecord('size', String(paxPlusGnuPayload.length)), 'x'),
+      buildTarMember('././@LongLink', Buffer.from('very/long/gnu/member/name.dat\0', 'utf8'), 'L'),
+      buildTarHeader({ name: 'truncated_name', size: 0 }),
+      paxPlusGnuPayload,
+      Buffer.alloc(512 - (paxPlusGnuPayload.length % 512), 0),
+      Buffer.alloc(1024, 0),
+    ]);
+
     for (const chunkSize of [1, 17, 511, 513, 65536]) {
       expect((await runTarValidator(singleTableTar, chunkSize)).equals(singleTableTar)).toBe(true);
       expect((await runTarValidator(multiTableTar, chunkSize)).equals(multiTableTar)).toBe(true);
       expect((await runTarValidator(gnuBase256Tar, chunkSize)).equals(gnuBase256Tar)).toBe(true);
       expect((await runTarValidator(paxLocalTar, chunkSize)).equals(paxLocalTar)).toBe(true);
       expect((await runTarValidator(paxGlobalTar, chunkSize)).equals(paxGlobalTar)).toBe(true);
+      expect((await runTarValidator(paxPlusGnuTar, chunkSize)).equals(paxPlusGnuTar)).toBe(true);
     }
   });
 
@@ -810,6 +823,24 @@ describe('createTarFrameValidatorTransform (BC-30R2-01)', () => {
           Buffer.alloc(1024, 0),
         ]),
         expectedRe: /dangling PAX extended header/i,
+      },
+      {
+        name: 'dangling GNU L longname metadata header after a valid member before EOF',
+        buf: Buffer.concat([
+          validMember,
+          buildTarMember('././@LongLink', Buffer.from('dangling-long-name.dat\0', 'utf8'), 'L'),
+          Buffer.alloc(1024, 0),
+        ]),
+        expectedRe: /dangling GNU longname\/longlink/i,
+      },
+      {
+        name: 'dangling GNU K longlink metadata header before EOF',
+        buf: Buffer.concat([
+          validMember,
+          buildTarMember('././@LongLink', Buffer.from('dangling-link-target\0', 'utf8'), 'K'),
+          Buffer.alloc(1024, 0),
+        ]),
+        expectedRe: /dangling GNU longname\/longlink/i,
       },
       {
         name: 'oversized PAX extended header (> MAX_TAR_PAX_HEADER_BYTES)',

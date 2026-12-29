@@ -361,6 +361,7 @@ describe('validateReadOnlyAssertionSql (BC-30R2-04)', () => {
       'SELECT 1',
       'SELECT count(*) > 0 FROM public.users;',
       'SELECT count(*) > 0 FROM public.users; -- trailing comment',
+      'SELECT count(*) > 0 FROM public.users -- trailing cr comment\r',
       '/* leading /* nested */ comment */ SELECT 1 /* trailing */;',
       "WITH active AS (SELECT id FROM public.users WHERE role = 'admin') SELECT count(*) FROM active",
       'VALUES (1)',
@@ -390,6 +391,13 @@ describe('validateReadOnlyAssertionSql (BC-30R2-04)', () => {
       'SELECT 1; ROLLBACK;',
       'SELECT 1; SET statement_timeout = 0',
       'SELECT 1;;',
+      // CR-terminated single-line comments (matching PostgreSQL scan.l `--[^\r\n]*`)
+      'SELECT 1 -- bypass\r; ROLLBACK; BEGIN TRANSACTION READ WRITE; SET statement_timeout = 0; SELECT 1',
+      'SELECT 1 -- bypass\r\n; ROLLBACK;',
+      '-- bypass\rROLLBACK',
+      'SELECT 1 -- bypass\r\\! id',
+      'SELECT 1 -- bypass\r\\i /etc/passwd',
+      'SELECT 1\r\\! id',
       // Tricky escape string after numeric dot (`1.` + `e'\''` + `; ROLLBACK;`)
       "SELECT 1.e'\\''; ROLLBACK;",
       "SELECT 0x1e'\\''; ROLLBACK;",
