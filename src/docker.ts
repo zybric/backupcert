@@ -118,7 +118,7 @@ const MAX_DETAIL_SUFFIX_TAIL_CHARS = 384;
 // Linear O(N) regex for matching URI authority segments (e.g. postgres://user:p@ss@host:5432/db).
 // Redaction splits on the LAST `@` within the authority segment so passwords containing unencoded `@`
 // characters are fully redacted without crossing path/query/fragment or whitespace delimiters.
-const URL_AUTHORITY_RE = /([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)([^\s/?"'<>]+)/g;
+const URL_AUTHORITY_RE = /([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)([^\s/?#"'<>]+)/g;
 
 function redactSecretsAndUrlCredentials(input: string, secrets: string[]): string {
   let out = input;

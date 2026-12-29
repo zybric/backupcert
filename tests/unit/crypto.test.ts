@@ -527,7 +527,7 @@ describe('Ed25519 signing and verification', () => {
     expect(inconsistentRtoRes.valid).toBe(false);
     expect(inconsistentRtoRes.errors.some((e) => e.includes('inconsistent'))).toBe(true);
 
-    // 5. Forbidden environment.networkMode !== 'none' (e.g. 'host')
+    // 5. Forbidden environment.networkMode !== 'none' (e.g. 'host', array, null)
     const badNet = makeSampleReport(pair.publicKeyFingerprintSha256);
     (badNet.environment as unknown as { networkMode: string }).networkMode = 'host';
     const badNetRes = verifySignedReport(
@@ -536,6 +536,152 @@ describe('Ed25519 signing and verification', () => {
     );
     expect(badNetRes.valid).toBe(false);
     expect(badNetRes.errors.some((e) => e.includes('networkMode'))).toBe(true);
+
+    // Non-string array networkMode must NOT echo array contents or raw ANSI/C1/BiDi/U+2028
+    const arrayNet = makeSampleReport(pair.publicKeyFingerprintSha256);
+    (arrayNet.environment as unknown as { networkMode: unknown }).networkMode = [
+      '\x1b[31mRED\x9b31m\u202e\u2028SPOOF',
+    ];
+    const arrayNetRes = verifySignedReport(
+      signReport(arrayNet, pair.privateKey, 'provided'),
+      pair.publicKeyPem,
+    );
+    expect(arrayNetRes.valid).toBe(false);
+    expect(arrayNetRes.errors).toContain(
+      'Invalid report.environment.networkMode object (expected "none")',
+    );
+    for (const err of arrayNetRes.errors) {
+      expect(err).not.toContain('SPOOF');
+      expect(err).not.toContain('RED');
+      expect(err).not.toMatch(/[\x1b\x9b\u202e\u2028\u2029]/);
+    }
+
+    const nullNet = makeSampleReport(pair.publicKeyFingerprintSha256);
+    (nullNet.environment as unknown as { networkMode: unknown }).networkMode = null;
+    const nullNetRes = verifySignedReport(
+      signReport(nullNet, pair.privateKey, 'provided'),
+      pair.publicKeyPem,
+    );
+    expect(nullNetRes.valid).toBe(false);
+    expect(nullNetRes.errors).toContain(
+      'Invalid report.environment.networkMode null (expected "none")',
+    );
+
+    // 5b. Contradictory PASS envelope: restore.exitCode !== 0 (non-zero integer or null)
+    const badExitCodeNonZero = makeSampleReport(pair.publicKeyFingerprintSha256);
+    badExitCodeNonZero.restore = {
+      success: true,
+      exitCode: 3,
+      errorSummary: 'ERROR: syntax error',
+    };
+    const badExitNonZeroRes = verifySignedReport(
+      signReport(badExitCodeNonZero, pair.privateKey, 'provided'),
+      pair.publicKeyPem,
+    );
+    expect(badExitNonZeroRes.valid).toBe(false);
+    expect(
+      badExitNonZeroRes.errors.some((e) => e.includes('report.restore.exitCode is not 0')),
+    ).toBe(true);
+
+    const badExitCodeNull = makeSampleReport(pair.publicKeyFingerprintSha256);
+    badExitCodeNull.restore = {
+      success: true,
+      exitCode: null,
+      errorSummary: null,
+    };
+    const badExitNullRes = verifySignedReport(
+      signReport(badExitCodeNull, pair.privateKey, 'provided'),
+      pair.publicKeyPem,
+    );
+    expect(badExitNullRes.valid).toBe(false);
+    expect(
+      badExitNullRes.errors.some((e) => e.includes('report.restore.exitCode is not 0')),
+    ).toBe(true);
+
+    // 5c. Forged inventory summary counts inconsistent with report.inventory.tables
+    const forgedCountsEmpty = makeSampleReport(pair.publicKeyFingerprintSha256);
+    forgedCountsEmpty.inventory = {
+      schemaCount: 0,
+      tableCount: 999,
+      totalRows: 999999,
+      tables: [],
+    };
+    const forgedCountsEmptyRes = verifySignedReport(
+      signReport(forgedCountsEmpty, pair.privateKey, 'provided'),
+      pair.publicKeyPem,
+    );
+    expect(forgedCountsEmptyRes.valid).toBe(false);
+    expect(
+      forgedCountsEmptyRes.errors.some((e) => e.includes('report.inventory.tableCount')),
+    ).toBe(true);
+    expect(
+      forgedCountsEmptyRes.errors.some((e) => e.includes('report.inventory.totalRows')),
+    ).toBe(true);
+
+    const badTotalRows = makeSampleReport(pair.publicKeyFingerprintSha256);
+    badTotalRows.inventory.totalRows = 999;
+    expect(
+      verifySignedReport(signReport(badTotalRows, pair.privateKey, 'provided'), pair.publicKeyPem)
+        .valid,
+    ).toBe(false);
+
+    const badEmptyTableCount = makeSampleReport(pair.publicKeyFingerprintSha256);
+    badEmptyTableCount.inventory.emptyTableCount = 1;
+    expect(
+      verifySignedReport(
+        signReport(badEmptyTableCount, pair.privateKey, 'provided'),
+        pair.publicKeyPem,
+      ).valid,
+    ).toBe(false);
+
+    const zeroSchemaNonEmpty = makeSampleReport(pair.publicKeyFingerprintSha256);
+    zeroSchemaNonEmpty.inventory.schemaCount = 0;
+    expect(
+      verifySignedReport(
+        signReport(zeroSchemaNonEmpty, pair.privateKey, 'provided'),
+        pair.publicKeyPem,
+      ).valid,
+    ).toBe(false);
+
+    const tooManySchemas = makeSampleReport(pair.publicKeyFingerprintSha256);
+    tooManySchemas.inventory.schemaCount = 3;
+    expect(
+      verifySignedReport(signReport(tooManySchemas, pair.privateKey, 'provided'), pair.publicKeyPem)
+        .valid,
+    ).toBe(false);
+
+    const nonZeroSchemaEmptyTables = makeSampleReport(pair.publicKeyFingerprintSha256);
+    nonZeroSchemaEmptyTables.inventory = {
+      schemaCount: 1,
+      tableCount: 0,
+      totalRows: 0,
+      tables: [],
+    };
+    expect(
+      verifySignedReport(
+        signReport(nonZeroSchemaEmptyTables, pair.privateKey, 'provided'),
+        pair.publicKeyPem,
+      ).valid,
+    ).toBe(false);
+
+    // Valid BC-R8-02 report: two distinct raw schemas sanitized to the same display "public"
+    const sanitizedSameDisplaySchemas = makeSampleReport(pair.publicKeyFingerprintSha256);
+    sanitizedSameDisplaySchemas.inventory = {
+      schemaCount: 2,
+      tableCount: 2,
+      emptyTableCount: 0,
+      totalRows: 120,
+      tables: [
+        { schema: 'public', table: 'orders', columnCount: 4, rowCount: 20 },
+        { schema: 'public', table: 'users', columnCount: 3, rowCount: 100 },
+      ],
+    };
+    expect(
+      verifySignedReport(
+        signReport(sanitizedSameDisplaySchemas, pair.privateKey, 'provided'),
+        pair.publicKeyPem,
+      ).valid,
+    ).toBe(true);
 
     // 6. Malformed nested fields (missing tables array, invalid backup sha256, invalid optional extension)
     const badTables = makeSampleReport(pair.publicKeyFingerprintSha256);

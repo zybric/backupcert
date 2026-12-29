@@ -254,7 +254,23 @@ async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<nu
   const result = verifySignedReport(parsed, pinnedPublicKeyPem);
 
   if (options.json) {
-    io.stdout(JSON.stringify(result));
+    io.stdout(
+      JSON.stringify({
+        valid: result.valid,
+        usedPinnedKey: result.usedPinnedKey,
+        warning: result.warning !== null ? stripUnsafeControlAndBidi(result.warning) : null,
+        errors: result.errors.map((err) => stripUnsafeControlAndBidi(err)),
+        payloadSha256:
+          result.payloadSha256 !== null ? stripUnsafeControlAndBidi(result.payloadSha256) : null,
+        publicKeyFingerprintSha256:
+          result.publicKeyFingerprintSha256 !== null
+            ? stripUnsafeControlAndBidi(result.publicKeyFingerprintSha256)
+            : null,
+        keyMode: result.keyMode !== null ? stripUnsafeControlAndBidi(result.keyMode) : null,
+        status: result.status !== null ? stripUnsafeControlAndBidi(result.status) : null,
+        drillId: result.drillId !== null ? stripUnsafeControlAndBidi(result.drillId) : null,
+      }),
+    );
     return result.valid ? 0 : 1;
   }
 

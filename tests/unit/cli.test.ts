@@ -2082,6 +2082,95 @@ describe('CLI commands: keygen and verify-sig', () => {
     const badParsed = JSON.parse(capBad.stdout) as { valid: boolean; errors: string[] };
     expect(badParsed.valid).toBe(false);
     expect(badParsed.errors.length).toBeGreaterThanOrEqual(4);
+
+    // Blocking #1: array networkMode with ANSI/C1/BiDi/U+2028 must exit 1 with sanitized JSON stdout
+    const arrayNetReport = {
+      tool: { name: 'backupcert', version: '0.1.1' },
+      drillId: '11111111-2222-3333-4444-555555555555',
+      timestampUtc: '2026-12-29T00:00:00Z',
+      label: null,
+      status: 'PASS' as const,
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'a.sql',
+        sizeBytes: 10,
+        sha256: 'a'.repeat(64),
+        detectedFormat: 'plain' as const,
+        formatUsed: 'plain' as const,
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: '16.4',
+        networkMode: ['\x1b[31mRED\x9b31m\u202e\u2028SPOOF'] as unknown as 'none',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 1,
+        restoreDurationMs: 1,
+        verificationDurationMs: 1,
+        rtoMs: 3,
+        rtoTargetMs: null,
+        rtoWithinTarget: null,
+      },
+      restore: { success: true, exitCode: 0, errorSummary: null },
+      inventory: { schemaCount: 0, tableCount: 0, totalRows: 0, tables: [] },
+      assertions: [],
+      signing: {
+        keyMode: 'provided' as const,
+        algorithm: 'Ed25519' as const,
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    };
+    const arrayNetPath = path.join(tmpDir, 'array-network-mode.json');
+    await fsp.writeFile(
+      arrayNetPath,
+      JSON.stringify(signReport(arrayNetReport, pair.privateKey, 'provided')),
+      'utf8',
+    );
+    const capArrNet = createMemoryIo();
+    expect(await runCli(['verify-sig', arrayNetPath, '--pubkey', pubPath, '--json'], capArrNet.io)).toBe(1);
+    expect(capArrNet.stdout).not.toMatch(/[\x1b\x9b\u202e\u2028\u2029]/);
+    expect(capArrNet.stdout).not.toContain('SPOOF');
+    expect(capArrNet.stdout).not.toContain('RED');
+    const arrNetParsed = JSON.parse(capArrNet.stdout) as { valid: boolean; errors: string[] };
+    expect(arrNetParsed.valid).toBe(false);
+    expect(arrNetParsed.errors).toContain(
+      'Invalid report.environment.networkMode object (expected "none")',
+    );
+
+    // Blocking #2: PASS + exitCode !== 0 (3 or null) and forged inventory summary counts must exit 1
+    for (const [label, mutate] of [
+      [
+        'pass-exit-3',
+        (r: typeof arrayNetReport) => {
+          r.environment.networkMode = 'none';
+          r.restore = { success: true, exitCode: 3, errorSummary: 'ERROR: syntax error' } as unknown as typeof r.restore;
+        },
+      ],
+      [
+        'pass-exit-null',
+        (r: typeof arrayNetReport) => {
+          r.environment.networkMode = 'none';
+          r.restore = { success: true, exitCode: null, errorSummary: null } as unknown as typeof r.restore;
+        },
+      ],
+      [
+        'forged-inventory',
+        (r: typeof arrayNetReport) => {
+          r.environment.networkMode = 'none';
+          r.inventory = { schemaCount: 0, tableCount: 999, totalRows: 999999, tables: [] };
+        },
+      ],
+    ] as const) {
+      const cloned = structuredClone(arrayNetReport);
+      mutate(cloned);
+      const p = path.join(tmpDir, `${label}.json`);
+      await fsp.writeFile(p, JSON.stringify(signReport(cloned, pair.privateKey, 'provided')), 'utf8');
+      const cap = createMemoryIo();
+      expect(await runCli(['verify-sig', p, '--pubkey', pubPath, '--json'], cap.io), label).toBe(1);
+      expect((JSON.parse(cap.stdout) as { valid: boolean }).valid, label).toBe(false);
+    }
   });
 
   it('reports CLI --version matching package.json version', async () => {

@@ -660,7 +660,9 @@ function validateBackupCertReportSchemaAndInvariants(
       const renderedMode =
         typeof report.environment.networkMode === 'string'
           ? `"${stripUnsafeControlAndBidi(report.environment.networkMode)}"`
-          : String(report.environment.networkMode);
+          : report.environment.networkMode === null
+            ? 'null'
+            : typeof report.environment.networkMode;
       errors.push(`Invalid report.environment.networkMode ${renderedMode} (expected "none")`);
     }
     if (typeof report.environment.containerDestroyed !== 'boolean') {
@@ -737,6 +739,8 @@ function validateBackupCertReportSchemaAndInvariants(
       (typeof report.restore.exitCode !== 'number' || !Number.isSafeInteger(report.restore.exitCode))
     ) {
       errors.push('report.restore.exitCode must be a safe integer or null');
+    } else if (status === 'PASS' && report.restore.exitCode !== 0) {
+      errors.push('Report status is "PASS" but report.restore.exitCode is not 0');
     }
     if (report.restore.errorSummary !== null && typeof report.restore.errorSummary !== 'string') {
       errors.push('report.restore.errorSummary must be a string or null');
@@ -795,24 +799,33 @@ function validateBackupCertReportSchemaAndInvariants(
   if (!isPlainObject(report.inventory)) {
     errors.push('report.inventory is missing or invalid');
   } else {
-    if (!isNonNegativeSafeInt(report.inventory.schemaCount)) {
+    const schemaCountValid = isNonNegativeSafeInt(report.inventory.schemaCount);
+    if (!schemaCountValid) {
       errors.push('report.inventory.schemaCount must be a non-negative safe integer');
     }
-    if (!isNonNegativeSafeInt(report.inventory.tableCount)) {
+    const tableCountValid = isNonNegativeSafeInt(report.inventory.tableCount);
+    if (!tableCountValid) {
       errors.push('report.inventory.tableCount must be a non-negative safe integer');
     }
-    if (
-      report.inventory.emptyTableCount !== undefined &&
-      !isNonNegativeSafeInt(report.inventory.emptyTableCount)
-    ) {
+    const hasEmptyTableCount = report.inventory.emptyTableCount !== undefined;
+    const emptyTableCountValid =
+      !hasEmptyTableCount || isNonNegativeSafeInt(report.inventory.emptyTableCount);
+    if (!emptyTableCountValid) {
       errors.push('report.inventory.emptyTableCount must be a non-negative safe integer when present');
     }
-    if (!isNonNegativeSafeInt(report.inventory.totalRows)) {
+    const totalRowsValid = isNonNegativeSafeInt(report.inventory.totalRows);
+    if (!totalRowsValid) {
       errors.push('report.inventory.totalRows must be a non-negative safe integer');
     }
     if (!Array.isArray(report.inventory.tables)) {
       errors.push('report.inventory.tables must be an array');
     } else {
+      let tablesValid = true;
+      let computedTotalRows = 0;
+      let computedTotalRowsSafe = true;
+      let computedEmptyCount = 0;
+      const uniqueDisplaySchemas = new Set<string>();
+
       for (let i = 0; i < report.inventory.tables.length; i++) {
         const tbl = report.inventory.tables[i];
         if (
@@ -823,7 +836,53 @@ function validateBackupCertReportSchemaAndInvariants(
           !isNonNegativeSafeInt(tbl.rowCount)
         ) {
           errors.push(`report.inventory.tables[${i}] is invalid`);
+          tablesValid = false;
           break;
+        }
+        if (computedTotalRows > Number.MAX_SAFE_INTEGER - tbl.rowCount) {
+          computedTotalRowsSafe = false;
+        } else {
+          computedTotalRows += tbl.rowCount;
+        }
+        if (tbl.rowCount === 0) {
+          computedEmptyCount++;
+        }
+        uniqueDisplaySchemas.add(tbl.schema);
+      }
+
+      if (tablesValid) {
+        const tableLen = report.inventory.tables.length;
+        if (tableCountValid && report.inventory.tableCount !== tableLen) {
+          errors.push('report.inventory.tableCount does not match report.inventory.tables.length');
+        }
+        if (totalRowsValid && (!computedTotalRowsSafe || report.inventory.totalRows !== computedTotalRows)) {
+          errors.push(
+            'report.inventory.totalRows does not match the sum of report.inventory.tables rowCount values',
+          );
+        }
+        if (
+          hasEmptyTableCount &&
+          emptyTableCountValid &&
+          report.inventory.emptyTableCount !== computedEmptyCount
+        ) {
+          errors.push(
+            'report.inventory.emptyTableCount does not match the count of empty tables in report.inventory.tables',
+          );
+        }
+        if (schemaCountValid) {
+          const schemaCount = report.inventory.schemaCount as number;
+          if (tableLen === 0) {
+            if (schemaCount !== 0) {
+              errors.push('report.inventory.schemaCount must be 0 when report.inventory.tables is empty');
+            }
+          } else if (
+            schemaCount < Math.max(1, uniqueDisplaySchemas.size) ||
+            schemaCount > tableLen
+          ) {
+            errors.push(
+              'report.inventory.schemaCount is inconsistent with report.inventory.tables',
+            );
+          }
         }
       }
     }

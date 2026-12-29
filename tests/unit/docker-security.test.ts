@@ -3517,13 +3517,20 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
       sanitizeStderr('ERROR: failed pos\x1b[31mtgres://user:secret@host/db', []),
     ).toBe('ERROR: failed postgres://[REDACTED]@host/db');
 
-    // P2: Redacts passwords containing unencoded `@` up to the last `@` in the authority segment
+    // P2: Redacts passwords containing unencoded `@` up to the last `@` in the authority segment,
+    // without crossing `#` fragment delimiters
     expect(
       sanitizeStderr('ERROR: failed postgres://dbuser:p@ss@w0rd@db.internal:5432/prod?ssl=1', []),
     ).toBe('ERROR: failed postgres://[REDACTED]@db.internal:5432/prod?ssl=1');
     expect(
       sanitizeStderr('ERROR: failed postgres://dbuser:p@ss@w0rd@db.internal:5432/prod', []),
     ).not.toContain('w0rd');
+    expect(
+      sanitizeStderr('ERROR: failed postgres://dbuser:p@ss@db.internal:5432#section', []),
+    ).toBe('ERROR: failed postgres://[REDACTED]@db.internal:5432#section');
+    expect(
+      sanitizeStderr('ERROR: failed postgres://host:5432#user@example.com', []),
+    ).toBe('ERROR: failed postgres://host:5432#user@example.com');
 
     // Linear O(N) performance on adversarial non-matching URI-like input
     const startMs = performance.now();
