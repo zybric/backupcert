@@ -112,12 +112,13 @@ const MAX_BODY_PREFIX_CHARS = 384;
 const MAX_DETAIL_SUFFIX_TAIL_CHARS = 384;
 
 // Linear regexes for stripping OSC (terminated or unterminated), DCS/SOS/PM/APC control strings,
-// 7-bit/8-bit CSI, 2-byte ESC, and non-whitespace C0/C1 control characters before diagnostic
-// parsing (all character classes are pairwise disjoint -> strictly O(N)).
+// 7-bit/8-bit CSI, ECMA-48 nF ESC sequences, 2-byte ESC, and non-whitespace C0/C1 control characters
+// before diagnostic parsing (all character classes are pairwise disjoint -> strictly O(N)).
 const ANSI_OSC_RE = /(?:\x1b\]|\x9d)[^\x07\x1b\x9c\x9d\r\n]*(?:\x07|\x1b\\|\x9c)?/g;
 const ANSI_STR_CTRL_RE =
   /(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x90\x98\x9c\x9e\x9f\r\n]*(?:\x1b\\|\x9c)?/g;
 const ANSI_CSI_RE = /(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g;
+const ANSI_NF_ESC_RE = /\x1b[ -/]+[0-~]/g;
 const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
 const CTRL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
 
@@ -129,6 +130,8 @@ const DETAIL_KEY_SAFE_SUFFIX_RE = new RegExp(
   `\\)\\s{1,8}(already exists\\.|is not present in table ${PG_DETAIL_TABLE_IDENT_RE}\\.|is still referenced from table ${PG_DETAIL_TABLE_IDENT_RE}\\.)$`,
   'i',
 );
+const PG_SAFE_ECHO_DETAIL_TABLE_SUFFIX_RE =
+  /^(?:(?:is not present in|is still referenced from) table )(?:(?:"[a-zA-Z_][a-zA-Z0-9_$-]{0,62}"|[a-zA-Z_][a-zA-Z0-9_$]{0,62})\.)?"[a-zA-Z_][a-zA-Z0-9_$-]{0,62}"\.$/i;
 const DETAIL_KEY_DUPLICATED_SUFFIX_RE = /\)\s{1,8}is duplicated\.$/i;
 const CONTEXT_JSON_DATA_PREFIX_RE = /^JSON data,\s{0,4}line\s{1,4}\d{1,12}:\s{0,8}/;
 
@@ -176,6 +179,7 @@ interface InlineQuotedPattern {
   suffixNeedles: readonly string[];
   validSuffixRe: RegExp;
   detailOnly?: boolean;
+  requireSuffixOrLaterClose?: boolean;
 }
 
 const PG_INLINE_QUOTED_IDENT_RE = '"(?:[^"\\n]|""){1,128}"';
@@ -196,6 +200,12 @@ const PG_INLINE_QUOTED_PATTERNS: readonly InlineQuotedPattern[] = [
     prefixRe: /^value\s{1,4}"/i,
     suffixNeedles: ['" is out of range for type', '" is too long for type'],
     validSuffixRe: PG_INLINE_VALUE_SUFFIX_RE,
+  },
+  {
+    prefixRe: /^"/,
+    suffixNeedles: ['" is out of range for type', '" is too long for type'],
+    validSuffixRe: PG_INLINE_VALUE_SUFFIX_RE,
+    requireSuffixOrLaterClose: true,
   },
   {
     prefixRe: /^time zone\s{1,4}"/i,
@@ -242,7 +252,12 @@ type ParsedPgLine =
   | { kind: 'diagnostic'; prefix: string; tag: string; body: string }
   | { kind: 'other' };
 
-type RedactedBlockKind = 'none' | 'normal' | 'fail-closed-detail' | 'fail-closed-context';
+type RedactedBlockKind =
+  | 'none'
+  | 'normal'
+  | 'strict-detail'
+  | 'fail-closed-detail'
+  | 'fail-closed-context';
 
 interface FailingRowTupleState {
   parenDepth: number;
@@ -643,6 +658,48 @@ function isAsciiLetter(ch: string | undefined): boolean {
   return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
 }
 
+/**
+ * Linear O(pathLength) matcher for `psql:<path>:<lineNumber>:` so long filesystem paths
+ * exceeding MAX_HEADER_SCAN_CHARS cannot bypass `psql:` prefix detection or redaction.
+ * Returns the index immediately after the trailing `:` or -1 if unmatched.
+ */
+function matchStrictPsqlPrefixEnd(line: string): number {
+  if (!line.startsWith('psql:')) {
+    return -1;
+  }
+  const pathEnd = line.indexOf(':', 5);
+  if (pathEnd <= 5) {
+    return -1;
+  }
+  const nlIdx = line.indexOf('\n', 5);
+  if (nlIdx !== -1 && nlIdx < pathEnd) {
+    return -1;
+  }
+  let i = pathEnd + 1;
+  const digitsStart = i;
+  while (i < line.length && i - digitsStart < 16) {
+    const code = line.charCodeAt(i);
+    if (code >= 0x30 && code <= 0x39) {
+      i++;
+    } else {
+      break;
+    }
+  }
+  if (i === digitsStart || line[i] !== ':') {
+    return -1;
+  }
+  return i + 1;
+}
+
+const PG_AFTER_PSQL_PRIMARY_ERROR_RE = /^\s{0,4}(?:ERROR|FATAL|PANIC):\s{2,16}/;
+
+function isStrictPsqlPrimaryErrorLine(line: string, psqlPrefixEnd: number): boolean {
+  if (psqlPrefixEnd === -1) {
+    return false;
+  }
+  return PG_AFTER_PSQL_PRIMARY_ERROR_RE.test(line.slice(psqlPrefixEnd, psqlPrefixEnd + 32));
+}
+
 function parsePgDiagnosticLine(
   originalLine: string,
   redactedBlockKind: RedactedBlockKind,
@@ -663,7 +720,7 @@ function parsePgDiagnosticLine(
   }
 
   let sevRe: RegExp;
-  if (redactedBlockKind === 'fail-closed-detail') {
+  if (redactedBlockKind === 'fail-closed-detail' || redactedBlockKind === 'strict-detail') {
     sevRe = PG_STRICT_POST_DETAIL_SECTION_RE;
   } else if (redactedBlockKind === 'fail-closed-context') {
     sevRe = PG_STRICT_POST_CONTEXT_SECTION_RE;
@@ -684,36 +741,48 @@ function parsePgDiagnosticLine(
     };
   }
 
+  const psqlPrefixEnd = matchStrictPsqlPrefixEnd(originalLine);
   const matchesTool =
     redactedBlockKind === 'fail-closed-detail' || redactedBlockKind === 'fail-closed-context'
       ? PG_SAFE_FAIL_CLOSED_PG_RESTORE_RE.test(head) ||
         PG_STRICT_PSQL_ERROR_RE.test(head) ||
         PG_STRICT_PG_RESTORE_QUERY_ERROR_RE.test(head)
-      : strictExit
-        ? PG_STRICT_PSQL_RE.test(head) || PG_STRICT_PG_RESTORE_RE.test(head)
-        : PG_TOOL_PREFIX_RE.test(head);
+      : redactedBlockKind === 'strict-detail'
+        ? PG_SAFE_FAIL_CLOSED_PG_RESTORE_RE.test(head) ||
+          PG_STRICT_PG_RESTORE_QUERY_ERROR_RE.test(head) ||
+          isStrictPsqlPrimaryErrorLine(originalLine, psqlPrefixEnd)
+        : strictExit
+          ? psqlPrefixEnd !== -1 || PG_STRICT_PG_RESTORE_RE.test(head)
+          : PG_TOOL_PREFIX_RE.test(head);
 
   if (matchesTool) {
     let fallback: { prefixEnd: number; tag: string } | null = null;
-    let i = head.indexOf(':');
+    // For `psql:<path>:<line>:`, start scanning directly after the line-number colon so
+    // arbitrarily long file paths (>512 chars) never truncate nested severity/statement tags.
+    const scanStart = psqlPrefixEnd !== -1 ? psqlPrefixEnd - 1 : 0;
+    const scanWindow = originalLine.slice(scanStart, scanStart + MAX_HEADER_SCAN_CHARS);
+    let i = psqlPrefixEnd !== -1 ? 0 : scanWindow.indexOf(':');
 
-    // Scan across the bounded header prefix (<= 512 chars), skipping colons inside closed
+    // Scan across the bounded header window (<= 512 chars), skipping colons inside closed
     // double-quoted identifiers (e.g. table "a:b:c:d:e:f:g:h") so >8 colons never truncate.
-    while (i !== -1 && i < head.length) {
+    while (i !== -1 && i < scanWindow.length) {
       let afterColon = i + 1;
-      while (afterColon < head.length && (head[afterColon] === ' ' || head[afterColon] === '\t')) {
+      while (
+        afterColon < scanWindow.length &&
+        (scanWindow[afterColon] === ' ' || scanWindow[afterColon] === '\t')
+      ) {
         afterColon++;
       }
 
-      if (isAsciiLetter(head[afterColon])) {
-        const sub = head.slice(afterColon);
+      if (isAsciiLetter(scanWindow[afterColon])) {
+        const sub = scanWindow.slice(afterColon);
 
         const nestedStmt = PG_STMT_TAG_RE.exec(sub);
         if (nestedStmt) {
-          const headerEnd = afterColon + nestedStmt[0].length;
+          const headerEnd = scanStart + afterColon + nestedStmt[0].length;
           return {
             kind: 'stmt',
-            header: head.slice(0, headerEnd),
+            header: originalLine.slice(0, headerEnd),
             remainder: originalLine.slice(headerEnd),
             isCommandWas: nestedStmt[0] === 'Command was:',
           };
@@ -723,7 +792,7 @@ function parsePgDiagnosticLine(
         if (nestedSev) {
           const rawTag = nestedSev[1] ?? '';
           const upperTag = rawTag.toUpperCase();
-          const prefixEnd = afterColon + nestedSev[0].length;
+          const prefixEnd = scanStart + afterColon + nestedSev[0].length;
           // Prefer an inner uppercase PostgreSQL severity tag (e.g. `pg_restore: error: ...: ERROR: ...`)
           if (rawTag === upperTag) {
             return {
@@ -741,10 +810,10 @@ function parsePgDiagnosticLine(
 
       // Advance linearly to next colon outside closed double-quoted identifier spans.
       let nextColon = -1;
-      for (let j = afterColon; j < head.length; j++) {
-        const ch = head[j];
+      for (let j = afterColon; j < scanWindow.length; j++) {
+        const ch = scanWindow[j];
         if (ch === '"') {
-          const quotedEnd = scanPgIdent(head, j, head.length - j);
+          const quotedEnd = scanPgIdent(scanWindow, j, scanWindow.length - j);
           if (quotedEnd !== -1) {
             j = quotedEnd - 1;
             continue;
@@ -767,8 +836,7 @@ function parsePgDiagnosticLine(
       };
     }
 
-    const firstColon = head.indexOf(':');
-    const prefixEnd = firstColon + 1;
+    const prefixEnd = psqlPrefixEnd !== -1 ? psqlPrefixEnd : head.indexOf(':') + 1;
     return {
       kind: 'diagnostic',
       prefix: originalLine.slice(0, prefixEnd),
@@ -1043,16 +1111,149 @@ function parseContextCopyPrefix(
   return null;
 }
 
-function isDetailKeyClosingLine(text: string): boolean {
+function isDetailKeyNamedSuffixClosingLine(text: string): boolean {
   const trimmed = text.trimEnd();
   const tail =
     trimmed.length > MAX_DETAIL_SUFFIX_TAIL_CHARS
       ? trimmed.slice(trimmed.length - MAX_DETAIL_SUFFIX_TAIL_CHARS)
       : trimmed;
-  if (DETAIL_KEY_SAFE_SUFFIX_RE.test(tail) || DETAIL_KEY_DUPLICATED_SUFFIX_RE.test(tail)) {
+  return DETAIL_KEY_SAFE_SUFFIX_RE.test(tail) || DETAIL_KEY_DUPLICATED_SUFFIX_RE.test(tail);
+}
+
+function isDetailKeyClosingLine(text: string): boolean {
+  if (isDetailKeyNamedSuffixClosingLine(text)) {
     return true;
   }
-  return trimmed.endsWith(').');
+  return text.trimEnd().endsWith(').');
+}
+
+function isStrictlyBalancedFailingRowTuple(tupleText: string): boolean {
+  const trimmed = tupleText.trimEnd();
+  if (!trimmed.startsWith('(') || !trimmed.endsWith(').')) {
+    return false;
+  }
+  let depth = 0;
+  for (let i = 0; i < trimmed.length - 1; i++) {
+    const ch = trimmed[i];
+    if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      depth--;
+      if (depth < 0) {
+        return false;
+      }
+    }
+  }
+  return depth === 0;
+}
+
+type OpenerKind =
+  | 'none'
+  | 'failing-row'
+  | 'detail-key'
+  | 'copy-quote'
+  | 'trailing-quote'
+  | 'inline-pattern';
+
+interface OpenerClassification {
+  kind: OpenerKind;
+  inlineIdx: number;
+  isCompleteOwnClose: boolean;
+  isDetailKeyConflictsClose: boolean;
+}
+
+function classifyDiagnosticOpener(tag: string, body: string): OpenerClassification {
+  const bodyHead = body.slice(0, MAX_BODY_PREFIX_CHARS);
+
+  if (tag === 'DETAIL') {
+    const failingMatch = FAILING_ROW_PREFIX_RE.exec(bodyHead);
+    if (failingMatch) {
+      const tupleText = body.slice(failingMatch[0].length - 1);
+      return {
+        kind: 'failing-row',
+        inlineIdx: -1,
+        isCompleteOwnClose: isStrictlyBalancedFailingRowTuple(tupleText),
+        isDetailKeyConflictsClose: false,
+      };
+    }
+
+    if (DETAIL_KEY_START_RE.test(bodyHead)) {
+      const eqParenIdx = body.indexOf(')=(');
+      if (eqParenIdx !== -1 && eqParenIdx <= MAX_HEADER_SCAN_CHARS) {
+        const rest = body.slice(eqParenIdx + 3);
+        const trimmedRest = rest.trimEnd();
+        const hasNamedSuffix = isDetailKeyNamedSuffixClosingLine(rest);
+        const isConflictsClose =
+          !hasNamedSuffix &&
+          rest.toLowerCase().includes(') conflicts') &&
+          trimmedRest.endsWith(').');
+        return {
+          kind: 'detail-key',
+          inlineIdx: -1,
+          isCompleteOwnClose: hasNamedSuffix || isConflictsClose,
+          isDetailKeyConflictsClose: isConflictsClose,
+        };
+      }
+    }
+  }
+
+  if (tag === 'CONTEXT') {
+    const copyParsed = parseContextCopyPrefix(body);
+    if (copyParsed && copyParsed.hasPayload) {
+      const payload = body.slice(copyParsed.prefix.length);
+      if (payload.startsWith('"')) {
+        const trimmedPayload = payload.trimEnd();
+        const quoteCount = countChar(trimmedPayload, '"');
+        const isComplete =
+          quoteCount >= 2 && quoteCount % 2 === 0 && trimmedPayload.endsWith('"');
+        return {
+          kind: 'copy-quote',
+          inlineIdx: -1,
+          isCompleteOwnClose: isComplete,
+          isDetailKeyConflictsClose: false,
+        };
+      }
+    }
+  }
+
+  const openQuoteIdx = matchTrailingQuotedPrefix(bodyHead);
+  if (openQuoteIdx !== -1) {
+    const afterOpenQuote = body.slice(openQuoteIdx + 1).trimEnd();
+    return {
+      kind: 'trailing-quote',
+      inlineIdx: -1,
+      isCompleteOwnClose: afterOpenQuote.endsWith('"') || afterOpenQuote.endsWith('".'),
+      isDetailKeyConflictsClose: false,
+    };
+  }
+
+  for (let p = 0; p < PG_INLINE_QUOTED_PATTERNS.length; p++) {
+    const pat = PG_INLINE_QUOTED_PATTERNS[p];
+    if (!pat || (pat.detailOnly && tag !== 'DETAIL')) {
+      continue;
+    }
+    const m = pat.prefixRe.exec(bodyHead);
+    if (m) {
+      const afterOpenQuote = body.slice(m[0].length);
+      const isComplete = matchesInlinePatternClosingLine(afterOpenQuote, pat);
+      if (pat.requireSuffixOrLaterClose && !isComplete) {
+        continue;
+      }
+      return {
+        kind: 'inline-pattern',
+        inlineIdx: p,
+        isCompleteOwnClose: isComplete,
+        isDetailKeyConflictsClose: false,
+      };
+    }
+  }
+
+  return {
+    kind: 'none',
+    inlineIdx: -1,
+    isCompleteOwnClose: false,
+    isDetailKeyConflictsClose: false,
+  };
 }
 
 function sanitizeFailClosedToolPrefix(prefix: string): string {
@@ -1083,6 +1284,7 @@ function redactDiagnosticBody(
     kind: NonNullable<AwaitingBlockClose>['kind'],
     patternIndex?: number,
   ) => boolean,
+  hasLaterInlineClose?: (patternIndex: number) => boolean,
 ): {
   line: string;
   enterRedactedBlock: boolean;
@@ -1105,7 +1307,7 @@ function redactDiagnosticBody(
       return {
         line: `${prefix}${beforeParen}([REDACTED]).`,
         enterRedactedBlock: true,
-        blockKind: 'normal',
+        blockKind: 'strict-detail',
         awaitingClose: closedOnLine
           ? null
           : { kind: 'failing-row', state: tupleState, closeUntilIdx: -1 },
@@ -1126,13 +1328,18 @@ function redactDiagnosticBody(
             : trimmedRest;
         const safeSuffixMatch = DETAIL_KEY_SAFE_SUFFIX_RE.exec(tail);
         if (safeSuffixMatch) {
-          const line = shouldStripSuffix?.('detail-key')
-            ? `${prefix}${keyPrefix}([REDACTED])`
-            : `${prefix}${keyPrefix}([REDACTED]) ${safeSuffixMatch[1]}`;
+          const rawSuffix = safeSuffixMatch[1] ?? '';
+          const isSafeSuffix =
+            rawSuffix.toLowerCase() === 'already exists.' ||
+            PG_SAFE_ECHO_DETAIL_TABLE_SUFFIX_RE.test(rawSuffix);
+          const line =
+            shouldStripSuffix?.('detail-key') || !isSafeSuffix
+              ? `${prefix}${keyPrefix}([REDACTED])`
+              : `${prefix}${keyPrefix}([REDACTED]) ${rawSuffix}`;
           return {
             line,
             enterRedactedBlock: true,
-            blockKind: 'normal',
+            blockKind: 'strict-detail',
             awaitingClose: null,
             closedBlockHint: { kind: 'detail-key' },
           };
@@ -1142,7 +1349,7 @@ function redactDiagnosticBody(
           return {
             line: `${prefix}${keyPrefix}([REDACTED]) conflicts with existing key ([REDACTED]).`,
             enterRedactedBlock: true,
-            blockKind: 'normal',
+            blockKind: 'strict-detail',
             awaitingClose: closedOnLine ? null : { kind: 'detail-key', closeUntilIdx: -1 },
             closedBlockHint: closedOnLine ? { kind: 'detail-key' } : undefined,
           };
@@ -1150,7 +1357,7 @@ function redactDiagnosticBody(
         return {
           line: `${prefix}${keyPrefix}([REDACTED])`,
           enterRedactedBlock: true,
-          blockKind: 'normal',
+          blockKind: 'strict-detail',
           awaitingClose: closedOnLine ? null : { kind: 'detail-key', closeUntilIdx: -1 },
           closedBlockHint: closedOnLine ? { kind: 'detail-key' } : undefined,
         };
@@ -1289,6 +1496,10 @@ function redactDiagnosticBody(
         }
       }
 
+      if (pattern.requireSuffixOrLaterClose && !hasLaterInlineClose?.(patternIndex)) {
+        continue;
+      }
+
       return {
         line: `${prefix}${literalPrefix}${quoteChar}[REDACTED]${quoteChar}`,
         enterRedactedBlock: true,
@@ -1327,7 +1538,12 @@ function redactDiagnosticBody(
  * LINE/STATEMENT/Command literals, and PostgreSQL error value literals)
  * from leaking into compliance reports.
  */
-export function sanitizeStderr(raw: string, secrets: string[]): string {
+export function sanitizeStderr(
+  raw: string,
+  secrets: string[],
+  options?: { truncated?: boolean },
+): string {
+  const isTruncated = options?.truncated === true;
   let clean = raw;
   for (const secret of secrets) {
     if (secret && secret.length > 0) {
@@ -1338,6 +1554,7 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
     .replace(ANSI_OSC_RE, '')
     .replace(ANSI_STR_CTRL_RE, '')
     .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_NF_ESC_RE, '')
     .replace(ANSI_ESC_RE, '')
     .replace(CTRL_CHARS_RE, '');
   clean = clean.replace(/\r\n?/g, '\n');
@@ -1345,13 +1562,13 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
   const lines = clean.split('\n');
   const sanitizedLines: string[] = [];
 
-  // Single O(N) backward pass to precompute the LAST closing-line index before the next hard
-  // tool boundary (`psql:<file>:<line>:` or `pg_restore:`) or same-kind diagnostic opener for
-  // all 5 close-delimited multiline block kinds (failing-row, detail-key, copy-quote,
+  // Single O(N) backward pass to precompute the LAST closing-line index for all 5
+  // close-delimited multiline block kinds (failing-row, detail-key, copy-quote,
   // trailing-quote, inline-pattern), plus whether a later unescaped `'` exists for legacy
   // `standard_conforming_strings = off` SQL literal tracking.
-  // Crucially, severity-prefixed lines (e.g. `WARNING:  ...`) are NOT skipped during closing
-  // line detection because multiline row values can embed `WARNING:  ...` on their closing line.
+  // Crucially, opener lines NEVER skip recording outer closer indices for OTHER block types
+  // or for mismatched/unclosed suffixes: a closer slot is skipped ONLY for `opener.kind`
+  // itself when line `i` is a valid complete closing line for its own `opener.kind`.
   const patternCount = PG_INLINE_QUOTED_PATTERNS.length;
   const lastFailingRowClose = new Int32Array(lines.length).fill(-1);
   const lastDetailKeyClose = new Int32Array(lines.length).fill(-1);
@@ -1367,6 +1584,79 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
   const seenInlineClose = new Int32Array(patternCount).fill(-1);
   let seenClosingSingleQuote = false;
 
+  const recordOuterClosers = (
+    lineIdx: number,
+    line: string,
+    trimmedEnd: string,
+    opener: OpenerClassification,
+    isPrimaryErrorToolLine: boolean,
+  ): void => {
+    const skipFailingRow =
+      opener.isCompleteOwnClose &&
+      (opener.kind === 'failing-row' || opener.isDetailKeyConflictsClose);
+    const skipDetailKey = opener.isCompleteOwnClose && opener.kind === 'detail-key';
+    const skipDetailKeyBareParenDot = opener.isCompleteOwnClose && opener.kind === 'failing-row';
+    const ownInlinePattern =
+      opener.isCompleteOwnClose && opener.kind === 'inline-pattern'
+        ? PG_INLINE_QUOTED_PATTERNS[opener.inlineIdx]
+        : undefined;
+    const isCompleteQuoteEndingInline =
+      ownInlinePattern !== undefined &&
+      (trimmedEnd.endsWith('"') || trimmedEnd.endsWith('".'));
+    const skipCopyQuote =
+      (opener.isCompleteOwnClose && opener.kind === 'copy-quote') || isCompleteQuoteEndingInline;
+    const skipTrailingQuote =
+      (opener.isCompleteOwnClose &&
+        (opener.kind === 'trailing-quote' ||
+          opener.kind === 'copy-quote' ||
+          opener.kind === 'detail-key')) ||
+      isCompleteQuoteEndingInline;
+
+    if (!skipFailingRow && seenFailingRowClose === -1 && trimmedEnd.endsWith(').')) {
+      seenFailingRowClose = lineIdx;
+    }
+    if (!skipDetailKey && seenDetailKeyClose === -1) {
+      const matchesDetailKey = skipDetailKeyBareParenDot
+        ? isDetailKeyNamedSuffixClosingLine(line)
+        : isDetailKeyClosingLine(line);
+      if (matchesDetailKey) {
+        seenDetailKeyClose = lineIdx;
+      }
+    }
+
+    const doubleQuoteCount = countChar(trimmedEnd, '"');
+    const hasOuterQuoteClose =
+      (trimmedEnd.endsWith('"') || trimmedEnd.endsWith('".')) &&
+      (!isPrimaryErrorToolLine || doubleQuoteCount % 2 === 1);
+    if (hasOuterQuoteClose) {
+      if (!skipCopyQuote && seenCopyQuoteClose === -1 && trimmedEnd.endsWith('"')) {
+        seenCopyQuoteClose = lineIdx;
+      }
+      if (!skipTrailingQuote && seenTrailingQuoteClose === -1) {
+        seenTrailingQuoteClose = lineIdx;
+      }
+    }
+
+    for (let p = 0; p < patternCount; p++) {
+      if (seenInlineClose[p] !== -1) {
+        continue;
+      }
+      const pat = PG_INLINE_QUOTED_PATTERNS[p];
+      if (!pat) {
+        continue;
+      }
+      if (
+        ownInlinePattern &&
+        (p === opener.inlineIdx || pat.validSuffixRe === ownInlinePattern.validSuffixRe)
+      ) {
+        continue;
+      }
+      if (matchesInlinePatternClosingLine(line, pat)) {
+        seenInlineClose[p] = lineIdx;
+      }
+    }
+  };
+
   for (let i = lines.length - 1; i >= 0; i--) {
     lastFailingRowClose[i] = seenFailingRowClose;
     lastDetailKeyClose[i] = seenDetailKeyClose;
@@ -1380,106 +1670,26 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
     const line = lines[i] ?? '';
     const head = line.slice(0, MAX_HEADER_SCAN_CHARS);
 
-    if (PG_STRICT_PSQL_RE.test(head) || PG_STRICT_PG_RESTORE_RE.test(head)) {
+    if (matchStrictPsqlPrefixEnd(line) !== -1 || PG_STRICT_PG_RESTORE_RE.test(head)) {
       const lineHasSingleQuote = countUnescapedSingleQuotes(line) > 0;
       hasClosingSingleQuoteFrom[i] = seenClosingSingleQuote || lineHasSingleQuote ? 1 : 0;
       if (lineHasSingleQuote) {
         seenClosingSingleQuote = true;
       }
 
-      // Do NOT blanket-reset outer `seen*Close` indices on embedded/spoofed `psql:` or
-      // `pg_restore:` lines: only reset the matching same-kind opener (just like
-      // severity-prefixed openers), and if no later closer exists for a kind, check whether
-      // line `i` itself carries an outer closing delimiter.
       const trimmedEnd = line.trimEnd();
       const parsedToolLine = parsePgDiagnosticLine(line, 'none');
-      const toolBodyHead =
+      const opener: OpenerClassification =
         parsedToolLine.kind === 'diagnostic'
-          ? parsedToolLine.body.slice(0, MAX_BODY_PREFIX_CHARS)
-          : '';
-      const isToolFailingRowOpener =
-        parsedToolLine.kind === 'diagnostic' &&
-        parsedToolLine.tag === 'DETAIL' &&
-        FAILING_ROW_PREFIX_RE.test(toolBodyHead);
-      const isToolDetailKeyOpener =
-        parsedToolLine.kind === 'diagnostic' &&
-        parsedToolLine.tag === 'DETAIL' &&
-        DETAIL_KEY_START_RE.test(toolBodyHead) &&
-        parsedToolLine.body.indexOf(')=(') !== -1 &&
-        parsedToolLine.body.indexOf(')=(') <= MAX_HEADER_SCAN_CHARS;
-      const isToolCopyOpener =
-        parsedToolLine.kind === 'diagnostic' &&
-        parsedToolLine.tag === 'CONTEXT' &&
-        parseContextCopyPrefix(parsedToolLine.body) !== null;
-      const isToolTrailingQuoteOpener =
-        parsedToolLine.kind === 'diagnostic' && matchTrailingQuotedPrefix(toolBodyHead) !== -1;
-
-      let toolInlineOpenerIdx = -1;
-      if (
-        parsedToolLine.kind === 'diagnostic' &&
-        !isToolFailingRowOpener &&
-        !isToolDetailKeyOpener &&
-        !isToolCopyOpener &&
-        !isToolTrailingQuoteOpener
-      ) {
-        for (let p = 0; p < patternCount; p++) {
-          const pat = PG_INLINE_QUOTED_PATTERNS[p];
-          if (!pat || (pat.detailOnly && parsedToolLine.tag !== 'DETAIL')) {
-            continue;
-          }
-          if (pat.prefixRe.test(toolBodyHead)) {
-            toolInlineOpenerIdx = p;
-            break;
-          }
-        }
-      }
-
-      if (
-        isToolFailingRowOpener ||
-        isToolDetailKeyOpener ||
-        isToolCopyOpener ||
-        isToolTrailingQuoteOpener ||
-        toolInlineOpenerIdx >= 0
-      ) {
-        // Never reset outer `seen*Close` indices on embedded tool-prefixed openers (closed or
-        // unclosed): an attacker-controlled line inside a multiline value must never hide a
-        // real later closing delimiter, while skipping closer detection here prevents genuine
-        // single-line diagnostics from acting as false closers for earlier blocks.
-        continue;
-      }
-
-      if (seenFailingRowClose === -1 && trimmedEnd.endsWith(').')) {
-        seenFailingRowClose = i;
-      }
-      if (seenDetailKeyClose === -1 && isDetailKeyClosingLine(line)) {
-        seenDetailKeyClose = i;
-      }
+          ? classifyDiagnosticOpener(parsedToolLine.tag, parsedToolLine.body)
+          : { kind: 'none', inlineIdx: -1, isCompleteOwnClose: false, isDetailKeyConflictsClose: false };
       const isPrimaryErrorToolLine =
         parsedToolLine.kind === 'diagnostic' &&
         (parsedToolLine.tag === 'ERROR' ||
           parsedToolLine.tag === 'FATAL' ||
           parsedToolLine.tag === 'PANIC');
-      const doubleQuoteCount = countChar(trimmedEnd, '"');
-      const hasOuterQuoteClose =
-        (trimmedEnd.endsWith('"') || trimmedEnd.endsWith('".')) &&
-        (!isPrimaryErrorToolLine || doubleQuoteCount % 2 === 1);
-      if (hasOuterQuoteClose) {
-        if (seenCopyQuoteClose === -1 && trimmedEnd.endsWith('"')) {
-          seenCopyQuoteClose = i;
-        }
-        if (seenTrailingQuoteClose === -1) {
-          seenTrailingQuoteClose = i;
-        }
-      }
-      for (let p = 0; p < patternCount; p++) {
-        if (seenInlineClose[p] !== -1) {
-          continue;
-        }
-        const pat = PG_INLINE_QUOTED_PATTERNS[p];
-        if (pat && matchesInlinePatternClosingLine(line, pat)) {
-          seenInlineClose[p] = i;
-        }
-      }
+
+      recordOuterClosers(i, line, trimmedEnd, opener, isPrimaryErrorToolLine);
       continue;
     }
 
@@ -1529,77 +1739,21 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
       seenClosingSingleQuote = true;
     }
 
-    let openerKind:
-      | 'none'
-      | 'failing-row'
-      | 'detail-key'
-      | 'copy-quote'
-      | 'trailing-quote'
-      | 'inline-pattern' = 'none';
-    let openerInlineIdx = -1;
-
-    let sevBody = '';
+    let opener: OpenerClassification = {
+      kind: 'none',
+      inlineIdx: -1,
+      isCompleteOwnClose: false,
+      isDetailKeyConflictsClose: false,
+    };
     const sevMatch = PG_STRICT_SEVERITY_TAG_RE.exec(head);
     if (sevMatch) {
       const tag = sevMatch[1] ?? '';
-      sevBody = line.slice(sevMatch[0].length);
-      const bodyHead = sevBody.slice(0, MAX_BODY_PREFIX_CHARS);
-      if (tag === 'DETAIL' && FAILING_ROW_PREFIX_RE.test(bodyHead)) {
-        openerKind = 'failing-row';
-      } else if (
-        tag === 'DETAIL' &&
-        DETAIL_KEY_START_RE.test(bodyHead) &&
-        sevBody.indexOf(')=(') !== -1 &&
-        sevBody.indexOf(')=(') <= MAX_HEADER_SCAN_CHARS
-      ) {
-        openerKind = 'detail-key';
-      } else if (tag === 'CONTEXT' && parseContextCopyPrefix(sevBody) !== null) {
-        openerKind = 'copy-quote';
-      } else if (matchTrailingQuotedPrefix(bodyHead) !== -1) {
-        openerKind = 'trailing-quote';
-      } else {
-        for (let p = 0; p < patternCount; p++) {
-          const pat = PG_INLINE_QUOTED_PATTERNS[p];
-          if (!pat || (pat.detailOnly && tag !== 'DETAIL')) {
-            continue;
-          }
-          if (pat.prefixRe.test(bodyHead)) {
-            openerKind = 'inline-pattern';
-            openerInlineIdx = p;
-            break;
-          }
-        }
-      }
-    }
-
-    // Never reset outer `seen*Close` indices on embedded openers (closed or unclosed) so an
-    // attacker cannot hide a real outer closing delimiter by embedding a spoofed opener line.
-    if (openerKind !== 'none') {
-      continue;
+      const sevBody = line.slice(sevMatch[0].length);
+      opener = classifyDiagnosticOpener(tag, sevBody);
     }
 
     const trimmedEnd = line.trimEnd();
-    if (seenFailingRowClose === -1 && trimmedEnd.endsWith(').')) {
-      seenFailingRowClose = i;
-    }
-    if (seenDetailKeyClose === -1 && isDetailKeyClosingLine(line)) {
-      seenDetailKeyClose = i;
-    }
-    if (seenCopyQuoteClose === -1 && trimmedEnd.endsWith('"')) {
-      seenCopyQuoteClose = i;
-    }
-    if (seenTrailingQuoteClose === -1 && (trimmedEnd.endsWith('"') || trimmedEnd.endsWith('".'))) {
-      seenTrailingQuoteClose = i;
-    }
-    for (let p = 0; p < patternCount; p++) {
-      if (seenInlineClose[p] !== -1) {
-        continue;
-      }
-      const pat = PG_INLINE_QUOTED_PATTERNS[p];
-      if (pat && matchesInlinePatternClosingLine(line, pat)) {
-        seenInlineClose[p] = i;
-      }
-    }
+    recordOuterClosers(i, line, trimmedEnd, opener, false);
   }
 
   const getLaterCloseIdx = (
@@ -1685,6 +1839,7 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
   let redactedBlockKind: RedactedBlockKind = 'none';
   let awaitingClose: AwaitingBlockClose = null;
   let inCommandBlock = false;
+  let commandReturnBlockKind: RedactedBlockKind = 'none';
   let commandSqlState = createDualSqlLiteralState();
   let stmtSqlState: DualSqlLiteralState | null = null;
 
@@ -1695,7 +1850,9 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
     // Once inside a pg_restore `Command was:` multiline SQL block, never exit while inside an
     // unclosed SQL string literal (standard OR legacy `standard_conforming_strings = off`),
     // quoted identifier, dollar-quote, or block comment; once closed, ONLY a structured
-    // `pg_restore:` diagnostic line may exit.
+    // `pg_restore:` diagnostic line may exit. When entered from a fail-closed or strict-detail
+    // block, restore that block kind on exit and require a strict safe tool boundary so
+    // embedded `Command was:` + `pg_restore: warning: <PII>` can never break out.
     if (inCommandBlock) {
       const cmdLocked = isDualSqlStateLocked(commandSqlState, hasLaterQuote);
       if (cmdLocked) {
@@ -1704,16 +1861,19 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
       }
       const head = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
       const legacyStillOpen = isInsideSqlLiteralOrComment(commandSqlState.legacy);
-      const canExitCommand = legacyStillOpen
-        ? PG_SAFE_FAIL_CLOSED_PG_RESTORE_RE.test(head) ||
-          PG_STRICT_PG_RESTORE_QUERY_ERROR_RE.test(head)
-        : PG_STRICT_PG_RESTORE_RE.test(head);
+      const canExitCommand =
+        legacyStillOpen || commandReturnBlockKind !== 'none'
+          ? PG_SAFE_FAIL_CLOSED_PG_RESTORE_RE.test(head) ||
+            PG_STRICT_PG_RESTORE_QUERY_ERROR_RE.test(head) ||
+            (commandReturnBlockKind !== 'none' && PG_STRICT_PSQL_ERROR_RE.test(head))
+          : PG_STRICT_PG_RESTORE_RE.test(head);
       if (!canExitCommand) {
         advanceDualSqlState(originalLine, commandSqlState, legacyStillOpen);
         continue;
       }
       inCommandBlock = false;
-      redactedBlockKind = 'none';
+      redactedBlockKind = commandReturnBlockKind;
+      commandReturnBlockKind = 'none';
       awaitingClose = null;
       commandSqlState = createDualSqlLiteralState();
     }
@@ -1777,16 +1937,20 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
     const parsed = parsePgDiagnosticLine(originalLine, redactedBlockKind);
     const prevFailClosed: boolean =
       redactedBlockKind === 'fail-closed-detail' || redactedBlockKind === 'fail-closed-context';
+    const prevStrictDetail: boolean = redactedBlockKind === 'strict-detail';
     const lineHead = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
     const isHardToolBoundary =
-      PG_STRICT_PSQL_RE.test(lineHead) || PG_STRICT_PG_RESTORE_RE.test(lineHead);
+      matchStrictPsqlPrefixEnd(originalLine) !== -1 || PG_STRICT_PG_RESTORE_RE.test(lineHead);
 
     if (parsed.kind === 'stmt') {
       sanitizedLines.push(`${parsed.header} [REDACTED]`);
-      redactedBlockKind = prevFailClosed && !isHardToolBoundary ? redactedBlockKind : 'normal';
+      const preservedBlockKind: RedactedBlockKind =
+        prevFailClosed || prevStrictDetail ? redactedBlockKind : 'normal';
+      redactedBlockKind = preservedBlockKind;
       awaitingClose = null;
       if (parsed.isCommandWas) {
         inCommandBlock = true;
+        commandReturnBlockKind = prevFailClosed || prevStrictDetail ? redactedBlockKind : 'none';
         stmtSqlState = null;
         commandSqlState = createDualSqlLiteralState();
         advanceDualSqlState(parsed.remainder, commandSqlState, false);
@@ -1801,8 +1965,17 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
       const stripSuffix = (
         kind: NonNullable<AwaitingBlockClose>['kind'],
         patternIndex = -1,
-      ): boolean => prevFailClosed || getLaterCloseIdx(kind, lineIdx, patternIndex) > lineIdx;
-      const redacted = redactDiagnosticBody(parsed.prefix, parsed.tag, parsed.body, stripSuffix);
+      ): boolean =>
+        prevFailClosed || isTruncated || getLaterCloseIdx(kind, lineIdx, patternIndex) > lineIdx;
+      const hasLaterInlineClose = (patternIndex: number): boolean =>
+        getLaterCloseIdx('inline-pattern', lineIdx, patternIndex) > lineIdx;
+      const redacted = redactDiagnosticBody(
+        parsed.prefix,
+        parsed.tag,
+        parsed.body,
+        stripSuffix,
+        hasLaterInlineClose,
+      );
       if (prevFailClosed) {
         if (isHardToolBoundary) {
           // Inside fail-closed DETAIL/CONTEXT, never downgrade back to 'normal' and never echo
@@ -1852,18 +2025,44 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
           // Unrecognized or spoofed tool-prefixed line inside fail-closed DETAIL/CONTEXT: drop.
           continue;
         }
+        // Inside fail-closed DETAIL/CONTEXT without a hard tool boundary, uniformly redact the
+        // body to `[REDACTED]` and never echo column/table/type/pattern prefixes verbatim.
         redactedBlockKind =
           redacted.blockKind === 'fail-closed-context' || parsed.tag === 'CONTEXT'
             ? 'fail-closed-context'
             : 'fail-closed-detail';
-      } else {
-        redactedBlockKind = redacted.enterRedactedBlock ? redacted.blockKind : 'none';
+        awaitingClose = resolveAwaitingClose(
+          redacted.awaitingClose,
+          redacted.closedBlockHint,
+          lineIdx,
+        );
+        stmtSqlState = null;
+        sanitizedLines.push(`${parsed.prefix}[REDACTED]`);
+        continue;
       }
-      awaitingClose = resolveAwaitingClose(
+
+      const resolvedAwaiting = resolveAwaitingClose(
         redacted.awaitingClose,
         redacted.closedBlockHint,
         lineIdx,
       );
+      if (isTruncated && redacted.enterRedactedBlock && resolvedAwaiting === null) {
+        // Under maxCapture truncation, a block that looks single-line may be a multiline value
+        // whose real closing delimiter was cut off after the capture limit: stay fail-closed.
+        redactedBlockKind =
+          redacted.blockKind === 'fail-closed-context'
+            ? 'fail-closed-context'
+            : 'fail-closed-detail';
+      } else if (prevStrictDetail && !isHardToolBoundary) {
+        redactedBlockKind =
+          redacted.blockKind === 'fail-closed-detail' ||
+          redacted.blockKind === 'fail-closed-context'
+            ? redacted.blockKind
+            : 'strict-detail';
+      } else {
+        redactedBlockKind = redacted.enterRedactedBlock ? redacted.blockKind : 'none';
+      }
+      awaitingClose = resolvedAwaiting;
       stmtSqlState = null;
       sanitizedLines.push(redacted.line);
       continue;
@@ -1886,6 +2085,7 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
         awaitingClose = null;
         if (inlineSplit.isCommandWas) {
           inCommandBlock = true;
+          commandReturnBlockKind = 'none';
           stmtSqlState = null;
           commandSqlState = createDualSqlLiteralState();
           advanceDualSqlState(inlineSplit.remainder, commandSqlState, false);
@@ -1896,18 +2096,30 @@ export function sanitizeStderr(raw: string, secrets: string[]): string {
         continue;
       }
       if (inlineSplit.kind === 'diagnostic') {
+        const hasLaterInlineClose = (patternIndex: number): boolean =>
+          getLaterCloseIdx('inline-pattern', lineIdx, patternIndex) > lineIdx;
         const redacted = redactDiagnosticBody(
           inlineSplit.prefix,
           inlineSplit.tag,
           inlineSplit.body,
-          (kind, patternIndex = -1) => getLaterCloseIdx(kind, lineIdx, patternIndex) > lineIdx,
+          (kind, patternIndex = -1) =>
+            isTruncated || getLaterCloseIdx(kind, lineIdx, patternIndex) > lineIdx,
+          hasLaterInlineClose,
         );
-        redactedBlockKind = redacted.enterRedactedBlock ? redacted.blockKind : 'none';
-        awaitingClose = resolveAwaitingClose(
+        const resolvedAwaiting = resolveAwaitingClose(
           redacted.awaitingClose,
           redacted.closedBlockHint,
           lineIdx,
         );
+        if (isTruncated && redacted.enterRedactedBlock && resolvedAwaiting === null) {
+          redactedBlockKind =
+            redacted.blockKind === 'fail-closed-context'
+              ? 'fail-closed-context'
+              : 'fail-closed-detail';
+        } else {
+          redactedBlockKind = redacted.enterRedactedBlock ? redacted.blockKind : 'none';
+        }
+        awaitingClose = resolvedAwaiting;
         stmtSqlState = null;
         sanitizedLines.push(redacted.line);
         continue;
@@ -1928,6 +2140,7 @@ interface ExecResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  stderrTruncated?: boolean;
 }
 
 async function runProcess(
@@ -1956,6 +2169,7 @@ async function runProcess(
     const stderrChunks: Buffer[] = [];
     let stdoutBytes = 0;
     let stderrBytes = 0;
+    let stderrTruncated = false;
     let timedOut = false;
 
     const timer = setTimeout(() => {
@@ -1972,8 +2186,17 @@ async function runProcess(
 
     child.stderr.on('data', (chunk: Buffer) => {
       if (stderrBytes < maxOutputBytes) {
-        stderrChunks.push(chunk);
-        stderrBytes += chunk.length;
+        const remaining = maxOutputBytes - stderrBytes;
+        if (chunk.length <= remaining) {
+          stderrChunks.push(chunk);
+          stderrBytes += chunk.length;
+        } else {
+          stderrChunks.push(chunk.subarray(0, remaining));
+          stderrBytes += remaining;
+          stderrTruncated = true;
+        }
+      } else {
+        stderrTruncated = true;
       }
     });
 
@@ -2004,6 +2227,7 @@ async function runProcess(
         exitCode: code ?? 1,
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
         stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        stderrTruncated,
       });
     });
   });
@@ -2323,6 +2547,7 @@ async function streamHandleToDocker(
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
     let stderrBytes = 0;
+    let stderrTruncated = false;
     let timedOut = false;
     let streamError: Error | null = null;
     const maxCapture = 2 * 1024 * 1024;
@@ -2340,8 +2565,17 @@ async function streamHandleToDocker(
 
     child.stderr.on('data', (chunk: Buffer) => {
       if (stderrBytes < maxCapture) {
-        stderrChunks.push(chunk);
-        stderrBytes += chunk.length;
+        const remaining = maxCapture - stderrBytes;
+        if (chunk.length <= remaining) {
+          stderrChunks.push(chunk);
+          stderrBytes += chunk.length;
+        } else {
+          stderrChunks.push(chunk.subarray(0, remaining));
+          stderrBytes += remaining;
+          stderrTruncated = true;
+        }
+      } else {
+        stderrTruncated = true;
       }
     });
 
@@ -2389,6 +2623,7 @@ async function streamHandleToDocker(
               exitCode: code && code !== 0 ? code : 1,
               stdout: Buffer.concat(stdoutChunks).toString('utf8'),
               stderr: `${streamError.message}\n${Buffer.concat(stderrChunks).toString('utf8')}`.trim(),
+              stderrTruncated,
               ...digest,
               outputBytes,
             });
@@ -2398,6 +2633,7 @@ async function streamHandleToDocker(
             exitCode: code ?? 1,
             stdout: Buffer.concat(stdoutChunks).toString('utf8'),
             stderr: Buffer.concat(stderrChunks).toString('utf8'),
+            stderrTruncated,
             ...digest,
             outputBytes,
           });
@@ -2440,6 +2676,14 @@ function getContainerSecrets(container: EphemeralContainer): string[] {
 
 export const CONTAINER_PIDS_LIMIT = 256;
 export const CONTAINER_MEMORY_LIMIT = '1g';
+export const CONTAINER_MEMORY_SWAP_LIMIT = '1g';
+export const CONTAINER_REQUIRED_CAPS = [
+  'CHOWN',
+  'DAC_OVERRIDE',
+  'FOWNER',
+  'SETGID',
+  'SETUID',
+] as const;
 
 export function buildDockerRunArgs(params: {
   pgImage: string;
@@ -2460,10 +2704,14 @@ export function buildDockerRunArgs(params: {
     '--network',
     'none',
     '--security-opt=no-new-privileges:true',
+    '--cap-drop=ALL',
+    ...CONTAINER_REQUIRED_CAPS.flatMap((cap) => ['--cap-add', cap]),
     '--pids-limit',
     String(CONTAINER_PIDS_LIMIT),
     '--memory',
     CONTAINER_MEMORY_LIMIT,
+    '--memory-swap',
+    CONTAINER_MEMORY_SWAP_LIMIT,
     '--label',
     'managed-by=backupcert',
     '-e',
@@ -2490,7 +2738,9 @@ export async function startEphemeralPostgres(
     env: { POSTGRES_PASSWORD: password },
   });
   if (result.exitCode !== 0) {
-    const cleanedErr = sanitizeStderr(result.stderr, [password]);
+    const cleanedErr = sanitizeStderr(result.stderr, [password], {
+      truncated: result.stderrTruncated,
+    });
     throw new Error(`Failed to start ephemeral PostgreSQL container (${pgImage}): ${cleanedErr}`);
   }
 
@@ -2663,7 +2913,9 @@ export async function restoreBackupIntoContainer(
           sizeBytes: res.sizeBytes,
         };
       }
-      const cleanedErr = sanitizeStderr(res.stderr, getContainerSecrets(container));
+      const cleanedErr = sanitizeStderr(res.stderr, getContainerSecrets(container), {
+        truncated: res.stderrTruncated,
+      });
       return {
         success: res.exitCode === 0,
         exitCode: res.exitCode,
@@ -2697,7 +2949,9 @@ export async function restoreBackupIntoContainer(
       },
     );
     if (copyRes.exitCode !== 0) {
-      const cleanedErr = sanitizeStderr(copyRes.stderr, getContainerSecrets(container));
+      const cleanedErr = sanitizeStderr(copyRes.stderr, getContainerSecrets(container), {
+        truncated: copyRes.stderrTruncated,
+      });
       return {
         success: false,
         exitCode: copyRes.exitCode,
@@ -2745,7 +2999,9 @@ export async function restoreBackupIntoContainer(
       },
     );
 
-    const cleanedErr = sanitizeStderr(restoreResult.stderr, getContainerSecrets(container));
+    const cleanedErr = sanitizeStderr(restoreResult.stderr, getContainerSecrets(container), {
+      truncated: restoreResult.stderrTruncated,
+    });
     return {
       success: restoreResult.exitCode === 0,
       exitCode: restoreResult.exitCode,
@@ -2776,12 +3032,15 @@ export function buildReadOnlyPsqlArgs(params: {
   password?: string;
   sql: string;
   statementTimeoutMs: number;
+  searchPath?: string;
 }): string[] {
   const effectiveStmtTimeout = Math.min(
     MAX_SET_TIMEOUT_MS,
     Math.max(1000, Math.round(params.statementTimeoutMs)),
   );
-  const pgOptions = `-c default_transaction_read_only=on -c statement_timeout=${effectiveStmtTimeout}`;
+  const pgOptions = params.searchPath
+    ? `-c default_transaction_read_only=on -c statement_timeout=${effectiveStmtTimeout} -c search_path=${params.searchPath}`
+    : `-c default_transaction_read_only=on -c statement_timeout=${effectiveStmtTimeout}`;
   const trimmedSql = params.sql.trim();
   const queryCommand = `BEGIN TRANSACTION READ ONLY;\n${trimmedSql}`;
 
@@ -2823,6 +3082,7 @@ async function runReadOnlyPsql(
   options?: {
     statementTimeoutMs?: number;
     useReadOnlyRole?: boolean;
+    searchPath?: string;
   },
 ): Promise<ExecResult> {
   const statementTimeoutMs = Math.min(options?.statementTimeoutMs ?? 30000, timeoutMs);
@@ -2837,6 +3097,7 @@ async function runReadOnlyPsql(
     user: useRo ? (container.roUser as string) : PG_USER,
     sql,
     statementTimeoutMs,
+    searchPath: options?.searchPath,
   });
 
   return runProcess('docker', args, {
@@ -2858,39 +3119,40 @@ export async function setupReadOnlyAssertionRole(
   const roPassword = crypto.randomBytes(24).toString('hex');
 
   const setupSql = `
+SET search_path = pg_catalog;
 DO $bc_ro$
 DECLARE
   s RECORD;
 BEGIN
-  EXECUTE format(
+  EXECUTE pg_catalog.format(
     'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
     '${roUser}',
     '${roPassword}'
   );
 
-  EXECUTE format('ALTER ROLE %I SET default_transaction_read_only = on', '${roUser}');
-  EXECUTE format('REVOKE CREATE, TEMP ON DATABASE %I FROM PUBLIC', current_database());
-  EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), '${roUser}');
+  EXECUTE pg_catalog.format('ALTER ROLE %I SET default_transaction_read_only = on', '${roUser}');
+  EXECUTE pg_catalog.format('REVOKE CREATE, TEMP ON DATABASE %I FROM PUBLIC', pg_catalog.current_database());
+  EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO %I', pg_catalog.current_database(), '${roUser}');
 
   -- Grant pg_read_all_data where available (PostgreSQL 14+), and also grant explicit
   -- USAGE/SELECT on all non-system schemas and tables (required with NOINHERIT and PG < 14).
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pg_read_all_data') THEN
-    EXECUTE format('GRANT pg_read_all_data TO %I', '${roUser}');
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'pg_read_all_data') THEN
+    EXECUTE pg_catalog.format('GRANT pg_read_all_data TO %I', '${roUser}');
   END IF;
 
   FOR s IN
     SELECT nspname
-    FROM pg_namespace
+    FROM pg_catalog.pg_namespace
     WHERE nspname NOT IN ('pg_catalog', 'information_schema')
       AND nspname NOT LIKE 'pg_toast%'
       AND nspname NOT LIKE 'pg_temp_%'
   LOOP
-    EXECUTE format('REVOKE CREATE ON SCHEMA %I FROM PUBLIC', s.nspname);
-    EXECUTE format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA %I FROM PUBLIC', s.nspname);
-    EXECUTE format('REVOKE USAGE, UPDATE ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC', s.nspname);
-    EXECUTE format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, '${roUser}');
-    EXECUTE format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s.nspname, '${roUser}');
-    EXECUTE format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s.nspname, '${roUser}');
+    EXECUTE pg_catalog.format('REVOKE CREATE ON SCHEMA %I FROM PUBLIC', s.nspname);
+    EXECUTE pg_catalog.format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA %I FROM PUBLIC', s.nspname);
+    EXECUTE pg_catalog.format('REVOKE USAGE, UPDATE ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC', s.nspname);
+    EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, '${roUser}');
+    EXECUTE pg_catalog.format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s.nspname, '${roUser}');
+    EXECUTE pg_catalog.format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s.nspname, '${roUser}');
   END LOOP;
 END
 $bc_ro$;
@@ -2904,6 +3166,8 @@ $bc_ro$;
       PG_USER,
       '-e',
       'PGPASSWORD',
+      '-e',
+      'PGOPTIONS=-c search_path=pg_catalog',
       container.containerId,
       'psql',
       '-h',
@@ -2926,7 +3190,9 @@ $bc_ro$;
   );
 
   if (res.exitCode !== 0) {
-    const cleaned = sanitizeStderr(res.stderr, [container.password, roPassword]);
+    const cleaned = sanitizeStderr(res.stderr, [container.password, roPassword], {
+      truncated: res.stderrTruncated,
+    });
     throw new Error(`Failed to provision least-privilege read-only role: ${cleaned}`);
   }
 
@@ -2938,8 +3204,9 @@ export async function queryPostgresVersion(
   container: EphemeralContainer,
   timeoutMs: number,
 ): Promise<string | null> {
-  const res = await runReadOnlyPsql(container, 'SELECT version()', timeoutMs, {
+  const res = await runReadOnlyPsql(container, 'SELECT pg_catalog.version()', timeoutMs, {
     statementTimeoutMs: 10000,
+    searchPath: 'pg_catalog',
   });
   if (res.exitCode !== 0) {
     return null;
@@ -2948,20 +3215,20 @@ export async function queryPostgresVersion(
   return line || null;
 }
 
-const INVENTORY_WITH_XPATH_SQL = `
-SELECT COALESCE(json_agg(t ORDER BY t.schema_name, t.table_name), '[]'::json)
+export const INVENTORY_WITH_XPATH_SQL = `
+SELECT COALESCE(pg_catalog.json_agg(t ORDER BY t.schema_name, t.table_name), '[]'::pg_catalog.json)
 FROM (
   SELECT
     n.nspname AS schema_name,
     c.relname AS table_name,
     (
-      SELECT count(*)::bigint
-      FROM pg_attribute a
+      SELECT pg_catalog.count(*)::bigint
+      FROM pg_catalog.pg_attribute a
       WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
     ) AS column_count,
-    (xpath('/row/cnt/text()', query_to_xml(format('SELECT count(*) AS cnt FROM %I.%I', n.nspname, c.relname), false, true, '')))[1]::text::bigint AS row_count
-  FROM pg_class c
-  JOIN pg_namespace n ON n.oid = c.relnamespace
+    (pg_catalog.xpath('/row/cnt/text()', pg_catalog.query_to_xml(pg_catalog.format('SELECT pg_catalog.count(*) AS cnt FROM %I.%I', n.nspname, c.relname), false, true, '')))[1]::text::bigint AS row_count
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
   WHERE c.relkind IN ('r', 'p')
     AND NOT c.relispartition
     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
@@ -2970,19 +3237,19 @@ FROM (
 ) t
 `;
 
-const INVENTORY_METADATA_ONLY_SQL = `
-SELECT COALESCE(json_agg(t ORDER BY t.schema_name, t.table_name), '[]'::json)
+export const INVENTORY_METADATA_ONLY_SQL = `
+SELECT COALESCE(pg_catalog.json_agg(t ORDER BY t.schema_name, t.table_name), '[]'::pg_catalog.json)
 FROM (
   SELECT
     n.nspname AS schema_name,
     c.relname AS table_name,
     (
-      SELECT count(*)::bigint
-      FROM pg_attribute a
+      SELECT pg_catalog.count(*)::bigint
+      FROM pg_catalog.pg_attribute a
       WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
     ) AS column_count
-  FROM pg_class c
-  JOIN pg_namespace n ON n.oid = c.relnamespace
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
   WHERE c.relkind IN ('r', 'p')
     AND NOT c.relispartition
     AND n.nspname NOT IN ('pg_catalog', 'information_schema')
@@ -3005,6 +3272,7 @@ export async function inspectRestoredInventory(
   const fastTimeout = remainingTimeoutMs(deadlineMs);
   const fastRes = await runReadOnlyPsql(container, INVENTORY_WITH_XPATH_SQL, fastTimeout, {
     statementTimeoutMs: fastTimeout,
+    searchPath: 'pg_catalog',
   });
   if (fastRes.exitCode === 0) {
     const parsed = JSON.parse(fastRes.stdout.trim() || '[]') as Array<{
@@ -3026,9 +3294,12 @@ export async function inspectRestoredInventory(
   const metaTimeout = remainingTimeoutMs(deadlineMs);
   const metaRes = await runReadOnlyPsql(container, INVENTORY_METADATA_ONLY_SQL, metaTimeout, {
     statementTimeoutMs: Math.min(30000, metaTimeout),
+    searchPath: 'pg_catalog',
   });
   if (metaRes.exitCode !== 0) {
-    const cleaned = sanitizeStderr(metaRes.stderr, getContainerSecrets(container));
+    const cleaned = sanitizeStderr(metaRes.stderr, getContainerSecrets(container), {
+      truncated: metaRes.stderrTruncated,
+    });
     throw new Error(`Failed to inspect restored database schema: ${cleaned}`);
   }
 
@@ -3041,12 +3312,15 @@ export async function inspectRestoredInventory(
   const entries: TableInventoryEntry[] = [];
   for (const t of tables) {
     const countTimeout = remainingTimeoutMs(deadlineMs);
-    const countSql = `SELECT count(*)::bigint FROM ${quotePgIdentifier(t.schema_name)}.${quotePgIdentifier(t.table_name)}`;
+    const countSql = `SELECT pg_catalog.count(*)::bigint FROM ${quotePgIdentifier(t.schema_name)}.${quotePgIdentifier(t.table_name)}`;
     const countRes = await runReadOnlyPsql(container, countSql, countTimeout, {
       statementTimeoutMs: Math.min(30000, countTimeout),
+      searchPath: 'pg_catalog',
     });
     if (countRes.exitCode !== 0) {
-      const cleaned = sanitizeStderr(countRes.stderr, getContainerSecrets(container));
+      const cleaned = sanitizeStderr(countRes.stderr, getContainerSecrets(container), {
+        truncated: countRes.stderrTruncated,
+      });
       throw new Error(`Failed to count rows in ${t.schema_name}.${t.table_name}: ${cleaned}`);
     }
     entries.push({
@@ -3071,7 +3345,9 @@ export async function runReadOnlySqlAssertion(
       useReadOnlyRole: true,
     });
     if (res.exitCode !== 0) {
-      const cleanedErr = sanitizeStderr(res.stderr, getContainerSecrets(container));
+      const cleanedErr = sanitizeStderr(res.stderr, getContainerSecrets(container), {
+        truncated: res.stderrTruncated,
+      });
       return {
         type: 'sql',
         name: spec.name,

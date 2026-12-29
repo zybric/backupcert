@@ -488,7 +488,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         '    case "$*" in',
         '      *pg_isready*) exit 0 ;;',
         '      *"SELECT 1"*) echo "1"; exit 0 ;;',
-        '      *"SELECT version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
         '      *ON_ERROR_STOP=1*) cat >/dev/null; exit 0 ;;',
         '      *) exit 0 ;;',
         '    esac',
@@ -732,7 +732,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         '    case "$*" in',
         '      *pg_isready*) exit 0 ;;',
         '      *"SELECT 1"*) echo "1"; exit 0 ;;',
-        '      *"SELECT version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
         '      *ON_ERROR_STOP=1*)',
         '        cat >/dev/null',
         '        printf "%s\\n" \'DETAIL:  Failing row contains (1, ok)).\' \'psql:stdin:1: NOTICE: PII_SSN_999_88_7777_L1\' \'MORE_PII_SSN_999_88_7777_L2\' \').\' >&2',
@@ -879,5 +879,110 @@ describe('CLI commands: keygen and verify-sig', () => {
     const sigBadObj = JSON.parse(capSigBad.stdout) as { status: string; exitCode: number };
     expect(sigBadObj.status).toBe('ERROR');
     expect(sigBadObj.exitCode).toBe(2);
+  });
+
+  it('rejects 900-empty-stored-block gzipped PGDMP with exit 2 and 0 Docker calls (BC-29R2-05) and redacts XML DETAIL Command was: escape end-to-end across signed JSON/MD/HTML reports (BC-29R2-01)', async () => {
+    const mockBinDir = path.join(tmpDir, 'mock-bin-r2-e2e');
+    const dockerCallsLog = path.join(tmpDir, 'docker-r2-calls.log');
+    await fsp.mkdir(mockBinDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(mockBinDir, 'docker'),
+      [
+        '#!/bin/sh',
+        `echo "$*" >> "${dockerCallsLog}"`,
+        'cmd="$1"',
+        'case "$cmd" in',
+        '  info) echo "27.0.0"; exit 0 ;;',
+        '  run) echo "mock-cid-r2"; exit 0 ;;',
+        '  rm) exit 0 ;;',
+        '  inspect) exit 1 ;;',
+        '  exec)',
+        '    case "$*" in',
+        '      *pg_isready*) exit 0 ;;',
+        '      *"SELECT 1"*) echo "1"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *ON_ERROR_STOP=1*)',
+        '        cat >/dev/null',
+        '        printf "%s\\n" \'ERROR:  invalid XML content\' \'DETAIL:  line 1: StartTag: invalid element name\' \'<record>\' \'Command was: SELECT 1;\' \'pg_restore: warning: alice@corp.example\' \'raw_customer_ssn=SSN-123-45-6789\' \'</record>\' >&2',
+        '        exit 3 ;;',
+        '      *) exit 0 ;;',
+        '    esac',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    // Synthesize RFC 1952 gzip with 900 empty RFC 1951 DEFLATE stored blocks + >64 KiB PGDMP payload
+    const emptyStoredBlock = Buffer.from([0x00, 0x00, 0x00, 0xff, 0xff]);
+    const largePgdmp = Buffer.concat([
+      Buffer.from('PGDMP\x01\x0e\x00', 'binary'),
+      Buffer.alloc(70 * 1024, 0x41),
+    ]);
+    const gzipHeader = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0, 0xff]);
+    const trailer = Buffer.alloc(8);
+    trailer.writeUInt32LE(zlib.crc32(largePgdmp) >>> 0, 0);
+    trailer.writeUInt32LE(largePgdmp.length >>> 0, 4);
+    const paddedPgdmpGz = Buffer.concat([
+      gzipHeader,
+      ...Array.from({ length: 900 }, () => emptyStoredBlock),
+      zlib.deflateRawSync(largePgdmp),
+      trailer,
+    ]);
+    const paddedPath = path.join(tmpDir, 'padded-900-pgdmp.sql.gz');
+    await fsp.writeFile(paddedPath, paddedPgdmpGz);
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+    try {
+      // 1. BC-29R2-05: must fail closed at preflight with exit 2 and 0 Docker calls
+      const capR205 = createMemoryIo();
+      const codeR205 = await runCli(
+        ['verify', paddedPath, '--out-dir', path.join(tmpDir, 'out-r2-05'), '--json'],
+        capR205.io,
+      );
+      expect(codeR205).toBe(2);
+      expect(capR205.stderr).toContain('PGDMP');
+      const jsonR205 = JSON.parse(capR205.stdout) as { status: string; errorType: string; exitCode: number };
+      expect(jsonR205.status).toBe('ERROR');
+      expect(jsonR205.errorType).toBe('UnsupportedBackupFormatError');
+      expect(jsonR205.exitCode).toBe(2);
+      await expect(fsp.lstat(dockerCallsLog)).rejects.toThrow();
+
+      // 2. BC-29R2-01 end-to-end: verify emits validly signed reports with 0 PII
+      const validSql = path.join(tmpDir, 'trigger-r2-01.sql');
+      await fsp.writeFile(validSql, 'SELECT 1;\n', 'utf8');
+      const outR201 = path.join(tmpDir, 'out-r2-01');
+      const capR201 = createMemoryIo();
+      const codeR201 = await runCli(['verify', validSql, '--out-dir', outR201, '--json'], capR201.io);
+      expect(codeR201).toBe(1);
+
+      const capVerifySig = createMemoryIo();
+      expect(
+        await runCli(
+          [
+            'verify-sig',
+            path.join(outR201, 'backupcert-report.json'),
+            '--pubkey',
+            path.join(outR201, 'backupcert.pub'),
+          ],
+          capVerifySig.io,
+        ),
+      ).toBe(0);
+
+      for (const reportFile of [
+        'backupcert-report.json',
+        'backupcert-report.md',
+        'backupcert-report.html',
+      ]) {
+        const content = await fsp.readFile(path.join(outR201, reportFile), 'utf8');
+        expect(content, reportFile).not.toContain('alice@corp.example');
+        expect(content, reportFile).not.toContain('SSN-123-45-6789');
+        expect(content, reportFile).toContain('[REDACTED]');
+      }
+    } finally {
+      process.env.PATH = prevPath;
+    }
   });
 });

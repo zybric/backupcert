@@ -158,8 +158,8 @@ describe('parseSqlAssertion & evaluateSqlStdout', () => {
   });
 
   it('hardens sanitizeScalarValue with surrogate-pair-safe truncation and strips BiDi/ANSI/NUL controls (P2)', () => {
-    // Strip BiDi controls, ANSI CSI/OSC escapes, and NUL bytes
-    const dirty = '\x1b[31m\x1b]0;title\x07ok\u202e\u2066\x00value\u2069\x1b[0m';
+    // Strip BiDi controls, ANSI CSI/OSC/nF-ESC escapes, and NUL bytes (BC-29R2-P2-2)
+    const dirty = '\x1b[31m\x1b]0;title\x07\x1b(B\x1b(0\x1b#8ok\u202e\u2066\x00value\u2069\x1b[0m';
     expect(sanitizeScalarValue(dirty)).toBe('okvalue');
 
     // Surrogate-pair-safe truncation: 60 ASCII chars + 2-code-unit emoji + extra chars
