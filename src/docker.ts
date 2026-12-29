@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
 import { Readable, Transform } from 'node:stream';
+import { StringDecoder } from 'node:string_decoder';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { evaluateSqlStdout, sanitizeScalarValue } from './assertions.js';
@@ -120,6 +121,11 @@ const MAX_DETAIL_SUFFIX_TAIL_CHARS = 384;
 // characters are fully redacted without crossing path/query/fragment or whitespace delimiters.
 const URL_AUTHORITY_RE = /([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)([^\s/?#"'<>]+)/g;
 
+// Linear O(N) regex for libpq key-value connection string password credentials
+// (both single-quoted values with `\'`/`\\` escapes and unquoted values).
+const LIBPQ_PASSWORD_KV_RE =
+  /(\bpassword[ \t]{0,4}=[ \t]{0,4})('(?:\\[\s\S]|[^'\\\r\n])*'?|[^\s'"\r\n]+)/gi;
+
 function redactSecretsAndUrlCredentials(input: string, secrets: string[]): string {
   let out = input;
   for (const secret of secrets) {
@@ -140,6 +146,9 @@ function redactSecretsAndUrlCredentials(input: string, secrets: string[]): strin
       }
       return `${scheme}[REDACTED]${authority.slice(lastAt)}`;
     });
+  }
+  if (out.toLowerCase().includes('password')) {
+    out = out.replace(LIBPQ_PASSWORD_KV_RE, '$1[REDACTED]');
   }
   return out;
 }
@@ -2289,6 +2298,805 @@ function createNonClosingHandleReadStream(
   };
 }
 
+const MAX_PLAIN_SQL_META_LINE_CHARS = 256;
+const MAX_DOLLAR_TAG_CHARS = 128;
+const PG_DUMP_RESTRICT_LINE_RE = /^\\restrict[ \t]+([A-Za-z0-9]{1,128})[ \t]*$/;
+const PG_DUMP_UNRESTRICT_LINE_RE = /^\\unrestrict[ \t]+([A-Za-z0-9]{1,128})[ \t]*$/;
+
+function isSqlIdentStartChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    code === 0x5f ||
+    code >= 0x80
+  );
+}
+
+function isSqlIdentPartChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x5f ||
+    code === 0x24 ||
+    code >= 0x80
+  );
+}
+
+function isDollarTagPartChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 0x41 && code <= 0x5a) ||
+    (code >= 0x61 && code <= 0x7a) ||
+    (code >= 0x30 && code <= 0x39) ||
+    code === 0x5f ||
+    code >= 0x80
+  );
+}
+
+function extractSafeMetaCommandToken(cmdLine: string): string {
+  let end = 1;
+  while (end < cmdLine.length && end < 32) {
+    const code = cmdLine.charCodeAt(end);
+    if (code <= 0x20 || code >= 0x7f) {
+      break;
+    }
+    if (end === 1 && (cmdLine[end] === '!' || cmdLine[end] === '?' || cmdLine[end] === '.')) {
+      end = 2;
+      break;
+    }
+    if (end > 1 && !/[A-Za-z0-9_-]/.test(cmdLine[end]!)) {
+      break;
+    }
+    end++;
+  }
+  const raw = cmdLine.slice(0, end);
+  return /^\\[\x21-\x7e]{0,31}$/.test(raw) ? raw : '\\<unknown>';
+}
+
+/**
+ * Streaming linear-time O(N) SQL/psql lexical guard for plain SQL and `.sql.gz` restores.
+ *
+ * - Accurately tracks single-quoted strings (`'...'` and `E'...'`, plus legacy
+ *   `standard_conforming_strings = off`), double-quoted identifiers, `$tag$...$tag$`
+ *   dollar-quoted strings, `--` line comments, nested `/* ... *\/` block comments,
+ *   and `COPY ... FROM stdin; ... \.` data blocks across arbitrary chunk boundaries.
+ * - Rejects disallowed unquoted top-level `psql` backslash meta-commands (`\!`, `\q`,
+ *   `\unset`, `\set`, `\o`, `\i`, `\gexec`, `\watch`, `\echo`, etc.) before they reach `psql`.
+ * - When `supersedePgDumpRestrict` is true (container `psql` supports native `\restrict`),
+ *   safely supersedes legitimate paired PG 16.10+/17.6+/18+/19+ `pg_dump` `\restrict <key>` /
+ *   `\unrestrict <key>` lines with SQL comments so BackupCert's stronger outer `\restrict`
+ *   covers the entire untrusted stream, and fails closed on nested/mismatched/unclosed keys.
+ * - Rejects unterminated `COPY ... FROM stdin;` blocks at EOF.
+ */
+export function createPlainSqlRestoreGuard(options: {
+  supersedePgDumpRestrict: boolean;
+  eofPrefix?: Buffer;
+  eofTrailer?: Buffer;
+  onComplete?: () => void;
+}): Transform {
+  type LexState =
+    | 'normal'
+    | 'single_quote'
+    | 'double_quote'
+    | 'dollar_quote'
+    | 'line_comment'
+    | 'block_comment'
+    | 'copy_wait_eol'
+    | 'copy_data'
+    | 'backslash_line';
+
+  const decoder = new StringDecoder('utf8');
+  let state: LexState = 'normal';
+  let sawAnyData = false;
+  let checkedBom = false;
+  let prefixEmitted = false;
+
+  // Normal-state tiny lookahead / lexical trackers
+  let atLineStart = true;
+  let prevWasIdentChar = false;
+  let pendingDash = false;
+  let pendingSlash = false;
+  let pendingEscapeE = false;
+  let pendingDollar: string | null = null;
+
+  // Quote / comment trackers
+  let standardConformingStrings = true;
+  let singleQuoteEscape = false;
+  let pendingQuoteBackslash = false;
+  let pendingSingleQuoteClose = false;
+  let pendingDoubleQuoteClose = false;
+  let dollarTag = '';
+  let dollarMatchPos = 0;
+  let blockCommentDepth = 0;
+  let pendingCommentSlash = false;
+  let pendingCommentStar = false;
+
+  // Statement trackers (COPY ... FROM stdin; and standard_conforming_strings toggles)
+  let parenDepth = 0;
+  let currentWord = '';
+  let stmtFirstWord = '';
+  let copySawFrom = false;
+  let copyIsFromStdin = false;
+  let sawScsIdent = false;
+  let pendingScsValue: boolean | null = null;
+  let setConfigStage: 0 | 1 | 2 | 3 = 0;
+  let setConfigArgBuf = '';
+  let setConfigCapturingQuote = false;
+  let scsCapturingQuote = false;
+  let scsQuoteBuf = '';
+
+  // COPY data line state: 0=line start, 1=saw '\', 2=saw '\.', 3=saw '\.\r', -1=other
+  let copyLineState: -1 | 0 | 1 | 2 | 3 = 0;
+
+  // Backslash command buffering
+  let backslashAtLineStart = false;
+  let backslashBuf = '';
+  let activeDumpRestrictKey: string | null = null;
+
+  const resetStatementTracking = () => {
+    currentWord = '';
+    stmtFirstWord = '';
+    copySawFrom = false;
+    copyIsFromStdin = false;
+    parenDepth = 0;
+    sawScsIdent = false;
+    pendingScsValue = null;
+    setConfigStage = 0;
+    setConfigArgBuf = '';
+    setConfigCapturingQuote = false;
+    scsCapturingQuote = false;
+    scsQuoteBuf = '';
+  };
+
+  const parseBooleanSqlSetting = (val: string): boolean | null => {
+    const lower = val.trim().toLowerCase();
+    if (lower === 'off' || lower === 'false' || lower === '0' || lower === 'no') {
+      return false;
+    }
+    if (lower === 'on' || lower === 'true' || lower === '1' || lower === 'yes') {
+      return true;
+    }
+    return null;
+  };
+
+  const finishWord = () => {
+    if (currentWord.length === 0) {
+      return;
+    }
+    const wordLower = currentWord.toLowerCase();
+    currentWord = '';
+
+    if (wordLower === 'set_config') {
+      setConfigStage = 1;
+    }
+
+    if (parenDepth === 0) {
+      if (stmtFirstWord === '') {
+        stmtFirstWord = wordLower;
+      } else if (stmtFirstWord === 'copy') {
+        if (wordLower === 'from' && !copyIsFromStdin) {
+          copySawFrom = true;
+        } else if (copySawFrom && !copyIsFromStdin) {
+          if (wordLower === 'stdin') {
+            copyIsFromStdin = true;
+          }
+          copySawFrom = false;
+        }
+      } else if (stmtFirstWord === 'set') {
+        if (wordLower === 'standard_conforming_strings') {
+          sawScsIdent = true;
+        } else if (sawScsIdent && wordLower !== 'to') {
+          const parsed = parseBooleanSqlSetting(wordLower);
+          if (parsed !== null) {
+            pendingScsValue = parsed;
+          }
+          sawScsIdent = false;
+        }
+      }
+    }
+  };
+
+  const evaluateBackslashCommand = (
+    rawLine: string,
+    hadNewline: boolean,
+  ): { ok: true; replacement: string | null } | { ok: false; error: Error } => {
+    const cmdLine = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (backslashAtLineStart) {
+      const restrictMatch = PG_DUMP_RESTRICT_LINE_RE.exec(cmdLine);
+      if (restrictMatch) {
+        const key = restrictMatch[1]!;
+        if (options.supersedePgDumpRestrict) {
+          if (activeDumpRestrictKey !== null) {
+            return {
+              ok: false,
+              error: new Error(
+                'Nested or unclosed \\restrict meta-command rejected in plain SQL backup stream',
+              ),
+            };
+          }
+          activeDumpRestrictKey = key;
+          return {
+            ok: true,
+            replacement: `-- [backupcert: superseded pg_dump restrict]${hadNewline ? '\n' : ''}`,
+          };
+        }
+        return { ok: true, replacement: null };
+      }
+
+      const unrestrictMatch = PG_DUMP_UNRESTRICT_LINE_RE.exec(cmdLine);
+      if (unrestrictMatch) {
+        const key = unrestrictMatch[1]!;
+        if (options.supersedePgDumpRestrict) {
+          if (activeDumpRestrictKey === null || activeDumpRestrictKey !== key) {
+            return {
+              ok: false,
+              error: new Error(
+                'Unexpected or mismatched \\unrestrict meta-command rejected in plain SQL backup stream',
+              ),
+            };
+          }
+          activeDumpRestrictKey = null;
+          return {
+            ok: true,
+            replacement: `-- [backupcert: superseded pg_dump unrestrict]${hadNewline ? '\n' : ''}`,
+          };
+        }
+        return { ok: true, replacement: null };
+      }
+    }
+
+    const token = extractSafeMetaCommandToken(cmdLine);
+    return {
+      ok: false,
+      error: new Error(
+        `Disallowed psql meta-command "${token}" rejected in plain SQL backup stream`,
+      ),
+    };
+  };
+
+  const processText = (
+    text: string,
+    outParts: string[],
+  ): Error | null => {
+    let segStart = 0;
+
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!;
+
+      if (state === 'copy_data') {
+        if (ch === '\n') {
+          if (copyLineState === 2 || copyLineState === 3) {
+            state = 'normal';
+            atLineStart = true;
+            prevWasIdentChar = false;
+            copyLineState = 0;
+            resetStatementTracking();
+          } else {
+            copyLineState = 0;
+          }
+        } else if (copyLineState === 0) {
+          copyLineState = ch === '\\' ? 1 : -1;
+        } else if (copyLineState === 1) {
+          copyLineState = ch === '.' ? 2 : -1;
+        } else if (copyLineState === 2) {
+          copyLineState = ch === '\r' ? 3 : -1;
+        } else {
+          copyLineState = -1;
+        }
+        continue;
+      }
+
+      if (state === 'backslash_line') {
+        if (ch === '\n') {
+          const res = evaluateBackslashCommand(backslashBuf, true);
+          if (!res.ok) {
+            return res.error;
+          }
+          if (res.replacement !== null) {
+            outParts.push(res.replacement);
+          } else {
+            outParts.push(`${backslashBuf}\n`);
+          }
+          backslashBuf = '';
+          state = 'normal';
+          atLineStart = true;
+          prevWasIdentChar = false;
+          segStart = i + 1;
+          continue;
+        }
+        backslashBuf += ch;
+        if (backslashBuf.length > MAX_PLAIN_SQL_META_LINE_CHARS) {
+          const res = evaluateBackslashCommand(backslashBuf, false);
+          return res.ok
+            ? new Error('Disallowed psql meta-command rejected in plain SQL backup stream')
+            : res.error;
+        }
+        continue;
+      }
+
+      if (state === 'copy_wait_eol') {
+        if (ch === '\n') {
+          pendingDash = false;
+          state = 'copy_data';
+          copyLineState = 0;
+          continue;
+        }
+        if (pendingDash) {
+          pendingDash = false;
+          if (ch === '-') {
+            // Inline `--` comment after `COPY ... FROM stdin;` until `\n`
+            while (i + 1 < text.length && text[i + 1] !== '\n') {
+              i++;
+            }
+            continue;
+          }
+        }
+        if (ch === '-') {
+          pendingDash = true;
+          continue;
+        }
+        if (ch === '\\') {
+          if (i > segStart) {
+            outParts.push(text.slice(segStart, i));
+          }
+          backslashAtLineStart = false;
+          backslashBuf = '\\';
+          state = 'backslash_line';
+          segStart = i + 1;
+          continue;
+        }
+        continue;
+      }
+
+      if (state === 'line_comment') {
+        if (ch === '\n') {
+          state = 'normal';
+          atLineStart = true;
+          prevWasIdentChar = false;
+        }
+        continue;
+      }
+
+      if (state === 'block_comment') {
+        if (pendingCommentSlash) {
+          pendingCommentSlash = false;
+          if (ch === '*') {
+            blockCommentDepth++;
+            continue;
+          }
+        }
+        if (pendingCommentStar) {
+          pendingCommentStar = false;
+          if (ch === '/') {
+            blockCommentDepth--;
+            if (blockCommentDepth === 0) {
+              state = 'normal';
+              prevWasIdentChar = false;
+            }
+            continue;
+          }
+        }
+        if (ch === '/') {
+          pendingCommentSlash = true;
+        } else if (ch === '*') {
+          pendingCommentStar = true;
+        }
+        continue;
+      }
+
+      if (state === 'dollar_quote') {
+        if (ch === dollarTag[dollarMatchPos]) {
+          dollarMatchPos++;
+          if (dollarMatchPos === dollarTag.length) {
+            state = 'normal';
+            dollarTag = '';
+            dollarMatchPos = 0;
+            prevWasIdentChar = false;
+          }
+        } else {
+          dollarMatchPos = ch === '$' ? 1 : 0;
+        }
+        continue;
+      }
+
+      if (state === 'double_quote') {
+        if (pendingDoubleQuoteClose) {
+          pendingDoubleQuoteClose = false;
+          if (ch === '"') {
+            continue;
+          }
+          state = 'normal';
+          prevWasIdentChar = true;
+          i--;
+          continue;
+        }
+        if (ch === '"') {
+          pendingDoubleQuoteClose = true;
+        }
+        continue;
+      }
+
+      if (state === 'single_quote') {
+        if (pendingQuoteBackslash) {
+          pendingQuoteBackslash = false;
+          if ((scsCapturingQuote || setConfigCapturingQuote) && (scsQuoteBuf.length < 40 || setConfigArgBuf.length < 40)) {
+            if (scsCapturingQuote && scsQuoteBuf.length < 40) scsQuoteBuf += ch;
+            if (setConfigCapturingQuote && setConfigArgBuf.length < 40) setConfigArgBuf += ch;
+          }
+          continue;
+        }
+        if (pendingSingleQuoteClose) {
+          pendingSingleQuoteClose = false;
+          if (ch === "'") {
+            continue;
+          }
+          if (scsCapturingQuote) {
+            const parsed = parseBooleanSqlSetting(scsQuoteBuf);
+            if (parsed !== null) {
+              pendingScsValue = parsed;
+            }
+            scsCapturingQuote = false;
+            scsQuoteBuf = '';
+          }
+          if (setConfigCapturingQuote) {
+            if (setConfigStage === 2) {
+              setConfigStage =
+                setConfigArgBuf.trim().toLowerCase() === 'standard_conforming_strings' ? 3 : 0;
+            } else if (setConfigStage === 3) {
+              const parsed = parseBooleanSqlSetting(setConfigArgBuf);
+              if (parsed !== null) {
+                pendingScsValue = parsed;
+              }
+              setConfigStage = 0;
+            }
+            setConfigCapturingQuote = false;
+            setConfigArgBuf = '';
+          }
+          state = 'normal';
+          prevWasIdentChar = false;
+          i--;
+          continue;
+        }
+        if (singleQuoteEscape && ch === '\\') {
+          pendingQuoteBackslash = true;
+          continue;
+        }
+        if (ch === "'") {
+          pendingSingleQuoteClose = true;
+          continue;
+        }
+        if (scsCapturingQuote && scsQuoteBuf.length < 40) {
+          scsQuoteBuf += ch;
+        }
+        if (setConfigCapturingQuote && setConfigArgBuf.length < 40) {
+          setConfigArgBuf += ch;
+        }
+        continue;
+      }
+
+      // state === 'normal'
+      if (pendingDollar !== null) {
+        if (ch === '$') {
+          dollarTag = `${pendingDollar}$`;
+          pendingDollar = null;
+          dollarMatchPos = 0;
+          state = 'dollar_quote';
+          atLineStart = false;
+          prevWasIdentChar = false;
+          copySawFrom = false;
+          continue;
+        }
+        if (
+          (pendingDollar.length === 1 ? isSqlIdentStartChar(ch) : isDollarTagPartChar(ch)) &&
+          pendingDollar.length <= MAX_DOLLAR_TAG_CHARS
+        ) {
+          pendingDollar += ch;
+          continue;
+        }
+        // Not a dollar-quote (e.g. $1 positional parameter) — abandon pendingDollar and re-process `ch`
+        pendingDollar = null;
+        prevWasIdentChar = false;
+        i--;
+        continue;
+      }
+
+      if (pendingDash) {
+        pendingDash = false;
+        if (ch === '-') {
+          state = 'line_comment';
+          atLineStart = false;
+          continue;
+        }
+        i--;
+        continue;
+      }
+
+      if (pendingSlash) {
+        pendingSlash = false;
+        if (ch === '*') {
+          state = 'block_comment';
+          blockCommentDepth = 1;
+          pendingCommentSlash = false;
+          pendingCommentStar = false;
+          atLineStart = false;
+          continue;
+        }
+        i--;
+        continue;
+      }
+
+      if (pendingEscapeE) {
+        pendingEscapeE = false;
+        if (ch === "'") {
+          currentWord = '';
+          state = 'single_quote';
+          singleQuoteEscape = true;
+          pendingQuoteBackslash = false;
+          pendingSingleQuoteClose = false;
+          copySawFrom = false;
+          atLineStart = false;
+          if (sawScsIdent) {
+            scsCapturingQuote = true;
+            scsQuoteBuf = '';
+            sawScsIdent = false;
+          } else if (setConfigStage === 2 || setConfigStage === 3) {
+            setConfigCapturingQuote = true;
+            setConfigArgBuf = '';
+          }
+          continue;
+        }
+        // The 'E'/'e' was just a regular identifier character; let normal handling continue for `ch`
+      }
+
+      if (ch === '\\') {
+        finishWord();
+        if (i > segStart) {
+          outParts.push(text.slice(segStart, i));
+        }
+        backslashAtLineStart = atLineStart;
+        backslashBuf = '\\';
+        state = 'backslash_line';
+        segStart = i + 1;
+        continue;
+      }
+
+      if (ch === '\n') {
+        finishWord();
+        atLineStart = true;
+        prevWasIdentChar = false;
+        continue;
+      }
+
+      if (ch === ' ' || ch === '\t' || ch === '\r') {
+        finishWord();
+        prevWasIdentChar = false;
+        continue;
+      }
+
+      if (ch === '-') {
+        finishWord();
+        pendingDash = true;
+        atLineStart = false;
+        prevWasIdentChar = false;
+        continue;
+      }
+
+      if (ch === '/') {
+        finishWord();
+        pendingSlash = true;
+        atLineStart = false;
+        prevWasIdentChar = false;
+        continue;
+      }
+
+      if (ch === "'") {
+        finishWord();
+        state = 'single_quote';
+        singleQuoteEscape = !standardConformingStrings;
+        pendingQuoteBackslash = false;
+        pendingSingleQuoteClose = false;
+        copySawFrom = false;
+        atLineStart = false;
+        prevWasIdentChar = false;
+        if (sawScsIdent) {
+          scsCapturingQuote = true;
+          scsQuoteBuf = '';
+          sawScsIdent = false;
+        } else if (setConfigStage === 2 || setConfigStage === 3) {
+          setConfigCapturingQuote = true;
+          setConfigArgBuf = '';
+        }
+        continue;
+      }
+
+      if (ch === '"') {
+        finishWord();
+        state = 'double_quote';
+        pendingDoubleQuoteClose = false;
+        copySawFrom = false;
+        atLineStart = false;
+        prevWasIdentChar = false;
+        continue;
+      }
+
+      if (ch === '$' && !prevWasIdentChar) {
+        finishWord();
+        pendingDollar = '$';
+        atLineStart = false;
+        continue;
+      }
+
+      if (ch === '(') {
+        finishWord();
+        if (setConfigStage === 1) {
+          setConfigStage = 2;
+        }
+        parenDepth++;
+        atLineStart = false;
+        prevWasIdentChar = false;
+        continue;
+      }
+
+      if (ch === ')') {
+        finishWord();
+        if (parenDepth > 0) {
+          parenDepth--;
+        }
+        if (setConfigStage > 0) {
+          setConfigStage = 0;
+        }
+        atLineStart = false;
+        prevWasIdentChar = false;
+        continue;
+      }
+
+      if (ch === ';') {
+        finishWord();
+        if (pendingScsValue !== null) {
+          standardConformingStrings = pendingScsValue;
+        }
+        const enterCopy = stmtFirstWord === 'copy' && copyIsFromStdin;
+        resetStatementTracking();
+        atLineStart = false;
+        prevWasIdentChar = false;
+        if (enterCopy) {
+          state = 'copy_wait_eol';
+        }
+        continue;
+      }
+
+      if (isSqlIdentPartChar(ch)) {
+        if (!prevWasIdentChar && (ch === 'E' || ch === 'e')) {
+          pendingEscapeE = true;
+        }
+        if (currentWord.length < 40) {
+          currentWord += ch;
+        }
+        prevWasIdentChar = true;
+        atLineStart = false;
+        continue;
+      }
+
+      finishWord();
+      atLineStart = false;
+      prevWasIdentChar = false;
+    }
+
+    if (state !== 'backslash_line' && segStart < text.length) {
+      outParts.push(text.slice(segStart));
+    }
+
+    return null;
+  };
+
+  return new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      if (chunk.length === 0) {
+        callback();
+        return;
+      }
+      sawAnyData = true;
+      let text = decoder.write(chunk);
+      if (!checkedBom && text.length > 0) {
+        checkedBom = true;
+        if (options.supersedePgDumpRestrict && text.charCodeAt(0) === 0xfeff) {
+          text = text.slice(1);
+        }
+      }
+      if (!prefixEmitted) {
+        prefixEmitted = true;
+        if (options.eofPrefix && options.eofPrefix.length > 0) {
+          this.push(options.eofPrefix);
+        }
+      }
+      if (text.length === 0) {
+        callback();
+        return;
+      }
+      const outParts: string[] = [];
+      const err = processText(text, outParts);
+      if (err) {
+        callback(err);
+        return;
+      }
+      if (outParts.length > 0) {
+        this.push(Buffer.from(outParts.join(''), 'utf8'));
+      }
+      callback();
+    },
+    flush(callback) {
+      const tail = decoder.end();
+      const outParts: string[] = [];
+      if (tail.length > 0) {
+        if (!checkedBom) {
+          checkedBom = true;
+        }
+        if (!prefixEmitted) {
+          prefixEmitted = true;
+          if (options.eofPrefix && options.eofPrefix.length > 0) {
+            this.push(options.eofPrefix);
+          }
+        }
+        const err = processText(tail, outParts);
+        if (err) {
+          callback(err);
+          return;
+        }
+      }
+
+      // Handle EOF while in backslash_line (file ended without trailing newline)
+      if (state === 'backslash_line') {
+        const res = evaluateBackslashCommand(backslashBuf, false);
+        if (!res.ok) {
+          callback(res.error);
+          return;
+        }
+        if (res.replacement !== null) {
+          outParts.push(res.replacement);
+        } else {
+          outParts.push(backslashBuf);
+        }
+        backslashBuf = '';
+        state = 'normal';
+      }
+
+      if (state === 'copy_data' && (copyLineState === 2 || copyLineState === 3)) {
+        state = 'normal';
+      }
+
+      if (state === 'copy_data' || state === 'copy_wait_eol') {
+        callback(
+          new Error(
+            'Unterminated COPY ... FROM stdin block before end of plain SQL backup stream',
+          ),
+        );
+        return;
+      }
+
+      if (options.supersedePgDumpRestrict && activeDumpRestrictKey !== null) {
+        callback(
+          new Error(
+            'Unterminated pg_dump \\restrict block before end of plain SQL backup stream',
+          ),
+        );
+        return;
+      }
+
+      if (outParts.length > 0) {
+        this.push(Buffer.from(outParts.join(''), 'utf8'));
+      }
+      if (sawAnyData && options.eofTrailer && options.eofTrailer.length > 0) {
+        this.push(options.eofTrailer);
+      }
+      options.onComplete?.();
+      callback();
+    },
+  });
+}
+
 export const DEFAULT_MAX_GZIP_DECOMPRESSED_BYTES = 10 * 1024 * 1024 * 1024;
 export const DEFAULT_MAX_GZIP_EXPANSION_RATIO = 100;
 export const DEFAULT_MIN_GZIP_RATIO_CHECK_BYTES = 16 * 1024 * 1024;
@@ -2309,7 +3117,9 @@ export async function streamHandleWithSha256(
     maxDecompressedBytes?: number;
     maxExpansionRatio?: number;
     minRatioCheckBytes?: number;
+    eofPrefix?: Buffer;
     eofTrailer?: Buffer;
+    plainSqlGuard?: { supersedePgDumpRestrict: boolean };
     onError?: (err: Error) => void;
   },
 ): Promise<{
@@ -2333,6 +3143,18 @@ export async function streamHandleWithSha256(
 
   const { stream: fileStream, waitIdle } = createNonClosingHandleReadStream(fh);
   const gunzipStream = options?.gzipped ? zlib.createGunzip({ chunkSize: 64 * 1024 }) : null;
+  const sqlGuard = options?.plainSqlGuard
+    ? createPlainSqlRestoreGuard({
+        supersedePgDumpRestrict: options.plainSqlGuard.supersedePgDumpRestrict,
+        eofPrefix: options.eofPrefix,
+        eofTrailer: options.eofTrailer,
+        onComplete: () => {
+          if (!stopped && !errorReported && hashStreamFinished) {
+            streamCompletedCleanly = true;
+          }
+        },
+      })
+    : null;
   const hashingTap = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       if (stopped) {
@@ -2349,7 +3171,7 @@ export async function streamHandleWithSha256(
     flush(callback) {
       if (!stopped && !errorReported) {
         hashStreamFinished = true;
-        if (!gunzipStream) {
+        if (!gunzipStream && !sqlGuard) {
           streamCompletedCleanly = true;
           if (options?.eofTrailer && outputBytes > 0) {
             this.push(options.eofTrailer);
@@ -2446,7 +3268,7 @@ export async function streamHandleWithSha256(
           inspectedHeader = true;
           this.push(combined);
         }
-        if (!stopped && !errorReported && hashStreamFinished) {
+        if (!stopped && !errorReported && hashStreamFinished && !sqlGuard) {
           streamCompletedCleanly = true;
           if (options?.eofTrailer && outputBytes > 0) {
             this.push(options.eofTrailer);
@@ -2467,6 +3289,9 @@ export async function streamHandleWithSha256(
     if (gzipGuard) {
       gzipGuard.unpipe();
     }
+    if (sqlGuard) {
+      sqlGuard.unpipe();
+    }
     fileStream.destroy();
     hashingTap.destroy();
     if (gunzipStream) {
@@ -2474,6 +3299,9 @@ export async function streamHandleWithSha256(
     }
     if (gzipGuard) {
       gzipGuard.destroy();
+    }
+    if (sqlGuard) {
+      sqlGuard.destroy();
     }
   };
 
@@ -2494,6 +3322,12 @@ export async function streamHandleWithSha256(
     reportError(err);
   });
 
+  if (sqlGuard) {
+    sqlGuard.on('error', (err) => {
+      reportError(err);
+    });
+  }
+
   if (gunzipStream && gzipGuard) {
     gunzipStream.on('error', (err) => {
       reportError(new Error(`Failed to decompress gzipped SQL backup: ${err.message}`));
@@ -2501,7 +3335,13 @@ export async function streamHandleWithSha256(
     gzipGuard.on('error', (err) => {
       reportError(err);
     });
-    fileStream.pipe(hashingTap).pipe(gunzipStream).pipe(gzipGuard).pipe(destination);
+    if (sqlGuard) {
+      fileStream.pipe(hashingTap).pipe(gunzipStream).pipe(gzipGuard).pipe(sqlGuard).pipe(destination);
+    } else {
+      fileStream.pipe(hashingTap).pipe(gunzipStream).pipe(gzipGuard).pipe(destination);
+    }
+  } else if (sqlGuard) {
+    fileStream.pipe(hashingTap).pipe(sqlGuard).pipe(destination);
   } else {
     fileStream.pipe(hashingTap).pipe(destination);
   }
@@ -2524,6 +3364,29 @@ export async function streamHandleWithSha256(
   };
 }
 
+export function formatExpectedEofSentinelLine(eofSentinel: string): string {
+  return `${eofSentinel} 1`;
+}
+
+export function buildPlainSqlEofTrailer(eofSentinel: string): Buffer {
+  return Buffer.from(
+    `\n;\nDISCARD ALL;\n\\echo ${eofSentinel} :ON_ERROR_STOP\n`,
+    'utf8',
+  );
+}
+
+const PSQL_RAW_STDERR_ERROR_LINE_RE =
+  /^(?:(?:ERROR|FATAL|PANIC):|psql:(?:[^\r\n:]{0,256}:\d+:)?\s{0,16}(?:ERROR|FATAL|PANIC|error):)/;
+
+/**
+ * Detects top-level or `psql:`-prefixed PostgreSQL `ERROR:`, `FATAL:`, `PANIC:`,
+ * or `psql: ... error:` diagnostic lines on raw stderr. Evaluated per-line during
+ * streaming so 2 MiB stderr buffer truncation cannot mask errors on exit-0 restores.
+ */
+export function isPsqlRawStderrErrorLine(line: string): boolean {
+  return PSQL_RAW_STDERR_ERROR_LINE_RE.test(line.slice(0, MAX_HEADER_SCAN_CHARS));
+}
+
 export function hasTrailingEofSentinel(stdoutTail: string, sentinel: string): boolean {
   const lines = stdoutTail.replace(/\r\n?/g, '\n').split('\n');
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -2544,7 +3407,11 @@ async function streamHandleToDocker(
   options: {
     env?: NodeJS.ProcessEnv;
     gzipped: boolean;
-    eofSentinel?: string;
+    eofPrefix?: Buffer;
+    eofTrailer?: Buffer;
+    expectedEofLine?: string;
+    plainSqlGuard?: { supersedePgDumpRestrict: boolean };
+    failOnStderrPgError?: boolean;
     timeoutMs: number;
     timeoutLabel: string;
   },
@@ -2566,10 +3433,42 @@ async function streamHandleToDocker(
     const stderrChunks: Buffer[] = [];
     let stderrBytes = 0;
     let stderrTruncated = false;
+    let rawStderrHadPgError = false;
+    let rawStderrLineHead = '';
+    let rawStderrLineCapped = false;
+    const stderrLineDecoder = new StringDecoder('utf8');
     let timedOut = false;
     let streamError: Error | null = null;
     let stdinBrokenPipe = false;
     const maxCapture = 2 * 1024 * 1024;
+
+    const scanRawStderrText = (text: string): void => {
+      if (rawStderrHadPgError || text.length === 0) {
+        return;
+      }
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i]!;
+        if (ch === '\n' || ch === '\r') {
+          if (rawStderrLineHead.length > 0 && isPsqlRawStderrErrorLine(rawStderrLineHead)) {
+            rawStderrHadPgError = true;
+            return;
+          }
+          rawStderrLineHead = '';
+          rawStderrLineCapped = false;
+          continue;
+        }
+        if (!rawStderrLineCapped) {
+          rawStderrLineHead += ch;
+          if (rawStderrLineHead.length >= MAX_HEADER_SCAN_CHARS) {
+            rawStderrLineCapped = true;
+            if (isPsqlRawStderrErrorLine(rawStderrLineHead)) {
+              rawStderrHadPgError = true;
+              return;
+            }
+          }
+        }
+      }
+    };
 
     const timer = setTimeout(() => {
       timedOut = true;
@@ -2602,6 +3501,9 @@ async function streamHandleToDocker(
     });
 
     child.stderr.on('data', (chunk: Buffer) => {
+      if (options.failOnStderrPgError && !rawStderrHadPgError) {
+        scanRawStderrText(stderrLineDecoder.write(chunk));
+      }
       if (stderrBytes < maxCapture) {
         const remaining = maxCapture - stderrBytes;
         if (chunk.length <= remaining) {
@@ -2617,13 +3519,11 @@ async function streamHandleToDocker(
       }
     });
 
-    const eofTrailer = options.eofSentinel
-      ? Buffer.from(`\n\\echo ${options.eofSentinel}\n`, 'utf8')
-      : undefined;
-
     const streamerPromise = streamHandleWithSha256(fh, child.stdin, {
       gzipped: options.gzipped,
-      eofTrailer,
+      eofPrefix: options.eofPrefix,
+      eofTrailer: options.eofTrailer,
+      plainSqlGuard: options.plainSqlGuard,
       onError: (err) => {
         if (!streamError) {
           streamError = err;
@@ -2653,6 +3553,12 @@ async function streamHandleToDocker(
 
     child.on('close', (code) => {
       clearTimeout(timer);
+      if (options.failOnStderrPgError && !rawStderrHadPgError) {
+        scanRawStderrText(stderrLineDecoder.end());
+        if (rawStderrLineHead.length > 0 && isPsqlRawStderrErrorLine(rawStderrLineHead)) {
+          rawStderrHadPgError = true;
+        }
+      }
       void streamerPromise
         .then(async (streamer) => {
           const completed = streamer.isCompleted();
@@ -2677,13 +3583,27 @@ async function streamHandleToDocker(
             });
             return;
           }
+          if (code === 0 && options.failOnStderrPgError && rawStderrHadPgError) {
+            const detail =
+              'Restore process exited 0 despite PostgreSQL ERROR/FATAL/PANIC reported on stderr';
+            const existingStderr = Buffer.concat(stderrChunks).toString('utf8').trim();
+            resolve({
+              exitCode: 1,
+              stdout: stdoutTail,
+              stderr: existingStderr ? `${existingStderr}\n${detail}` : detail,
+              stderrTruncated,
+              ...digest,
+              outputBytes,
+            });
+            return;
+          }
           if (code === 0 && (!completed || !stdinCompleted)) {
             const detail = 'Restore process exited before consuming the entire backup stream';
             const existingStderr = Buffer.concat(stderrChunks).toString('utf8').trim();
             resolve({
               exitCode: 1,
               stdout: stdoutTail,
-              stderr: existingStderr ? `${detail}\n${existingStderr}` : detail,
+              stderr: existingStderr ? `${existingStderr}\n${detail}` : detail,
               stderrTruncated,
               ...digest,
               outputBytes,
@@ -2692,17 +3612,17 @@ async function streamHandleToDocker(
           }
           if (
             code === 0 &&
-            options.eofSentinel &&
+            options.expectedEofLine &&
             outputBytes > 0 &&
-            !hasTrailingEofSentinel(stdoutTail, options.eofSentinel)
+            !hasTrailingEofSentinel(stdoutTail, options.expectedEofLine)
           ) {
             const detail =
-              'Restore process exited without confirming end-of-stream EOF sentinel (early \\q exit, unterminated COPY/quote/comment, or truncated stream)';
+              'Restore process exited without confirming end-of-stream EOF sentinel and ON_ERROR_STOP=1 (early \\q exit, ON_ERROR_STOP override, open transaction, unterminated COPY/quote/comment, or truncated stream)';
             const existingStderr = Buffer.concat(stderrChunks).toString('utf8').trim();
             resolve({
               exitCode: 1,
               stdout: stdoutTail,
-              stderr: existingStderr ? `${detail}\n${existingStderr}` : detail,
+              stderr: existingStderr ? `${existingStderr}\n${detail}` : detail,
               stderrTruncated,
               ...digest,
               outputBytes,
@@ -2997,7 +3917,11 @@ const TIMESCALEDB_COMPRESSED_HYPERTABLE_RES: readonly RegExp[] = [
 const PG_VERSION_MISMATCH_RES: readonly RegExp[] = [
   /unsupported version \([^)\n]{1,32}\) in file header/i,
   /^unrecognized configuration parameter "(?:transaction_timeout|idle_session_timeout|default_table_access_method|restrict_key)"/i,
+  /invalid command \\restrict/i,
 ];
+
+const PG_PSQL_INVALID_RESTRICT_RE =
+  /^(?:psql:(?:[^\r\n:]{0,256}:\d+:)?\s{0,16}(?:error:\s{0,16})?)?invalid command \\restrict\b/i;
 
 /**
  * Classifies verified PostgreSQL restore failure classes strictly from already-sanitized
@@ -3020,7 +3944,8 @@ export function classifyRestoreDiagnostics(sanitizedStderr: string): RestoreFail
       continue;
     }
 
-    if (PG_RESTORE_ARCHIVER_VERSION_RE.test(line.slice(0, MAX_HEADER_SCAN_CHARS))) {
+    const lineHead = line.slice(0, MAX_HEADER_SCAN_CHARS);
+    if (PG_RESTORE_ARCHIVER_VERSION_RE.test(lineHead) || PG_PSQL_INVALID_RESTRICT_RE.test(lineHead)) {
       matched.add('pg_version_mismatch');
       continue;
     }
@@ -3072,6 +3997,52 @@ export interface RestoreBackupResult {
   sizeBytes: number;
 }
 
+/**
+ * Probes whether the container's `psql` binary enforces native `\restrict` / `\unrestrict`
+ * meta-command locking (PostgreSQL 13.22+, 14.19+, 15.14+, 16.10+, 17.6+, 18+, 19+).
+ * Verifies that a meta-command inside `\restrict` is actually suppressed before `\unrestrict`.
+ */
+export async function probePsqlRestrictSupport(
+  container: EphemeralContainer,
+  timeoutMs: number,
+): Promise<boolean> {
+  const probeKey = `bcprobe${crypto.randomBytes(8).toString('hex')}`;
+  const blockedMarker = `bc_blocked_${crypto.randomBytes(6).toString('hex')}`;
+  const ackMarker = `bc_ack_${crypto.randomBytes(6).toString('hex')}`;
+  const probeScript = `\\restrict ${probeKey}\n\\echo ${blockedMarker}\n\\unrestrict ${probeKey}\n\\echo ${ackMarker}\n`;
+  try {
+    const res = await runProcess(
+      'docker',
+      [
+        'exec',
+        '-i',
+        '-u',
+        PG_USER,
+        '-e',
+        'PGPASSWORD',
+        container.containerId,
+        'psql',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        PG_USER,
+        '-d',
+        PG_DB,
+        '-X',
+        '-q',
+      ],
+      {
+        timeoutMs: Math.min(10000, timeoutMs),
+        env: { PGPASSWORD: container.password },
+        stdinText: probeScript,
+      },
+    );
+    return res.exitCode === 0 && res.stdout.trim() === ackMarker;
+  } catch {
+    return false;
+  }
+}
+
 export async function restoreBackupIntoContainer(
   container: EphemeralContainer,
   backupSource: string | fsp.FileHandle,
@@ -3110,9 +4081,25 @@ export async function restoreBackupIntoContainer(
 
     if (format === 'plain' || format === 'plain-gz') {
       const eofSentinel = `backupcert_eof_${crypto.randomBytes(16).toString('hex')}`;
-      const res = await streamHandleToDocker(
-        fh,
-        [
+      const expectedEofLine = formatExpectedEofSentinelLine(eofSentinel);
+      const supportsRestrict = await probePsqlRestrictSupport(
+        container,
+        remainingTimeoutMs(restoreDeadlineMs),
+      );
+
+      let dockerArgs: string[];
+      let eofPrefix: Buffer | undefined;
+      let eofTrailer: Buffer;
+
+      if (supportsRestrict) {
+        // Native psql \restrict locks out all backslash meta-commands inside the untrusted stream,
+        // and the EOF sentinel is delivered out-of-band via `-c` after `-f -` so stdin never
+        // contains the sentinel. Unterminated COPY/quotes/comments leave \restrict active so the
+        // trailing `-c \echo` fails closed, and `-c DISCARD ALL;` fails inside any open transaction.
+        const restrictKey = crypto.randomBytes(16).toString('hex');
+        eofPrefix = Buffer.from(`\\restrict ${restrictKey}\n`, 'utf8');
+        eofTrailer = Buffer.from(`\n;\n\\unrestrict ${restrictKey}\n`, 'utf8');
+        dockerArgs = [
           'exec',
           '-i',
           '-u',
@@ -3128,15 +4115,48 @@ export async function restoreBackupIntoContainer(
           '-d',
           PG_DB,
           ...spec.flags,
-        ],
-        {
-          env: { PGPASSWORD: container.password },
-          gzipped: format === 'plain-gz',
-          eofSentinel,
-          timeoutMs,
-          timeoutLabel: 'Database restore',
-        },
-      );
+          '-f',
+          '-',
+          '-c',
+          'DISCARD ALL;',
+          '-c',
+          `\\echo ${eofSentinel} :ON_ERROR_STOP`,
+        ];
+      } else {
+        // Legacy psql without \restrict: streaming guard blocks disallowed top-level meta-commands
+        // and unterminated COPY before bytes reach psql, while the stdin trailer flushes pending
+        // statements, verifies no open transaction via DISCARD ALL;, and checks :ON_ERROR_STOP=1.
+        eofTrailer = buildPlainSqlEofTrailer(eofSentinel);
+        dockerArgs = [
+          'exec',
+          '-i',
+          '-u',
+          PG_USER,
+          '-e',
+          'PGPASSWORD',
+          container.containerId,
+          spec.tool,
+          '-h',
+          '127.0.0.1',
+          '-U',
+          PG_USER,
+          '-d',
+          PG_DB,
+          ...spec.flags,
+        ];
+      }
+
+      const res = await streamHandleToDocker(fh, dockerArgs, {
+        env: { PGPASSWORD: container.password },
+        gzipped: format === 'plain-gz',
+        eofPrefix,
+        eofTrailer,
+        expectedEofLine,
+        plainSqlGuard: { supersedePgDumpRestrict: supportsRestrict },
+        failOnStderrPgError: true,
+        timeoutMs: remainingTimeoutMs(restoreDeadlineMs),
+        timeoutLabel: 'Database restore',
+      });
       if (res.exitCode === 0 && (res.sizeBytes === 0 || res.outputBytes === 0)) {
         return {
           success: false,
@@ -3366,10 +4386,39 @@ async function runReadOnlyPsql(
   });
 }
 
+export function buildSetupReadOnlyRoleArgs(containerId: string): string[] {
+  return [
+    'exec',
+    '-i',
+    '-u',
+    PG_USER,
+    '-e',
+    'PGPASSWORD',
+    '-e',
+    'PGOPTIONS=-c search_path=pg_catalog',
+    containerId,
+    'psql',
+    '-h',
+    '127.0.0.1',
+    '-U',
+    PG_USER,
+    '-d',
+    PG_DB,
+    '-X',
+    '-q',
+    '-v',
+    'ON_ERROR_STOP=1',
+    '-f',
+    '-',
+  ];
+}
+
 /**
  * Provisions a least-privilege non-superuser read-only role inside the ephemeral container
  * for executing user-supplied `--assert-sql` queries. Revokes write/create/temp privileges
  * from PUBLIC so even explicit `BEGIN TRANSACTION READ WRITE` attempts cannot mutate state.
+ * Streams setup SQL (containing the ephemeral role password) over stdin via `psql -f -`
+ * so secrets never appear in host process `argv`.
  */
 export async function setupReadOnlyAssertionRole(
   container: EphemeralContainer,
@@ -3418,36 +4467,11 @@ END
 $bc_ro$;
 `;
 
-  const res = await runProcess(
-    'docker',
-    [
-      'exec',
-      '-u',
-      PG_USER,
-      '-e',
-      'PGPASSWORD',
-      '-e',
-      'PGOPTIONS=-c search_path=pg_catalog',
-      container.containerId,
-      'psql',
-      '-h',
-      '127.0.0.1',
-      '-U',
-      PG_USER,
-      '-d',
-      PG_DB,
-      '-X',
-      '-q',
-      '-v',
-      'ON_ERROR_STOP=1',
-      '-c',
-      setupSql,
-    ],
-    {
-      timeoutMs,
-      env: { PGPASSWORD: container.password },
-    },
-  );
+  const res = await runProcess('docker', buildSetupReadOnlyRoleArgs(container.containerId), {
+    timeoutMs,
+    env: { PGPASSWORD: container.password },
+    stdinText: setupSql,
+  });
 
   if (res.exitCode !== 0) {
     const cleaned = sanitizeStderr(res.stderr, [container.password, roPassword], {

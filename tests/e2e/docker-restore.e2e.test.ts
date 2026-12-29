@@ -719,4 +719,188 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     expect((await runBin(['verify-sig', rdsReportPath, '--pubkey', pubKeyPath])).code).toBe(0);
     expect(await listManagedContainers()).toEqual([]);
   });
+
+  it('blocks all BC-R6B-02 plain SQL / .sql.gz vectors against real PostgreSQL while passing no-semicolon SQL and native pg_dump \\restrict + COPY', async () => {
+    // 1. Truncated single-transaction backup (BEGIN without COMMIT) -> FAIL
+    const truncTxPath = path.join(workDir, 'cTruncTx.sql');
+    await fsp.writeFile(
+      truncTxPath,
+      'BEGIN;\nCREATE TABLE public.users (id int);\nINSERT INTO public.users VALUES (1);\n',
+      'utf8',
+    );
+    const truncTxOut = path.join(workDir, 'out-cTruncTx');
+    const truncTxRes = await runBin([
+      'verify',
+      truncTxPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      truncTxOut,
+      '--json',
+    ]);
+    expect(truncTxRes.code).toBe(1);
+    const truncTxEnv = JSON.parse(
+      await fsp.readFile(path.join(truncTxOut, 'backupcert-report.json'), 'utf8'),
+    ) as SignedReportEnvelope;
+    expect(truncTxEnv.report.status).toBe('FAIL');
+    expect(truncTxEnv.report.restore.success).toBe(false);
+    expect(
+      (await runBin(['verify-sig', path.join(truncTxOut, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+    ).toBe(0);
+
+    // 2. \unset ON_ERROR_STOP (and \unset + error + \set ON_ERROR_STOP 1) -> FAIL
+    const unsetPath = path.join(workDir, 'cUnset.sql');
+    await fsp.writeFile(
+      unsetPath,
+      '\\unset ON_ERROR_STOP\nCREATE TABLE public.users (id int);\nBROKEN SYNTAX HERE;\n',
+      'utf8',
+    );
+    const unsetReSetPath = path.join(workDir, 'cUnsetReSet.sql');
+    await fsp.writeFile(
+      unsetReSetPath,
+      '\\unset ON_ERROR_STOP\nBROKEN SYNTAX HERE;\n\\set ON_ERROR_STOP 1\n',
+      'utf8',
+    );
+    for (const [label, filePath] of [
+      ['cUnset', unsetPath],
+      ['cUnsetReSet', unsetReSetPath],
+    ] as const) {
+      const outDir = path.join(workDir, `out-${label}`);
+      const res = await runBin([
+        'verify',
+        filePath,
+        '--pg-image',
+        PG_IMAGE,
+        '--key',
+        keyPath,
+        '--out-dir',
+        outDir,
+        '--json',
+      ]);
+      expect(res.code, label).toBe(1);
+      const env = JSON.parse(
+        await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
+      ) as SignedReportEnvelope;
+      expect(env.report.status, label).toBe('FAIL');
+      expect(env.report.restore.success, label).toBe(false);
+      expect(
+        (await runBin(['verify-sig', path.join(outDir, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+        label,
+      ).toBe(0);
+    }
+
+    // 3. >64 KiB \! sentinel theft + \q (both .sql and .sql.gz) -> FAIL
+    const stealPayload = `\\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*"'\n\\q\n${'-- pad-line-0123456789\n'.repeat(5000)}BROKEN SQL;\n`;
+    const stealSqlPath = path.join(workDir, 'cSteal.sql');
+    const stealGzPath = path.join(workDir, 'cSteal.sql.gz');
+    await fsp.writeFile(stealSqlPath, stealPayload, 'utf8');
+    await fsp.writeFile(stealGzPath, zlib.gzipSync(Buffer.from(stealPayload, 'utf8')));
+    for (const [label, filePath] of [
+      ['cSteal-sql', stealSqlPath],
+      ['cSteal-gz', stealGzPath],
+    ] as const) {
+      const outDir = path.join(workDir, `out-${label}`);
+      const res = await runBin([
+        'verify',
+        filePath,
+        '--pg-image',
+        PG_IMAGE,
+        '--key',
+        keyPath,
+        '--out-dir',
+        outDir,
+        '--json',
+      ]);
+      expect(res.code, label).toBe(1);
+      const env = JSON.parse(
+        await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
+      ) as SignedReportEnvelope;
+      expect(env.report.status, label).toBe('FAIL');
+      expect(env.report.restore.success, label).toBe(false);
+      expect(
+        (await runBin(['verify-sig', path.join(outDir, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+        label,
+      ).toBe(0);
+    }
+
+    // 4. Valid SQL without trailing semicolon (cNoSemi) -> PASS
+    const noSemiPath = path.join(workDir, 'cNoSemi.sql');
+    await fsp.writeFile(
+      noSemiPath,
+      "CREATE TABLE public.users (id int);\nINSERT INTO public.users VALUES (1);\nSELECT 'ok'",
+      'utf8',
+    );
+    const noSemiOut = path.join(workDir, 'out-cNoSemi');
+    const noSemiRes = await runBin([
+      'verify',
+      noSemiPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      noSemiOut,
+      '--assert-rows',
+      'public.users==1',
+      '--json',
+    ]);
+    expect(noSemiRes.code).toBe(0);
+    const noSemiEnv = JSON.parse(
+      await fsp.readFile(path.join(noSemiOut, 'backupcert-report.json'), 'utf8'),
+    ) as SignedReportEnvelope;
+    expect(noSemiEnv.report.status).toBe('PASS');
+    expect(noSemiEnv.report.inventory.tableCount).toBe(1);
+    expect(noSemiEnv.report.inventory.totalRows).toBe(1);
+    expect(
+      (await runBin(['verify-sig', path.join(noSemiOut, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+    ).toBe(0);
+
+    // 5. Legitimate pg_dump with COPY rows containing meta-command text & native \restrict/\unrestrict -> PASS
+    const dumpCopyRestrictPath = path.join(workDir, 'pgdump-copy-restrict.sql');
+    await fsp.writeFile(
+      dumpCopyRestrictPath,
+      [
+        '-- PostgreSQL database dump',
+        '\\restrict LegitDumpRestrictKey1234567890',
+        'SET standard_conforming_strings = on;',
+        'CREATE TABLE public.notes (id int PRIMARY KEY, body text NOT NULL);',
+        'COPY public.notes (id, body) FROM stdin;',
+        '1\t\\! echo benign_row_data',
+        '2\t\\q and \\unset ON_ERROR_STOP',
+        '3\t\\\\. literal backslash dot',
+        '\\.',
+        '\\unrestrict LegitDumpRestrictKey1234567890',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const dumpCopyOut = path.join(workDir, 'out-pgdump-copy-restrict');
+    const dumpCopyRes = await runBin([
+      'verify',
+      dumpCopyRestrictPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      dumpCopyOut,
+      '--assert-rows',
+      'public.notes==3',
+      '--json',
+    ]);
+    expect(dumpCopyRes.code).toBe(0);
+    const dumpCopyEnv = JSON.parse(
+      await fsp.readFile(path.join(dumpCopyOut, 'backupcert-report.json'), 'utf8'),
+    ) as SignedReportEnvelope;
+    expect(dumpCopyEnv.report.status).toBe('PASS');
+    expect(dumpCopyEnv.report.inventory.tableCount).toBe(1);
+    expect(dumpCopyEnv.report.inventory.totalRows).toBe(3);
+    expect(
+      (await runBin(['verify-sig', path.join(dumpCopyOut, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+    ).toBe(0);
+
+    expect(await listManagedContainers()).toEqual([]);
+  });
 });

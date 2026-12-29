@@ -154,10 +154,11 @@ function resolveHead(repoDir) {
 /**
  * Resolves the baseline git ref used to locate the latest runtime commit:
  * 1. Explicit `--base <ref>` (highest precedence).
- * 2. `pull_request` (or `GITHUB_BASE_REF` set) -> `origin/${GITHUB_BASE_REF || 'main'}`.
- * 3. `push` to branch `main` -> valid non-zero `BEFORE_SHA`, or `HEAD` if empty/all-zeros.
- * 4. `push` to non-`main` branch (e.g. `feat/**`) -> `origin/main`.
- * 5. `push` to tag (e.g. `v*`) or local invocation -> `HEAD`.
+ * 2. `schedule` or `workflow_dispatch` -> strictly `HEAD` (never exempted by `BEFORE_SHA`).
+ * 3. `pull_request` (or `GITHUB_BASE_REF` set) -> `origin/${GITHUB_BASE_REF || 'main'}`.
+ * 4. `push` to branch `main` -> valid non-zero `BEFORE_SHA`, or `HEAD` if empty/all-zeros.
+ * 5. `push` to non-`main` branch (e.g. `feat/**`) -> `origin/main`.
+ * 6. `push` to tag (e.g. `v*`) or local invocation -> `HEAD`.
  */
 export function resolveTargetRef(repoDir, options = {}) {
   const explicitBaseRef = firstNonEmpty(options.baseRef);
@@ -177,6 +178,10 @@ export function resolveTargetRef(repoDir, options = {}) {
   }
 
   const eventName = firstNonEmpty(options.eventName);
+  if (eventName === 'schedule' || eventName === 'workflow_dispatch') {
+    return resolveHead(repoDir);
+  }
+
   const githubBaseRef = firstNonEmpty(options.githubBaseRef);
 
   if (eventName === 'pull_request' || githubBaseRef) {

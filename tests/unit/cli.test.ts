@@ -1340,7 +1340,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         '    process.exit(0);',
         '  }',
         '  if (line.startsWith("\\\\echo ")) {',
-        '    process.stdout.write(line.slice(6) + "\\n");',
+        '    process.stdout.write(line.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
         '  }',
         '});',
       ].join('\n'),
@@ -1454,7 +1454,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         expect(reportEnv.report.restore.success, label).toBe(false);
         expect(reportEnv.report.restore.exitCode, label).toBe(1);
         expect(reportEnv.report.restore.errorSummary, label).toMatch(
-          /Restore process exited before consuming the entire backup stream|Restore process exited without confirming end-of-stream EOF sentinel|Failed to decompress gzipped SQL backup/,
+          /Restore process exited before consuming the entire backup stream|Restore process exited without confirming end-of-stream EOF sentinel|Failed to decompress gzipped SQL backup|Disallowed psql meta-command/,
         );
 
         // Even FAIL reports remain validly signed
@@ -1634,7 +1634,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         '    return;',
         '  }',
         '  if (line.startsWith("\\\\echo ")) {',
-        '    process.stdout.write(line.slice(6) + "\\n");',
+        '    process.stdout.write(line.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
         '  }',
         '});',
       ].join('\n'),
@@ -1712,7 +1712,9 @@ describe('CLI commands: keygen and verify-sig', () => {
         ) as { report: { status: string; restore: { success: boolean; errorSummary: string | null } } };
         expect(reportEnv.report.status, name).toBe('FAIL');
         expect(reportEnv.report.restore.success, name).toBe(false);
-        expect(reportEnv.report.restore.errorSummary, name).toMatch(/EOF sentinel|consuming the entire backup stream/);
+        expect(reportEnv.report.restore.errorSummary, name).toMatch(
+          /EOF sentinel|consuming the entire backup stream|Disallowed psql meta-command|Unterminated COPY/,
+        );
       }
 
       // Valid SQL producing > 160 KiB of stdout before the trailing sentinel must PASS (rolling tail window)
@@ -1771,7 +1773,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         'import readline from "node:readline";',
         'const rl = readline.createInterface({ input: process.stdin });',
         'rl.on("line", (line) => {',
-        '  if (line.startsWith("\\\\echo ")) process.stdout.write(line.slice(6) + "\\n");',
+        '  if (line.startsWith("\\\\echo ")) process.stdout.write(line.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
         '});',
         'rl.on("close", () => process.exit(0));',
       ].join('\n'),
@@ -1914,7 +1916,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         'import readline from "node:readline";',
         'const rl = readline.createInterface({ input: process.stdin });',
         'rl.on("line", (line) => {',
-        '  if (line.startsWith("\\\\echo ")) process.stdout.write(line.slice(6) + "\\n");',
+        '  if (line.startsWith("\\\\echo ")) process.stdout.write(line.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
         '});',
         'rl.on("close", () => process.exit(0));',
       ].join('\n'),
@@ -1980,7 +1982,7 @@ describe('CLI commands: keygen and verify-sig', () => {
       expect(parsedJson.status).toBe('PASS');
       expect(parsedJson.label).toBe('lbl');
 
-      // Verify emitted report signature remains valid
+    // Verify emitted report signature remains valid
       const capSig = createMemoryIo();
       expect(
         await runCli(
@@ -1993,6 +1995,218 @@ describe('CLI commands: keygen and verify-sig', () => {
           capSig.io,
         ),
       ).toBe(0);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+
+  it('blocks all BC-R6B-02 vectors (truncated tx, \\unset/re-\\set ON_ERROR_STOP, >64 KiB \\! sentinel theft, exit-0 truncated stderr ERROR) while passing valid no-semicolon SQL and pg_dump \\restrict + COPY', async () => {
+    const mockBinDir = path.join(tmpDir, 'mock-bin-r6b-02');
+    await fsp.mkdir(mockBinDir, { recursive: true });
+    const capturedStdinPath = path.join(tmpDir, 'r6b02-last-stdin.txt');
+
+    // Realistic mock psql supporting:
+    // - \restrict <key> / \unrestrict <key> locking (enabling supportsRestrict=true)
+    // - -f - followed by -c "DISCARD ALL;" and -c "\echo <sentinel> :ON_ERROR_STOP"
+    // - Open transaction tracking (BEGIN -> DISCARD ALL fails with PG error)
+    // - Simulated exit-0 raw stderr ERROR after >2 MiB of NOTICE lines
+    const mockPsqlHelper = path.join(mockBinDir, 'mock-psql-r6b02.mjs');
+    await fsp.writeFile(
+      mockPsqlHelper,
+      [
+        'import fs from "node:fs";',
+        'const args = process.argv.slice(2);',
+        'const cArgs = [];',
+        'for (let i = 0; i < args.length; i++) {',
+        '  if (args[i] === "-c" && i + 1 < args.length) cArgs.push(args[++i]);',
+        '}',
+        'const input = fs.readFileSync(0, "utf8");',
+        `if (args.includes("ON_ERROR_STOP=1")) fs.writeFileSync(${JSON.stringify(capturedStdinPath)}, input, "utf8");`,
+        'const onErrorStopFlag = args.includes("ON_ERROR_STOP=1");',
+        'let onErrorStop = onErrorStopFlag ? "1" : "off";',
+        'let restrictKey = null;',
+        'let inTx = false;',
+        'let inCopy = false;',
+        'const runCmd = (line) => {',
+        '  if (inCopy) {',
+        '    if (line === "\\\\.") { inCopy = false; }',
+        '    return 0;',
+        '  }',
+        '  const trimmed = line.trim();',
+        '  if (trimmed.length === 0 || trimmed.startsWith("--")) return 0;',
+        '  if (trimmed.startsWith("\\\\")) {',
+        '    if (restrictKey !== null) {',
+        '      const m = /^\\\\unrestrict\\s+(\\S+)$/.exec(trimmed);',
+        '      if (m && m[1] === restrictKey) { restrictKey = null; return 0; }',
+        '      process.stderr.write("psql:<stdin>:1: error: backslash commands are restricted; only \\\\unrestrict is allowed\\n");',
+        '      return onErrorStop === "1" ? 3 : 0;',
+        '    }',
+        '    const rm = /^\\\\restrict\\s+(\\S+)$/.exec(trimmed);',
+        '    if (rm) { restrictKey = rm[1]; return 0; }',
+        '    if (trimmed.startsWith("\\\\echo ")) {',
+        '      process.stdout.write(trimmed.slice(6).replace(/:ON_ERROR_STOP\\b/g, onErrorStop) + "\\n");',
+        '      return 0;',
+        '    }',
+        '    return 0;',
+        '  }',
+        '  if (/^COPY\\b.*FROM\\s+stdin;/i.test(trimmed)) { inCopy = true; return 0; }',
+        '  if (/^BEGIN\\b/i.test(trimmed)) { inTx = true; return 0; }',
+        '  if (/^COMMIT\\b/i.test(trimmed)) { inTx = false; return 0; }',
+        '  if (/^DISCARD\\s+ALL\\b/i.test(trimmed)) {',
+        '    if (inTx) {',
+        '      process.stderr.write("ERROR:  DISCARD ALL cannot run inside a transaction block\\n");',
+        '      return 1;',
+        '    }',
+        '    process.stdout.write("DISCARD ALL\\n");',
+        '    return 0;',
+        '  }',
+        '  if (trimmed.includes("SIMULATE_TRUNCATED_STDERR_ERROR_EXIT_0")) {',
+        '    const notice = "NOTICE:  benign padding line for buffer fill 0123456789abcdef\\n";',
+        '    const chunk = notice.repeat(500);',
+        '    for (let k = 0; k < 80; k++) fs.writeSync(2, chunk);',
+        '    fs.writeSync(2, "psql:<stdin>:40001: ERROR:  hidden error past 2 MiB capture limit\\n");',
+        '    return 0;',
+        '  }',
+        '  if (trimmed.includes("SIMULATE_SILENT_EARLY_EXIT_0")) {',
+        '    process.exit(0);',
+        '  }',
+        '  return 0;',
+        '};',
+        'for (const line of input.split(/\\r?\\n/)) {',
+        '  const rc = runCmd(line);',
+        '  if (rc !== 0) process.exit(rc);',
+        '}',
+        'for (const c of cArgs) {',
+        '  const rc = runCmd(c);',
+        '  if (rc !== 0) process.exit(rc);',
+        '}',
+        'process.exit(0);',
+      ].join('\n'),
+      'utf8',
+    );
+
+    await fsp.writeFile(
+      path.join(mockBinDir, 'docker'),
+      [
+        '#!/bin/sh',
+        'cmd="$1"',
+        'case "$cmd" in',
+        '  info) echo "27.0.0"; exit 0 ;;',
+        '  run) echo "mock-cid-r6b-02"; exit 0 ;;',
+        '  rm) exit 0 ;;',
+        '  inspect) exit 1 ;;',
+        '  exec)',
+        '    case "$*" in',
+        '      *pg_isready*) exit 0 ;;',
+        '      *"SELECT 1"*) echo "1"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 17.6"; exit 0 ;;',
+        '      *pg_extension*) echo \'[]\'; exit 0 ;;',
+        '      *pg_class*) echo \'[{"schema_name":"public","table_name":"users","column_count":1,"row_count":1}]\'; exit 0 ;;',
+        `      *psql*) exec "${process.execPath}" "${mockPsqlHelper}" "$@" ;;`,
+        '      *) exit 0 ;;',
+        '    esac',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const prevPath = process.env.PATH ?? '';
+    process.env.PATH = `${mockBinDir}${path.delimiter}${prevPath}`;
+    try {
+      const failVectors: Array<[string, string, RegExp]> = [
+        [
+          'cTruncTx.sql',
+          'BEGIN;\nCREATE TABLE public.users (id int);\nINSERT INTO public.users VALUES (1);\n',
+          /DISCARD ALL cannot run inside a transaction block/,
+        ],
+        [
+          'cUnset.sql',
+          '\\unset ON_ERROR_STOP\nCREATE TABLE public.users (id int);\nBROKEN SYNTAX HERE;\n',
+          /Disallowed psql meta-command "\\unset"/,
+        ],
+        [
+          'cUnsetReSet.sql',
+          '\\unset ON_ERROR_STOP\nBROKEN SYNTAX HERE;\n\\set ON_ERROR_STOP 1\n',
+          /Disallowed psql meta-command "\\unset"/,
+        ],
+        [
+          'cSteal.sql',
+          `\\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*"'\n\\q\n${'-- pad\n'.repeat(18000)}BROKEN SQL;\n`,
+          /Disallowed psql meta-command "\\!"/,
+        ],
+        [
+          'cTruncatedStderrErr.sql',
+          'SELECT 1; -- SIMULATE_TRUNCATED_STDERR_ERROR_EXIT_0\n',
+          /exited 0 despite PostgreSQL ERROR\/FATAL\/PANIC/,
+        ],
+        [
+          'cSilentEarlyExit.sql',
+          'SELECT 1; -- SIMULATE_SILENT_EARLY_EXIT_0\n',
+          /EOF sentinel|consuming the entire backup stream/,
+        ],
+      ];
+
+      for (const [name, content, expectedErrRe] of failVectors) {
+        const f = path.join(tmpDir, name);
+        await fsp.writeFile(f, content, 'utf8');
+        const outDir = path.join(tmpDir, `out-${name}`);
+        const cap = createMemoryIo();
+        expect(await runCli(['verify', f, '--out-dir', outDir, '--json'], cap.io), name).toBe(1);
+        const reportEnv = JSON.parse(
+          await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
+        ) as { report: { status: string; restore: { success: boolean; errorSummary: string | null } } };
+        expect(reportEnv.report.status, name).toBe('FAIL');
+        expect(reportEnv.report.restore.success, name).toBe(false);
+        expect(reportEnv.report.restore.errorSummary, name).toMatch(expectedErrRe);
+      }
+
+      // Valid SQL without trailing semicolon (cNoSemi) must PASS and stdin must NEVER contain the EOF sentinel
+      const noSemiPath = path.join(tmpDir, 'cNoSemi.sql');
+      await fsp.writeFile(noSemiPath, "CREATE TABLE public.users (id int);\nSELECT 'ok'", 'utf8');
+      const noSemiOut = path.join(tmpDir, 'out-cNoSemi');
+      const capNoSemi = createMemoryIo();
+      expect(await runCli(['verify', noSemiPath, '--out-dir', noSemiOut, '--json'], capNoSemi.io)).toBe(0);
+      expect((JSON.parse(capNoSemi.stdout) as { status: string }).status).toBe('PASS');
+      const capturedNoSemiStdin = await fsp.readFile(capturedStdinPath, 'utf8');
+      expect(capturedNoSemiStdin).toMatch(/^\\restrict [0-9a-f]{32}\n/);
+      expect(capturedNoSemiStdin).toMatch(/\n;\n\\unrestrict [0-9a-f]{32}\n$/);
+      expect(capturedNoSemiStdin).not.toContain('backupcert_eof_');
+
+      // Legitimate PG 16.10+/17.6+/18+/19+ pg_dump with native \restrict/\unrestrict and COPY data containing meta-command strings must PASS
+      const pgDumpPath = path.join(tmpDir, 'pgdump17-restrict.sql');
+      const pgDumpSql = [
+        '-- PostgreSQL database dump',
+        '\\restrict DumpKeyAlphaNum1234567890',
+        'SET standard_conforming_strings = on;',
+        'CREATE TABLE public.users (id int, note text);',
+        'COPY public.users (id, note) FROM stdin;',
+        '1\t\\! echo not_a_command',
+        '2\t\\q and \\unset ON_ERROR_STOP',
+        '3\t\\\\. literal backslash dot',
+        '\\.',
+        '\\unrestrict DumpKeyAlphaNum1234567890',
+        '',
+      ].join('\n');
+      await fsp.writeFile(pgDumpPath, pgDumpSql, 'utf8');
+      const pgDumpOut = path.join(tmpDir, 'out-pgdump17');
+      const capDump = createMemoryIo();
+      expect(await runCli(['verify', pgDumpPath, '--out-dir', pgDumpOut, '--json'], capDump.io)).toBe(0);
+      expect((JSON.parse(capDump.stdout) as { status: string }).status).toBe('PASS');
+      const capturedDumpStdin = await fsp.readFile(capturedStdinPath, 'utf8');
+      expect(capturedDumpStdin).not.toContain('\\restrict DumpKeyAlphaNum1234567890');
+      expect(capturedDumpStdin).not.toContain('backupcert_eof_');
+
+      // Same pg_dump gzipped (.sql.gz) must also PASS
+      const pgDumpGzPath = path.join(tmpDir, 'pgdump17-restrict.sql.gz');
+      await fsp.writeFile(pgDumpGzPath, zlib.gzipSync(Buffer.from(pgDumpSql, 'utf8')));
+      const pgDumpGzOut = path.join(tmpDir, 'out-pgdump17-gz');
+      const capDumpGz = createMemoryIo();
+      expect(
+        await runCli(['verify', pgDumpGzPath, '--out-dir', pgDumpGzOut, '--json'], capDumpGz.io),
+      ).toBe(0);
+      expect((JSON.parse(capDumpGz.stdout) as { status: string }).status).toBe('PASS');
     } finally {
       process.env.PATH = prevPath;
     }

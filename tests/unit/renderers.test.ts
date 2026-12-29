@@ -542,4 +542,45 @@ describe('report renderers', () => {
     expect(html).toContain('<code>users</code>');
     expect(md).toContain('| `public` | `users` | 3 | 10 |');
   });
+
+  it('escapes tainted numeric fields in renderHtmlReport (BC-R6B-P2-03) and cites PCI DSS v4.0.1 Req 12.10.1 / 12.10.2 (BC-R6B-P2-06)', () => {
+    const envelope = makeEnvelope(10, 500);
+    envelope.report.frameworks = ['PCI-DSS-12.10'];
+
+    const md = renderMarkdownReport(envelope);
+    expect(md).toContain('PCI-DSS-12.10');
+    expect(md).toContain('PCI DSS v4.0.1 Req 12.10.1 / 12.10.2');
+
+    // Simulate a library caller passing tainted strings inside numeric inventory fields
+    const tainted = structuredClone(envelope);
+    const inv = tainted.report.inventory as unknown as {
+      schemaCount: unknown;
+      tableCount: unknown;
+      emptyTableCount: unknown;
+      totalRows: unknown;
+      tables: Array<{ schema: string; table: string; columnCount: unknown; rowCount: unknown }>;
+    };
+    inv.schemaCount = '<script>alert("s")</script>';
+    inv.tableCount = '<img src=x onerror=alert(1)>';
+    inv.emptyTableCount = '<b>empty</b>';
+    inv.totalRows = '<svg onload=alert(2)>';
+    inv.tables = [
+      {
+        schema: 'public',
+        table: 'users',
+        columnCount: '<script>col()</script>',
+        rowCount: '<script>row()</script>',
+      },
+    ];
+
+    const html = renderHtmlReport(tainted);
+    expect(html).not.toMatch(/<script\b/i);
+    expect(html).not.toMatch(/<img\b/i);
+    expect(html).not.toContain('<b>empty</b>');
+    expect(html).not.toContain('<svg onload');
+    expect(html).toContain('&lt;script&gt;alert(&quot;s&quot;)&lt;/script&gt;');
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(html).toContain('&lt;script&gt;col()&lt;/script&gt;');
+    expect(html).toContain('&lt;script&gt;row()&lt;/script&gt;');
+  });
 });

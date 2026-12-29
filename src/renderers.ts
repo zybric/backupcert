@@ -18,7 +18,7 @@ const FRAMEWORK_DESCRIPTIONS = new Map<string, string>([
     'HIPAA-164.308',
     'HIPAA Security Rule 45 CFR § 164.308(a)(7)(ii)(D) — Contingency plan testing and revision procedures',
   ],
-  ['PCI-DSS-12.10', 'PCI DSS 12.10 — Incident response and periodic recovery verification'],
+  ['PCI-DSS-12.10', 'PCI DSS v4.0.1 Req 12.10.1 / 12.10.2 — Incident response and periodic recovery verification'],
 ]);
 
 export function escapeHtml(input: string): string {
@@ -378,7 +378,7 @@ export function renderHtmlReport(envelope: SignedReportEnvelope): string {
       ? report.inventory.tables
           .map(
             (t) =>
-              `<tr><td><code>${escapeHtml(t.schema)}</code></td><td><code>${escapeHtml(t.table)}</code></td><td class="num">${t.columnCount}</td><td class="num">${t.rowCount}</td></tr>`,
+              `<tr><td><code>${escapeHtml(t.schema)}</code></td><td><code>${escapeHtml(t.table)}</code></td><td class="num">${escapeHtml(String(t.columnCount))}</td><td class="num">${escapeHtml(String(t.rowCount))}</td></tr>`,
           )
           .join('\n')
       : '<tr><td colspan="4" class="muted">No user tables discovered.</td></tr>';
@@ -713,11 +713,11 @@ export function renderHtmlReport(envelope: SignedReportEnvelope): string {
       </div>
       <div class="kpi">
         <div class="kpi-label">Tables Verified</div>
-        <div class="kpi-value">${report.inventory.tableCount} (${report.inventory.totalRows} rows)</div>
+        <div class="kpi-value">${escapeHtml(String(report.inventory.tableCount))} (${escapeHtml(String(report.inventory.totalRows))} rows)</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">Assertions</div>
-        <div class="kpi-value">${passedAssertions} / ${totalAssertions} passed</div>
+        <div class="kpi-value">${escapeHtml(String(passedAssertions))} / ${escapeHtml(String(totalAssertions))} passed</div>
       </div>
     </div>
 
@@ -761,7 +761,7 @@ export function renderHtmlReport(envelope: SignedReportEnvelope): string {
 
     <section class="card">
       <h2>Database Structural Inventory (Metadata Only)</h2>
-      <p class="muted" style="margin:0 0 8px;">Verified <strong>${report.inventory.schemaCount}</strong> schema(s), <strong>${report.inventory.tableCount}</strong> table(s) (<strong>${emptyTableCount}</strong> empty), and <strong>${report.inventory.totalRows}</strong> total row(s). No raw row data is included.</p>
+      <p class="muted" style="margin:0 0 8px;">Verified <strong>${escapeHtml(String(report.inventory.schemaCount))}</strong> schema(s), <strong>${escapeHtml(String(report.inventory.tableCount))}</strong> table(s) (<strong>${escapeHtml(String(emptyTableCount))}</strong> empty), and <strong>${escapeHtml(String(report.inventory.totalRows))}</strong> total row(s). No raw row data is included.</p>
       <table>
         <thead>
           <tr><th>Schema</th><th>Table</th><th class="num">Columns</th><th class="num">Exact Row Count</th></tr>

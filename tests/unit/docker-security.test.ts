@@ -7,23 +7,29 @@ import { describe, expect, it, vi } from 'vitest';
 import { generateEd25519KeyPair, sha256File } from '../../src/crypto.js';
 import {
   buildDockerRunArgs,
+  buildPlainSqlEofTrailer,
   buildReadOnlyPsqlArgs,
   buildRestoreInvocationSpec,
+  buildSetupReadOnlyRoleArgs,
   classifyRestoreDiagnostics,
   CONTAINER_MEMORY_LIMIT,
   CONTAINER_MEMORY_SWAP_LIMIT,
   CONTAINER_PIDS_LIMIT,
   CONTAINER_REQUIRED_CAPS,
+  createPlainSqlRestoreGuard,
   EXTENSIONS_INVENTORY_SQL,
+  formatExpectedEofSentinelLine,
   hasTrailingEofSentinel,
   INVENTORY_METADATA_ONLY_SQL,
   INVENTORY_WITH_XPATH_SQL,
+  isPsqlRawStderrErrorLine,
   MAX_EXTENSIONS_INVENTORY,
   parseRestoredExtensionsJson,
   parseRestoredInventoryJson,
   quotePgIdentifier,
   remainingTimeoutMs,
   sanitizeStderr,
+  setupReadOnlyAssertionRole,
   streamHandleWithSha256,
   TimeoutError,
 } from '../../src/docker.js';
@@ -3567,5 +3573,237 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
         badImage,
       ).toThrow();
     }
+  });
+
+  it('hardens plain SQL streaming against meta-commands, unterminated COPY, and raw stderr errors while preserving legitimate pg_dump \\restrict and COPY rows (BC-R6B-02)', async () => {
+    const runGuard = async (
+      input: string,
+      opts: { supersedePgDumpRestrict: boolean; chunkSize?: number; eofPrefix?: string; eofTrailer?: string },
+    ): Promise<string> => {
+      const guard = createPlainSqlRestoreGuard({
+        supersedePgDumpRestrict: opts.supersedePgDumpRestrict,
+        eofPrefix: opts.eofPrefix ? Buffer.from(opts.eofPrefix, 'utf8') : undefined,
+        eofTrailer: opts.eofTrailer ? Buffer.from(opts.eofTrailer, 'utf8') : undefined,
+      });
+      const out: Buffer[] = [];
+      return new Promise((resolve, reject) => {
+        guard.on('data', (c: Buffer) => out.push(c));
+        guard.on('error', reject);
+        guard.on('end', () => resolve(Buffer.concat(out).toString('utf8')));
+        const buf = Buffer.from(input, 'utf8');
+        const step = opts.chunkSize ?? buf.length;
+        for (let i = 0; i < buf.length; i += Math.max(1, step)) {
+          guard.write(buf.subarray(i, i + Math.max(1, step)));
+        }
+        guard.end();
+      });
+    };
+
+    // 1. Valid SQL with quotes, E-strings, dollar-quotes, nested block comments, $1 params, COPY rows with \! and \q, and pg_dump \restrict/\unrestrict
+    const validDump = [
+      '\uFEFF-- Header with \\! and \\q in comment',
+      '\\restrict DumpKey0123456789ABCDEF',
+      '/* outer /* nested \\! comment */ still comment \\q */',
+      "CREATE TABLE public.docs (id int, body text);",
+      "INSERT INTO public.docs VALUES (1, 'literal \\! and \\q and \\unset');",
+      "INSERT INTO public.docs VALUES (2, E'escaped \\' \\! still in string');",
+      'CREATE FUNCTION public.f(int) RETURNS text LANGUAGE sql AS $fn$ SELECT $1::text || \'\\! \\q\'; $fn$;',
+      'COPY public.docs (id, body) FROM stdin;',
+      '3\t\\! sh -c "cat"',
+      '4\t\\q',
+      '5\t\\\\. not end of copy',
+      '\\.',
+      'SELECT \'ok\'',
+      '\\unrestrict DumpKey0123456789ABCDEF',
+    ].join('\n');
+
+    // Test both whole-buffer and 1-byte/7-byte chunk boundaries
+    for (const chunkSize of [validDump.length, 7, 1]) {
+      const transformed = await runGuard(validDump, {
+        supersedePgDumpRestrict: true,
+        chunkSize,
+        eofPrefix: '\\restrict outerkey123\n',
+        eofTrailer: '\n;\n\\unrestrict outerkey123\n',
+      });
+      expect(transformed.startsWith('\\restrict outerkey123\n-- Header')).toBe(true);
+      expect(transformed.endsWith('\n;\n\\unrestrict outerkey123\n')).toBe(true);
+      expect(transformed).not.toContain('\\restrict DumpKey0123456789ABCDEF');
+      expect(transformed).not.toContain('\\unrestrict DumpKey0123456789ABCDEF');
+      expect(transformed).toContain('3\t\\! sh -c "cat"');
+      expect(transformed).toContain('5\t\\\\. not end of copy');
+    }
+
+    // Legacy psql (!supersedePgDumpRestrict) passes pg_dump \restrict through so old psql emits invalid command \restrict -> pg_version_mismatch
+    const legacyOut = await runGuard('\\restrict DumpKey123\nSELECT 1;\n\\unrestrict DumpKey123\n', {
+      supersedePgDumpRestrict: false,
+    });
+    expect(legacyOut).toContain('\\restrict DumpKey123');
+
+    // 2. Malicious meta-commands and malformed blocks must all fail closed
+    const badInputs: Array<[string, string, boolean]> = [
+      ['bang', '\\! echo pwned\n', true],
+      ['bang-midline', 'SELECT 1; \\! echo pwned\n', true],
+      ['bang-after-copy-semi', 'COPY public.t FROM stdin; \\! echo pwned\n\\.\n', true],
+      ['quit', 'SELECT 1;\n\\q\n', true],
+      ['unset', '\\unset ON_ERROR_STOP\nSELECT 1;\n', true],
+      ['set', '\\set ON_ERROR_STOP 0\n', true],
+      ['gexec', "SELECT 'SELECT 1' \\gexec\n", true],
+      ['watch', 'SELECT 1 \\watch 1\n', true],
+      ['include', '\\i /etc/passwd\n', true],
+      ['output', '\\o /tmp/leak\n', true],
+      ['copy-meta', "\\copy (SELECT 1) TO PROGRAM 'id'\n", true],
+      ['echo-spoof', '\\echo backupcert_eof_0000 1\n', true],
+      ['legacy-scs-escape-breakout', "SET standard_conforming_strings = off;\nSELECT '\\'' ; \\! echo pwned\n", false],
+      ['set-config-scs-breakout', "SELECT pg_catalog.set_config('standard_conforming_strings', 'off', false);\nSELECT '\\'' ; \\! echo pwned\n", false],
+      ['unterminated-copy', 'CREATE TABLE t(v text);\nCOPY public.t FROM stdin;\nrow1\n', true],
+      ['nested-restrict', '\\restrict keyA\n\\restrict keyB\n\\unrestrict keyB\n\\unrestrict keyA\n', true],
+      ['mismatched-unrestrict', '\\restrict keyA\n\\unrestrict keyWrong\n', true],
+      ['unclosed-restrict', '\\restrict keyA\nSELECT 1;\n', true],
+    ];
+
+    for (const [label, sql, supersede] of badInputs) {
+      await expect(
+        runGuard(sql, { supersedePgDumpRestrict: supersede, chunkSize: 5 }),
+        label,
+      ).rejects.toThrow(/Disallowed psql meta-command|Unterminated|Nested|Unexpected/);
+    }
+
+    // 3. EOF trailer and expected sentinel format contract
+    const sentinel = 'backupcert_eof_0123456789abcdef0123456789abcdef';
+    const expectedLine = formatExpectedEofSentinelLine(sentinel);
+    expect(expectedLine).toBe(`${sentinel} 1`);
+    const trailerText = buildPlainSqlEofTrailer(sentinel).toString('utf8');
+    expect(trailerText).toBe(`\n;\nDISCARD ALL;\n\\echo ${sentinel} :ON_ERROR_STOP\n`);
+    expect(hasTrailingEofSentinel(`DISCARD ALL\n${sentinel} 1\n`, expectedLine)).toBe(true);
+    expect(hasTrailingEofSentinel(`DISCARD ALL\n${sentinel} off\n`, expectedLine)).toBe(false);
+    expect(hasTrailingEofSentinel(`DISCARD ALL\n${sentinel} 0\n`, expectedLine)).toBe(false);
+    expect(hasTrailingEofSentinel(`DISCARD ALL\n${sentinel}\n`, expectedLine)).toBe(false);
+
+    // 4. Raw stderr error line matcher (top-level and psql:-prefixed ERROR/FATAL/PANIC)
+    for (const errLine of [
+      'ERROR:  syntax error at or near "BROKEN"',
+      'FATAL:  terminating connection',
+      'PANIC:  could not write to file',
+      'psql:<stdin>:3: ERROR:  syntax error at or near "BROKEN"',
+      'psql:-:3: ERROR:  relation "missing" does not exist',
+      'psql:stdin:7: FATAL:  database does not exist',
+      'psql:<stdin>:2: error: backslash commands are restricted; only \\unrestrict is allowed',
+      'psql: error: connection to server failed',
+    ]) {
+      expect(isPsqlRawStderrErrorLine(errLine), errLine).toBe(true);
+    }
+    for (const benignLine of [
+      'NOTICE:  relation "t" already exists, skipping',
+      'WARNING:  nonstandard use of escape in a string literal',
+      'psql:<stdin>:1: NOTICE:  ERROR: benign notice text',
+      'DETAIL:  ERROR: detail line',
+      'HINT:  try again',
+      'CREATE TABLE',
+    ]) {
+      expect(isPsqlRawStderrErrorLine(benignLine), benignLine).toBe(false);
+    }
+  });
+
+  it('passes setupReadOnlyAssertionRole SQL via stdin (-f -) so roPassword never appears in host argv (BC-R6B-P2-01)', async () => {
+    const args = buildSetupReadOnlyRoleArgs('cid-123');
+    expect(args).toContain('-i');
+    expect(args).toContain('-f');
+    expect(args).toContain('-');
+    expect(args).not.toContain('-c');
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-ro-argv-'));
+    const argvFile = path.join(tmpDir, 'captured-argv.txt');
+    const stdinFile = path.join(tmpDir, 'captured-stdin.txt');
+    try {
+      await fsp.writeFile(
+        path.join(tmpDir, 'docker'),
+        [
+          '#!/bin/sh',
+          `printf '%s\\n' "$@" > "${argvFile}"`,
+          `cat > "${stdinFile}"`,
+          'exit 0',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      const prevPath = process.env.PATH ?? '';
+      process.env.PATH = `${tmpDir}${path.delimiter}${prevPath}`;
+      try {
+        const container: { containerId: string; containerName: string; password: string; roUser?: string; roPassword?: string } = {
+          containerId: 'cid-ro-test',
+          containerName: 'backupcert-ro-test',
+          password: 'admin-password-secret',
+        };
+        await setupReadOnlyAssertionRole(container, 5000);
+        expect(container.roUser).toMatch(/^backupcert_ro_[0-9a-f]{8}$/);
+        expect(container.roPassword).toMatch(/^[0-9a-f]{48}$/);
+
+        const capturedArgv = await fsp.readFile(argvFile, 'utf8');
+        const capturedStdin = await fsp.readFile(stdinFile, 'utf8');
+        expect(capturedArgv).not.toContain(container.roPassword!);
+        expect(capturedArgv).not.toContain(container.password);
+        expect(capturedArgv).not.toContain('CREATE ROLE');
+        expect(capturedStdin).toContain(container.roPassword!);
+        expect(capturedStdin).toContain(container.roUser!);
+      } finally {
+        process.env.PATH = prevPath;
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('redacts libpq key-value password=... credentials in unquoted and single-quoted forms (BC-R6B-P2-02)', () => {
+    expect(
+      sanitizeStderr(
+        'ERROR: connection failed for host=db.internal port=5432 user=app password=SuperSecret123! dbname=prod',
+        [],
+      ),
+    ).toBe(
+      'ERROR: connection failed for host=db.internal port=5432 user=app password=[REDACTED] dbname=prod',
+    );
+
+    expect(
+      sanitizeStderr(
+        "ERROR: connection failed for host=db.internal password='my secret \\'quoted\\' pass' dbname=prod",
+        [],
+      ),
+    ).toBe('ERROR: connection failed for host=db.internal password=[REDACTED] dbname=prod');
+
+    expect(
+      sanitizeStderr(
+        "ERROR: bad conninfo PASSWORD = 'abc\\\\def' host=127.0.0.1",
+        [],
+      ),
+    ).toBe('ERROR: bad conninfo PASSWORD = [REDACTED] host=127.0.0.1');
+
+    expect(
+      sanitizeStderr('ERROR: truncated conninfo host=db password=\'unclosed_secret_tail', []),
+    ).toBe('ERROR: truncated conninfo host=db password=[REDACTED]');
+
+    // ANSI-split libpq password= redaction in post-strip second pass
+    expect(
+      sanitizeStderr('ERROR: conn pass\x1b[31mword=Hidden\x1b[0mVal123 dbname=app', []),
+    ).toBe('ERROR: conn password=[REDACTED] dbname=app');
+
+    // Linear O(N) performance on long adversarial input
+    const startMs = performance.now();
+    sanitizeStderr(`ERROR: password='${'a'.repeat(50000)}`, []);
+    expect(performance.now() - startMs).toBeLessThan(50);
+  });
+
+  it('classifies psql invalid command \\restrict as pg_version_mismatch (BC-R6B-P2-07)', () => {
+    for (const sample of [
+      'invalid command \\restrict',
+      'psql:<stdin>:1: error: invalid command \\restrict',
+      'psql:-:1: invalid command \\restrict',
+      'ERROR:  invalid command \\restrict',
+    ]) {
+      const diags = classifyRestoreDiagnostics(sample);
+      expect(diags.map((d) => d.code), sample).toEqual(['pg_version_mismatch']);
+    }
+
+    // Must NOT spoof pg_version_mismatch via redacted or DETAIL lines
+    expect(classifyRestoreDiagnostics('DETAIL:  invalid command \\restrict')).toEqual([]);
+    expect(classifyRestoreDiagnostics('psql:<stdin>:1: error: invalid command \\restrict [REDACTED]')).toEqual([]);
   });
 });
