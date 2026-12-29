@@ -11,24 +11,32 @@ export const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g;
 export const CTRL_AND_BIDI_RE =
   /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
+const SURROGATE_RE = /[\ud800-\udfff]/;
+
 function stripLoneSurrogates(input: string): string {
+  if (!SURROGATE_RE.test(input)) {
+    return input;
+  }
   let out = '';
+  let lastIdx = 0;
   for (let i = 0; i < input.length; i++) {
     const code = input.charCodeAt(i);
     if (code >= 0xd800 && code <= 0xdbff) {
       const next = i + 1 < input.length ? input.charCodeAt(i + 1) : 0;
       if (next >= 0xdc00 && next <= 0xdfff) {
-        out += input[i]! + input[i + 1]!;
         i++;
+        continue;
       }
+      out += input.slice(lastIdx, i);
+      lastIdx = i + 1;
       continue;
     }
     if (code >= 0xdc00 && code <= 0xdfff) {
-      continue;
+      out += input.slice(lastIdx, i);
+      lastIdx = i + 1;
     }
-    out += input[i]!;
   }
-  return out;
+  return lastIdx === 0 ? input : out + input.slice(lastIdx);
 }
 
 /**
