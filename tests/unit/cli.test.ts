@@ -804,6 +804,26 @@ describe('CLI commands: keygen and verify-sig', () => {
         await runCli(['verify', multiSplitPgdmp, '--out-dir', path.join(tmpDir, 'out-multi2'), '--json'], capMulti2.io),
       ).toBe(2);
       expect(capMulti2.stderr).toContain('PGDMP');
+
+      // Exact 4096 B empty Member 1 + Member 2 PGDMP must also reject at preflight with 0 Docker calls
+      const exact4096Empty = Buffer.concat([
+        Buffer.from([0x1f, 0x8b, 0x08, 0x10, 0, 0, 0, 0, 0, 0xff]),
+        Buffer.from('c'.repeat(4075), 'latin1'),
+        Buffer.from([0x00]),
+        zlib.deflateRawSync(Buffer.alloc(0)),
+        Buffer.alloc(8, 0),
+      ]);
+      expect(exact4096Empty.length).toBe(4096);
+      const multiExact4096 = path.join(tmpDir, 'multi-exact-4096-pgdmp.sql.gz');
+      await fsp.writeFile(
+        multiExact4096,
+        Buffer.concat([exact4096Empty, zlib.gzipSync(Buffer.from('PGDMP\x01\x0e\x00rest', 'binary'))]),
+      );
+      const capMulti3 = createMemoryIo();
+      expect(
+        await runCli(['verify', multiExact4096, '--out-dir', path.join(tmpDir, 'out-multi3'), '--json'], capMulti3.io),
+      ).toBe(2);
+      expect(capMulti3.stderr).toContain('PGDMP');
       await expect(fsp.lstat(dockerCallsLog)).rejects.toThrow();
 
       // 2. BC-R4-01 end-to-end: mock docker emits spoofed psql: line inside Failing row contains ->

@@ -332,6 +332,61 @@ describe('detectFormatFromBuffer', () => {
           await fh.close();
         }
       }
+
+      // Exact chunk-boundary regressions (4096 B initial read and 20480 B = 4096 + 16384 B)
+      const buildExactSizeMember = (payload: Buffer, targetBytes: number): Buffer => {
+        const base = buildGzipWithHeaderFields(payload, { fcomment: '' });
+        const padLen = targetBytes - base.length;
+        expect(padLen).toBeGreaterThanOrEqual(0);
+        const padded = buildGzipWithHeaderFields(payload, { fcomment: 'c'.repeat(padLen) });
+        expect(padded.length).toBe(targetBytes);
+        return padded;
+      };
+
+      const boundaryRejectCases: Array<{ name: string; buf: Buffer }> = [
+        {
+          name: 'exact-4096-empty-plus-pgdmp.sql.gz',
+          buf: Buffer.concat([buildExactSizeMember(Buffer.alloc(0), 4096), pgdmpMember]),
+        },
+        {
+          name: 'exact-4096-split-pgdm-plus-p.sql.gz',
+          buf: Buffer.concat([
+            buildExactSizeMember(Buffer.from('PGDM', 'binary'), 4096),
+            zlib.gzipSync(Buffer.from('P\x01\x0e\x00rest', 'binary')),
+          ]),
+        },
+        {
+          name: 'exact-20480-empty-plus-pgdmp.sql.gz',
+          buf: Buffer.concat([buildExactSizeMember(Buffer.alloc(0), 4096 + 16384), pgdmpMember]),
+        },
+      ];
+
+      for (const { name, buf } of boundaryRejectCases) {
+        const filePath = path.join(tmpDir, name);
+        await fsp.writeFile(filePath, buf);
+        const fh = await fsp.open(filePath, 'r');
+        try {
+          await expect(detectBackupFormatFromHandle(fh, filePath), name).rejects.toThrow(
+            UnsupportedBackupFormatError,
+          );
+        } finally {
+          await fh.close();
+        }
+      }
+
+      // Valid single-member SQL padded via FCOMMENT to exact 4096 B and 20480 B (exact EOF on chunk boundary)
+      const shortSqlPayload = Buffer.from('SELECT 1;\n', 'utf8');
+      for (const exactSize of [4096, 4096 + 16384]) {
+        const validExact = buildExactSizeMember(shortSqlPayload, exactSize);
+        const filePath = path.join(tmpDir, `valid-exact-${exactSize}.sql.gz`);
+        await fsp.writeFile(filePath, validExact);
+        const fh = await fsp.open(filePath, 'r');
+        try {
+          expect(await detectBackupFormatFromHandle(fh, filePath)).toBe('plain-gz');
+        } finally {
+          await fh.close();
+        }
+      }
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true });
     }

@@ -325,7 +325,7 @@ function inspectGzipMembers(buf: Buffer, allowNeedMore: boolean): GzipMembersIns
         break;
       }
       const nextOffset = deflateOffset + completeMember.consumed + GZIP_TRAILER_BYTES;
-      if (nextOffset > buf.length) {
+      if (nextOffset >= buf.length) {
         if (allowNeedMore) {
           return { status: 'need_more' };
         }
