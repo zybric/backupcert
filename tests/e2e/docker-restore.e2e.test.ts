@@ -901,6 +901,106 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
       (await runBin(['verify-sig', path.join(dumpCopyOut, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
     ).toBe(0);
 
+    // 6. Round 1 review regression vectors (PoC 1A, 1B, 2A, 2B, 3A, 3B, 3C) must ALL fail closed on real PostgreSQL
+    const pad64k = '-- pad-line-0123456789\n'.repeat(5000);
+    const longTag = `$${'a'.repeat(130)}$`;
+    const r1AttackCases: Array<[string, string]> = [
+      [
+        'poc-1a-copy-where',
+        `CREATE TABLE public.t (stdin int);\nCOPY public.t FROM '/dev/null' WHERE 1 IS DISTINCT FROM stdin;\n\\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n\\.\n`,
+      ],
+      [
+        'poc-1b-copy-sameline',
+        `CREATE TABLE public.t (a text);\nCOPY public.t FROM stdin; SELECT '\n\\.\n'; \\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+      [
+        'poc-2a-dquote-dollar',
+        `DO LANGUAGE "plpgsql"$t$ BEGIN PERFORM 1; -- '\n END $t$;\n\\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+      [
+        'poc-2b-long-dollar',
+        `SELECT ${longTag}' ; ${longTag};\n\\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+      [
+        'poc-3a-reset-all',
+        `SET standard_conforming_strings = off;\nRESET ALL;\nSELECT '\\';\n\\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+      [
+        'poc-3b-quoted-scs',
+        `SET "standard_conforming_strings" = off;\nSELECT '\\'' ; \\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+      [
+        'poc-3c-setconfig-dollar',
+        `SELECT pg_catalog.set_config('standard_conforming_strings', $$off$$, false);\nSELECT '\\'' ; \\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+    ];
+    for (const [label, content] of r1AttackCases) {
+      const f = path.join(workDir, `${label}.sql`);
+      await fsp.writeFile(f, content, 'utf8');
+      const outDir = path.join(workDir, `out-${label}`);
+      const res = await runBin([
+        'verify',
+        f,
+        '--pg-image',
+        PG_IMAGE,
+        '--key',
+        keyPath,
+        '--out-dir',
+        outDir,
+        '--json',
+      ]);
+      expect(res.code, label).toBe(1);
+      const env = JSON.parse(
+        await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
+      ) as SignedReportEnvelope;
+      expect(env.report.status, label).toBe('FAIL');
+      expect(env.report.restore.success, label).toBe(false);
+      expect(
+        (await runBin(['verify-sig', path.join(outDir, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+        label,
+      ).toBe(0);
+    }
+
+    // 7. Legitimate DO LANGUAGE "plpgsql"$t$ ... ' ... $t$; + non-stdin COPY WHERE ... FROM stdin inside pg_dump \restrict/\unrestrict must PASS
+    const legitComplexPath = path.join(workDir, 'legit-dquote-dollar-copy-where.sql');
+    await fsp.writeFile(
+      legitComplexPath,
+      [
+        '\\restrict LegitR1ComplexKey123456',
+        'CREATE TABLE public.items (stdin int, body text);',
+        "COPY public.items FROM '/dev/null' WHERE 1 IS DISTINCT FROM stdin;",
+        'DO LANGUAGE "plpgsql"$t$ BEGIN PERFORM 1; -- \'',
+        ' END $t$;',
+        "INSERT INTO public.items VALUES (1, E'escaped \\' quote'), (2, 'it''s fine');",
+        '\\unrestrict LegitR1ComplexKey123456',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const legitComplexOut = path.join(workDir, 'out-legit-complex');
+    const legitComplexRes = await runBin([
+      'verify',
+      legitComplexPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      legitComplexOut,
+      '--assert-rows',
+      'public.items==2',
+      '--json',
+    ]);
+    expect(legitComplexRes.code).toBe(0);
+    const legitComplexEnv = JSON.parse(
+      await fsp.readFile(path.join(legitComplexOut, 'backupcert-report.json'), 'utf8'),
+    ) as SignedReportEnvelope;
+    expect(legitComplexEnv.report.status).toBe('PASS');
+    expect(legitComplexEnv.report.inventory.totalRows).toBe(2);
+    expect(
+      (await runBin(['verify-sig', path.join(legitComplexOut, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+    ).toBe(0);
+
     expect(await listManagedContainers()).toEqual([]);
   });
 });

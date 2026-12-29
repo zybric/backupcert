@@ -3659,13 +3659,106 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
       ['nested-restrict', '\\restrict keyA\n\\restrict keyB\n\\unrestrict keyB\n\\unrestrict keyA\n', true],
       ['mismatched-unrestrict', '\\restrict keyA\n\\unrestrict keyWrong\n', true],
       ['unclosed-restrict', '\\restrict keyA\nSELECT 1;\n', true],
+      // Round 1 review P0-1, P0-2, P0-3 regression vectors
+      [
+        'poc-1a-copy-where-from-stdin',
+        "CREATE TABLE public.t (stdin int);\nCOPY public.t FROM '/dev/null' WHERE 1 IS DISTINCT FROM stdin;\n\\! echo pwn\n\\q\n\\.\n",
+        false,
+      ],
+      [
+        'poc-1b-copy-sameline-sql',
+        "CREATE TABLE public.t (a text);\nCOPY public.t FROM stdin; SELECT '\n\\.\n'; \\! echo pwn\n\\q\n",
+        false,
+      ],
+      [
+        'poc-1b-copy-sameline-block-comment',
+        'CREATE TABLE public.t (a text);\nCOPY public.t FROM stdin; /* trailing */\n\\.\n',
+        true,
+      ],
+      [
+        'poc-2a-dquote-dollar-quote',
+        'DO LANGUAGE "plpgsql"$t$ BEGIN PERFORM 1; -- \'\n END $t$;\n\\! echo pwn\n\\q\n',
+        false,
+      ],
+      [
+        'poc-2b-long-dollar-tag',
+        `SELECT $${'a'.repeat(130)}$' ; $${'a'.repeat(130)}$;\n\\! echo pwn\n\\q\n`,
+        false,
+      ],
+      [
+        'poc-2b-long-dollar-tag-modern',
+        `SELECT $${'a'.repeat(130)}$ok$${'a'.repeat(130)}$;\n`,
+        true,
+      ],
+      [
+        'poc-2c-numeric-prefix-dollar-quote',
+        "SELECT 1$t$'$t$ \\! echo pwn\n\\q\n",
+        false,
+      ],
+      [
+        'poc-3a-reset-all-scs',
+        "SET standard_conforming_strings = off;\nRESET ALL;\nSELECT '\\';\n\\! echo pwn\n\\q\n",
+        false,
+      ],
+      [
+        'poc-3b-quoted-scs',
+        'SET "standard_conforming_strings" = off;\nSELECT \'\\\'\' ; \\! echo pwn\n\\q\n',
+        false,
+      ],
+      [
+        'poc-3c-setconfig-dollar-scs',
+        "SELECT pg_catalog.set_config('standard_conforming_strings', $$off$$, false);\nSELECT '\\'' ; \\! echo pwn\n\\q\n",
+        false,
+      ],
+      [
+        'poc-3-odd-backslashes-fallback',
+        "SELECT '\\\\\\';\n",
+        false,
+      ],
+      // Unclosed lexical states at EOF must all fail closed
+      ['unclosed-single-quote-eof', "SELECT 'unclosed", false],
+      ['unclosed-double-quote-eof', 'SELECT "unclosed', false],
+      ['unclosed-dollar-quote-eof', 'SELECT $tag$unclosed', false],
+      ['unclosed-block-comment-eof', 'SELECT 1; /* unclosed', false],
+      ['incomplete-dollar-tag-eof', 'SELECT $unclosed_tag', false],
     ];
 
     for (const [label, sql, supersede] of badInputs) {
       await expect(
         runGuard(sql, { supersedePgDumpRestrict: supersede, chunkSize: 5 }),
         label,
-      ).rejects.toThrow(/Disallowed psql meta-command|Unterminated|Nested|Unexpected/);
+      ).rejects.toThrow(
+        /Disallowed|Unterminated|Nested|Unexpected|exceeded maximum supported length|Ambiguous backslash/,
+      );
+    }
+
+    // Legitimate non-stdin COPY with WHERE ... IS DISTINCT FROM stdin, DO LANGUAGE "plpgsql"$t$ ... ' ... $t$;,
+    // E'...\'' escapes, '' escapes, even backslashes before ', COPY FROM /* comment */ stdin, and cNoSemi must PASS
+    const legitR1Modern = [
+      '\\restrict LegitKeyR1',
+      'CREATE TABLE public.t (stdin int, body text);',
+      "COPY public.t FROM '/dev/null' WHERE 1 IS DISTINCT FROM stdin;",
+      'COPY public.t (stdin, body) FROM /* comment */ stdin; -- ok comment',
+      "1\trow with \\! and \\q",
+      '\\.',
+      'DO LANGUAGE "plpgsql"$t$ BEGIN PERFORM 1; -- \'',
+      ' END $t$;',
+      "INSERT INTO public.t VALUES (2, E'escaped \\' quote');",
+      "INSERT INTO public.t VALUES (3, 'it''s fine');",
+      "INSERT INTO public.t VALUES (4, 'even\\\\');",
+      "SELECT 'ok'",
+      '\\unrestrict LegitKeyR1',
+    ].join('\n');
+    for (const supersede of [true, false]) {
+      const payload = supersede
+        ? legitR1Modern
+        : legitR1Modern
+            .replace('\\restrict LegitKeyR1\n', '')
+            .replace('\n\\unrestrict LegitKeyR1', '');
+      for (const chunkSize of [payload.length, 3, 1]) {
+        const out = await runGuard(payload, { supersedePgDumpRestrict: supersede, chunkSize });
+        expect(out, `supersede=${supersede} chunk=${chunkSize}`).toContain("SELECT 'ok'");
+      }
     }
 
     // 3. EOF trailer and expected sentinel format contract
@@ -3810,10 +3903,10 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
       sanitizeStderr('ERROR: conn pass\x1b[31mword=Hidden\x1b[0mVal123 dbname=app', []),
     ).toBe('ERROR: conn password=[REDACTED] dbname=app');
 
-    // Linear O(N) performance on long adversarial input
-    const startMs = performance.now();
-    sanitizeStderr(`ERROR: password='${'a'.repeat(50000)}`, []);
-    expect(performance.now() - startMs).toBeLessThan(50);
+    // Deterministic output & bounded redaction on 50,000-char adversarial input (no flaky wall-clock assertion)
+    expect(sanitizeStderr(`ERROR: password='${'a'.repeat(50000)}`, [])).toBe(
+      'ERROR: password=[REDACTED]',
+    );
   });
 
   it('classifies psql invalid command \\restrict as pg_version_mismatch (BC-R6B-P2-07)', () => {

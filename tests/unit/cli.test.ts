@@ -1333,6 +1333,9 @@ describe('CLI commands: keygen and verify-sig', () => {
       mockPsqlHelper,
       [
         'import readline from "node:readline";',
+        'const args = process.argv.slice(2);',
+        'const cArgs = [];',
+        'for (let i = 0; i < args.length; i++) { if (args[i] === "-c" && i + 1 < args.length) cArgs.push(args[++i]); }',
         'const rl = readline.createInterface({ input: process.stdin });',
         'rl.on("line", (line) => {',
         '  const trimmed = line.trim();',
@@ -1341,6 +1344,11 @@ describe('CLI commands: keygen and verify-sig', () => {
         '  }',
         '  if (line.startsWith("\\\\echo ")) {',
         '    process.stdout.write(line.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
+        '  }',
+        '});',
+        'rl.on("close", () => {',
+        '  for (const c of cArgs) {',
+        '    if (c.startsWith("\\\\echo ")) process.stdout.write(c.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
         '  }',
         '});',
       ].join('\n'),
@@ -1364,7 +1372,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
         '      *pg_extension*) echo \'[{"ext_name":"plpgsql","ext_version":"1.0","ext_schema":"pg_catalog"}]\'; exit 0 ;;',
         '      *pg_class*) echo \'[{"schema_name":"public","table_name":"t","column_count":1,"row_count":1}]\'; exit 0 ;;',
-        `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" ;;`,
+        `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" "$@" ;;`,
         '      *) exit 0 ;;',
         '    esac',
         '    ;;',
@@ -1610,6 +1618,9 @@ describe('CLI commands: keygen and verify-sig', () => {
       mockPsqlHelper,
       [
         'import readline from "node:readline";',
+        'const args = process.argv.slice(2);',
+        'const cArgs = [];',
+        'for (let i = 0; i < args.length; i++) { if (args[i] === "-c" && i + 1 < args.length) cArgs.push(args[++i]); }',
         'const rl = readline.createInterface({ input: process.stdin });',
         'let inCopy = false;',
         'rl.on("line", (line) => {',
@@ -1635,6 +1646,11 @@ describe('CLI commands: keygen and verify-sig', () => {
         '  }',
         '  if (line.startsWith("\\\\echo ")) {',
         '    process.stdout.write(line.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
+        '  }',
+        '});',
+        'rl.on("close", () => {',
+        '  for (const c of cArgs) {',
+        '    if (c.startsWith("\\\\echo ")) process.stdout.write(c.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
         '  }',
         '});',
       ].join('\n'),
@@ -1663,7 +1679,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         `        if [ -f "${truncateFlagFile}" ]; then cat >/dev/null; echo "5"; exit 0; fi`,
         '        wc -c; exit 0 ;;',
         '      *pg_restore*) exit 0 ;;',
-        `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" ;;`,
+        `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" "$@" ;;`,
         '      *) exit 0 ;;',
         '    esac',
         '    ;;',
@@ -1771,11 +1787,19 @@ describe('CLI commands: keygen and verify-sig', () => {
       mockPsqlHelper,
       [
         'import readline from "node:readline";',
+        'const args = process.argv.slice(2);',
+        'const cArgs = [];',
+        'for (let i = 0; i < args.length; i++) { if (args[i] === "-c" && i + 1 < args.length) cArgs.push(args[++i]); }',
         'const rl = readline.createInterface({ input: process.stdin });',
         'rl.on("line", (line) => {',
         '  if (line.startsWith("\\\\echo ")) process.stdout.write(line.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
         '});',
-        'rl.on("close", () => process.exit(0));',
+        'rl.on("close", () => {',
+        '  for (const c of cArgs) {',
+        '    if (c.startsWith("\\\\echo ")) process.stdout.write(c.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
+        '  }',
+        '  process.exit(0);',
+        '});',
       ].join('\n'),
       'utf8',
     );
@@ -1803,7 +1827,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
         '      *pg_extension*) echo \'[]\'; exit 0 ;;',
         `      *pg_class*) cat "${invPath}"; exit 0 ;;`,
-        `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" ;;`,
+        `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" "$@" ;;`,
         '      *) exit 0 ;;',
         '    esac',
         '    ;;',
@@ -1914,11 +1938,19 @@ describe('CLI commands: keygen and verify-sig', () => {
       mockPsqlHelper,
       [
         'import readline from "node:readline";',
+        'const args = process.argv.slice(2);',
+        'const cArgs = [];',
+        'for (let i = 0; i < args.length; i++) { if (args[i] === "-c" && i + 1 < args.length) cArgs.push(args[++i]); }',
         'const rl = readline.createInterface({ input: process.stdin });',
         'rl.on("line", (line) => {',
         '  if (line.startsWith("\\\\echo ")) process.stdout.write(line.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
         '});',
-        'rl.on("close", () => process.exit(0));',
+        'rl.on("close", () => {',
+        '  for (const c of cArgs) {',
+        '    if (c.startsWith("\\\\echo ")) process.stdout.write(c.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
+        '  }',
+        '  process.exit(0);',
+        '});',
       ].join('\n'),
       'utf8',
     );
@@ -1939,7 +1971,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
         '      *pg_extension*) echo \'[]\'; exit 0 ;;',
         '      *pg_class*) echo \'[]\'; exit 0 ;;',
-        `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" ;;`,
+        `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" "$@" ;;`,
         '      *) exit 0 ;;',
         '    esac',
         '    ;;',
@@ -2049,7 +2081,7 @@ describe('CLI commands: keygen and verify-sig', () => {
         '    }',
         '    return 0;',
         '  }',
-        '  if (/^COPY\\b.*FROM\\s+stdin;/i.test(trimmed)) { inCopy = true; return 0; }',
+        '  if (/^COPY\\b[^\\\']*\\bFROM\\s+stdin;/i.test(trimmed)) { inCopy = true; return 0; }',
         '  if (/^BEGIN\\b/i.test(trimmed)) { inTx = true; return 0; }',
         '  if (/^COMMIT\\b/i.test(trimmed)) { inTx = false; return 0; }',
         '  if (/^DISCARD\\s+ALL\\b/i.test(trimmed)) {',
@@ -2207,6 +2239,153 @@ describe('CLI commands: keygen and verify-sig', () => {
         await runCli(['verify', pgDumpGzPath, '--out-dir', pgDumpGzOut, '--json'], capDumpGz.io),
       ).toBe(0);
       expect((JSON.parse(capDumpGz.stdout) as { status: string }).status).toBe('PASS');
+
+      // Modern mode: legitimate DO LANGUAGE "plpgsql"$t$ ... ' ... $t$; and non-stdin COPY WHERE ... FROM stdin inside pg_dump \restrict/\unrestrict must PASS
+      const modernLegitPath = path.join(tmpDir, 'modern-legit-r1.sql');
+      await fsp.writeFile(
+        modernLegitPath,
+        [
+          '\\restrict LegitR1Key999',
+          'CREATE TABLE public.t (stdin int);',
+          "COPY public.t FROM '/dev/null' WHERE 1 IS DISTINCT FROM stdin;",
+          'DO LANGUAGE "plpgsql"$t$ BEGIN PERFORM 1; -- \'',
+          ' END $t$;',
+          '\\unrestrict LegitR1Key999',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      const capModernLegit = createMemoryIo();
+      expect(
+        await runCli(
+          ['verify', modernLegitPath, '--out-dir', path.join(tmpDir, 'out-modern-legit'), '--json'],
+          capModernLegit.io,
+        ),
+      ).toBe(0);
+      expect((JSON.parse(capModernLegit.stdout) as { status: string }).status).toBe('PASS');
+    } finally {
+      process.env.PATH = prevPath;
+    }
+
+    // Legacy fallback mode (supportsRestrict=false): verify sentinel stays out-of-band (never in stdin) AND all 6 R1 PoC bypasses fail closed
+    const legacyBinDir = path.join(tmpDir, 'mock-bin-r6b-02-legacy');
+    await fsp.mkdir(legacyBinDir, { recursive: true });
+    const legacyStdinPath = path.join(tmpDir, 'r6b02-legacy-stdin.txt');
+    const legacyPsqlHelper = path.join(legacyBinDir, 'mock-psql-legacy.mjs');
+    await fsp.writeFile(
+      legacyPsqlHelper,
+      [
+        'import fs from "node:fs";',
+        'const args = process.argv.slice(2);',
+        'const cArgs = [];',
+        'for (let i = 0; i < args.length; i++) { if (args[i] === "-c" && i + 1 < args.length) cArgs.push(args[++i]); }',
+        'const input = fs.readFileSync(0, "utf8");',
+        // Legacy psql without \restrict prints BOTH markers on probe so probePsqlRestrictSupport returns false
+        'if (!args.includes("ON_ERROR_STOP=1")) {',
+        '  for (const line of input.split(/\\r?\\n/)) {',
+        '    if (line.startsWith("\\\\echo ")) process.stdout.write(line.slice(6) + "\\n");',
+        '  }',
+        '  process.exit(0);',
+        '}',
+        `fs.writeFileSync(${JSON.stringify(legacyStdinPath)}, input, "utf8");`,
+        'for (const c of cArgs) {',
+        '  if (c.startsWith("\\\\echo ")) process.stdout.write(c.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
+        '}',
+        'process.exit(0);',
+      ].join('\n'),
+      'utf8',
+    );
+    await fsp.writeFile(
+      path.join(legacyBinDir, 'docker'),
+      [
+        '#!/bin/sh',
+        'cmd="$1"',
+        'case "$cmd" in',
+        '  info) echo "27.0.0"; exit 0 ;;',
+        '  run) echo "mock-cid-r6b-02-legacy"; exit 0 ;;',
+        '  rm) exit 0 ;;',
+        '  inspect) exit 1 ;;',
+        '  exec)',
+        '    case "$*" in',
+        '      *pg_isready*) exit 0 ;;',
+        '      *"SELECT 1"*) echo "1"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.4"; exit 0 ;;',
+        '      *pg_extension*) echo \'[]\'; exit 0 ;;',
+        '      *pg_class*) echo \'[{"schema_name":"public","table_name":"t","column_count":1,"row_count":1}]\'; exit 0 ;;',
+        `      *psql*) exec "${process.execPath}" "${legacyPsqlHelper}" "$@" ;;`,
+        '      *) exit 0 ;;',
+        '    esac',
+        '    ;;',
+        '  *) exit 0 ;;',
+        'esac',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    process.env.PATH = `${legacyBinDir}${path.delimiter}${prevPath}`;
+    try {
+      const longTag = `$${'a'.repeat(130)}$`;
+      const legacyBypassVectors: Array<[string, string]> = [
+        [
+          'poc-1a-copy-where.sql',
+          `CREATE TABLE public.t (stdin int);\nCOPY public.t FROM '/dev/null' WHERE 1 IS DISTINCT FROM stdin;\n\\! echo pwn\n\\q\n\\.\n`,
+        ],
+        [
+          'poc-1b-copy-sameline.sql',
+          `CREATE TABLE public.t (a text);\nCOPY public.t FROM stdin; SELECT '\n\\.\n'; \\! echo pwn\n\\q\n`,
+        ],
+        [
+          'poc-2a-dquote-dollar.sql',
+          `DO LANGUAGE "plpgsql"$t$ BEGIN PERFORM 1; -- '\n END $t$;\n\\! echo pwn\n\\q\n`,
+        ],
+        [
+          'poc-2b-long-dollar-tag.sql',
+          `SELECT ${longTag}' ; ${longTag};\n\\! echo pwn\n\\q\n`,
+        ],
+        [
+          'poc-3a-reset-all.sql',
+          `SET standard_conforming_strings = off;\nRESET ALL;\nSELECT '\\';\n\\! echo pwn\n\\q\n`,
+        ],
+        [
+          'poc-3b-quoted-scs.sql',
+          `SET "standard_conforming_strings" = off;\nSELECT '\\'' ; \\! echo pwn\n\\q\n`,
+        ],
+        [
+          'poc-3c-setconfig-dollar.sql',
+          `SELECT pg_catalog.set_config('standard_conforming_strings', $$off$$, false);\nSELECT '\\'' ; \\! echo pwn\n\\q\n`,
+        ],
+      ];
+
+      for (const [name, content] of legacyBypassVectors) {
+        const f = path.join(tmpDir, name);
+        await fsp.writeFile(f, content, 'utf8');
+        const outDir = path.join(tmpDir, `out-${name}`);
+        const cap = createMemoryIo();
+        expect(await runCli(['verify', f, '--out-dir', outDir, '--json'], cap.io), name).toBe(1);
+        const env = JSON.parse(
+          await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
+        ) as { report: { status: string; restore: { success: boolean } } };
+        expect(env.report.status, name).toBe('FAIL');
+        expect(env.report.restore.success, name).toBe(false);
+      }
+
+      // Valid fallback restore: passes AND stdin NEVER contains backupcert_eof_ sentinel
+      const legacyValidPath = path.join(tmpDir, 'legacy-valid.sql');
+      await fsp.writeFile(
+        legacyValidPath,
+        "CREATE TABLE public.t (id int, body text);\nINSERT INTO public.t VALUES (1, E'escaped \\' quote');\nINSERT INTO public.t VALUES (2, 'it''s fine');\nSELECT 'ok'",
+        'utf8',
+      );
+      const capLegacyValid = createMemoryIo();
+      expect(
+        await runCli(
+          ['verify', legacyValidPath, '--out-dir', path.join(tmpDir, 'out-legacy-valid'), '--json'],
+          capLegacyValid.io,
+        ),
+      ).toBe(0);
+      expect((JSON.parse(capLegacyValid.stdout) as { status: string }).status).toBe('PASS');
+      const capturedLegacyStdin = await fsp.readFile(legacyStdinPath, 'utf8');
+      expect(capturedLegacyStdin).not.toContain('backupcert_eof_');
     } finally {
       process.env.PATH = prevPath;
     }

@@ -2396,7 +2396,8 @@ export function createPlainSqlRestoreGuard(options: {
 
   // Normal-state tiny lookahead / lexical trackers
   let atLineStart = true;
-  let prevWasIdentChar = false;
+  let inUnquotedIdent = false;
+  let inNumericLiteral = false;
   let pendingDash = false;
   let pendingSlash = false;
   let pendingEscapeE = false;
@@ -2404,12 +2405,18 @@ export function createPlainSqlRestoreGuard(options: {
 
   // Quote / comment trackers
   let standardConformingStrings = true;
+  let explicitEscapeString = false;
   let singleQuoteEscape = false;
+  let singleQuoteTrailingBackslashes = 0;
   let pendingQuoteBackslash = false;
   let pendingSingleQuoteClose = false;
   let pendingDoubleQuoteClose = false;
+  let doubleQuoteIdentBuf = '';
+  let capturingDoubleQuoteIdent = false;
   let dollarTag = '';
   let dollarMatchPos = 0;
+  let dollarArgBuf = '';
+  let capturingDollarArg = false;
   let blockCommentDepth = 0;
   let pendingCommentSlash = false;
   let pendingCommentStar = false;
@@ -2419,8 +2426,10 @@ export function createPlainSqlRestoreGuard(options: {
   let parenDepth = 0;
   let currentWord = '';
   let stmtFirstWord = '';
-  let copySawFrom = false;
+  let copySourceDecided = false;
+  let copyExpectingSource = false;
   let copyIsFromStdin = false;
+  let copyWaitComment = false;
   let sawScsIdent = false;
   let pendingScsValue: boolean | null = null;
   let setConfigStage: 0 | 1 | 2 | 3 = 0;
@@ -2441,8 +2450,10 @@ export function createPlainSqlRestoreGuard(options: {
     hasPendingSqlStatement = false;
     currentWord = '';
     stmtFirstWord = '';
-    copySawFrom = false;
+    copySourceDecided = false;
+    copyExpectingSource = false;
     copyIsFromStdin = false;
+    copyWaitComment = false;
     parenDepth = 0;
     sawScsIdent = false;
     pendingScsValue = null;
@@ -2451,6 +2462,18 @@ export function createPlainSqlRestoreGuard(options: {
     setConfigCapturingQuote = false;
     scsCapturingQuote = false;
     scsQuoteBuf = '';
+    doubleQuoteIdentBuf = '';
+    capturingDoubleQuoteIdent = false;
+    dollarArgBuf = '';
+    capturingDollarArg = false;
+  };
+
+  const resolveNonStdinCopySource = () => {
+    if (stmtFirstWord === 'copy' && parenDepth === 0 && copyExpectingSource) {
+      copyExpectingSource = false;
+      copySourceDecided = true;
+      copyIsFromStdin = false;
+    }
   };
 
   const parseBooleanSqlSetting = (val: string): boolean | null => {
@@ -2462,6 +2485,19 @@ export function createPlainSqlRestoreGuard(options: {
       return true;
     }
     return null;
+  };
+
+  const applyCapturedSetConfigArg = (argText: string) => {
+    if (setConfigStage === 2) {
+      setConfigStage =
+        argText.trim().toLowerCase() === 'standard_conforming_strings' ? 3 : 0;
+    } else if (setConfigStage === 3) {
+      const parsed = parseBooleanSqlSetting(argText);
+      if (parsed !== null) {
+        pendingScsValue = parsed;
+      }
+      setConfigStage = 0;
+    }
   };
 
   const finishWord = () => {
@@ -2478,14 +2514,23 @@ export function createPlainSqlRestoreGuard(options: {
     if (parenDepth === 0) {
       if (stmtFirstWord === '') {
         stmtFirstWord = wordLower;
+        if (wordLower === 'rollback' || wordLower === 'abort') {
+          pendingScsValue = true;
+        }
       } else if (stmtFirstWord === 'copy') {
-        if (wordLower === 'from' && !copyIsFromStdin) {
-          copySawFrom = true;
-        } else if (copySawFrom && !copyIsFromStdin) {
-          if (wordLower === 'stdin') {
-            copyIsFromStdin = true;
+        if (!copySourceDecided) {
+          if (copyExpectingSource) {
+            if (wordLower === 'stdin') {
+              copyIsFromStdin = true;
+            }
+            copyExpectingSource = false;
+            copySourceDecided = true;
+          } else if (wordLower === 'to') {
+            copyIsFromStdin = false;
+            copySourceDecided = true;
+          } else if (wordLower === 'from') {
+            copyExpectingSource = true;
           }
-          copySawFrom = false;
         }
       } else if (stmtFirstWord === 'set') {
         if (wordLower === 'standard_conforming_strings') {
@@ -2496,6 +2541,14 @@ export function createPlainSqlRestoreGuard(options: {
             pendingScsValue = parsed;
           }
           sawScsIdent = false;
+        }
+      } else if (stmtFirstWord === 'reset') {
+        if (wordLower === 'all' || wordLower === 'standard_conforming_strings') {
+          pendingScsValue = true;
+        }
+      } else if (stmtFirstWord === 'discard') {
+        if (wordLower === 'all') {
+          pendingScsValue = true;
         }
       }
     }
@@ -2573,7 +2626,8 @@ export function createPlainSqlRestoreGuard(options: {
           if (copyLineState === 2 || copyLineState === 3) {
             state = 'normal';
             atLineStart = true;
-            prevWasIdentChar = false;
+            inUnquotedIdent = false;
+            inNumericLiteral = false;
             copyLineState = 0;
             resetStatementTracking();
           } else {
@@ -2605,7 +2659,8 @@ export function createPlainSqlRestoreGuard(options: {
           backslashBuf = '';
           state = 'normal';
           atLineStart = true;
-          prevWasIdentChar = false;
+          inUnquotedIdent = false;
+          inNumericLiteral = false;
           segStart = i + 1;
           continue;
         }
@@ -2621,20 +2676,32 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (state === 'copy_wait_eol') {
         if (ch === '\n') {
-          pendingDash = false;
+          if (pendingDash) {
+            pendingDash = false;
+            return new Error(
+              'Disallowed trailing SQL or tokens on the same line after COPY ... FROM stdin; in plain SQL backup stream',
+            );
+          }
+          copyWaitComment = false;
           state = 'copy_data';
           copyLineState = 0;
+          continue;
+        }
+        if (copyWaitComment) {
           continue;
         }
         if (pendingDash) {
           pendingDash = false;
           if (ch === '-') {
-            // Inline `--` comment after `COPY ... FROM stdin;` until `\n`
-            while (i + 1 < text.length && text[i + 1] !== '\n') {
-              i++;
-            }
+            copyWaitComment = true;
             continue;
           }
+          return new Error(
+            'Disallowed trailing SQL or tokens on the same line after COPY ... FROM stdin; in plain SQL backup stream',
+          );
+        }
+        if (ch === ' ' || ch === '\t' || ch === '\r') {
+          continue;
         }
         if (ch === '-') {
           pendingDash = true;
@@ -2650,14 +2717,17 @@ export function createPlainSqlRestoreGuard(options: {
           segStart = i + 1;
           continue;
         }
-        continue;
+        return new Error(
+          'Disallowed trailing SQL or tokens on the same line after COPY ... FROM stdin; in plain SQL backup stream',
+        );
       }
 
       if (state === 'line_comment') {
         if (ch === '\n') {
           state = 'normal';
           atLineStart = true;
-          prevWasIdentChar = false;
+          inUnquotedIdent = false;
+          inNumericLiteral = false;
         }
         continue;
       }
@@ -2676,7 +2746,8 @@ export function createPlainSqlRestoreGuard(options: {
             blockCommentDepth--;
             if (blockCommentDepth === 0) {
               state = 'normal';
-              prevWasIdentChar = false;
+              inUnquotedIdent = false;
+              inNumericLiteral = false;
             }
             continue;
           }
@@ -2693,13 +2764,24 @@ export function createPlainSqlRestoreGuard(options: {
         if (ch === dollarTag[dollarMatchPos]) {
           dollarMatchPos++;
           if (dollarMatchPos === dollarTag.length) {
+            if (capturingDollarArg) {
+              const contentLen = Math.max(0, dollarArgBuf.length - (dollarTag.length - 1));
+              applyCapturedSetConfigArg(dollarArgBuf.slice(0, contentLen));
+              capturingDollarArg = false;
+              dollarArgBuf = '';
+            }
             state = 'normal';
             dollarTag = '';
             dollarMatchPos = 0;
-            prevWasIdentChar = false;
+            inUnquotedIdent = false;
+            inNumericLiteral = false;
+            continue;
           }
         } else {
           dollarMatchPos = ch === '$' ? 1 : 0;
+        }
+        if (capturingDollarArg && dollarArgBuf.length < 40 + dollarTag.length) {
+          dollarArgBuf += ch;
         }
         continue;
       }
@@ -2708,15 +2790,33 @@ export function createPlainSqlRestoreGuard(options: {
         if (pendingDoubleQuoteClose) {
           pendingDoubleQuoteClose = false;
           if (ch === '"') {
+            if (capturingDoubleQuoteIdent && doubleQuoteIdentBuf.length < 40) {
+              doubleQuoteIdentBuf += '"';
+            }
             continue;
           }
+          if (capturingDoubleQuoteIdent) {
+            const lowerIdent = doubleQuoteIdentBuf.toLowerCase();
+            if (stmtFirstWord === 'set' && lowerIdent === 'standard_conforming_strings') {
+              sawScsIdent = true;
+            } else if (stmtFirstWord === 'reset' && lowerIdent === 'standard_conforming_strings') {
+              pendingScsValue = true;
+            }
+            capturingDoubleQuoteIdent = false;
+            doubleQuoteIdentBuf = '';
+          }
           state = 'normal';
-          prevWasIdentChar = true;
+          inUnquotedIdent = false;
+          inNumericLiteral = false;
           i--;
           continue;
         }
         if (ch === '"') {
           pendingDoubleQuoteClose = true;
+          continue;
+        }
+        if (capturingDoubleQuoteIdent && doubleQuoteIdentBuf.length < 40) {
+          doubleQuoteIdentBuf += ch;
         }
         continue;
       }
@@ -2724,15 +2824,14 @@ export function createPlainSqlRestoreGuard(options: {
       if (state === 'single_quote') {
         if (pendingQuoteBackslash) {
           pendingQuoteBackslash = false;
-          if ((scsCapturingQuote || setConfigCapturingQuote) && (scsQuoteBuf.length < 40 || setConfigArgBuf.length < 40)) {
-            if (scsCapturingQuote && scsQuoteBuf.length < 40) scsQuoteBuf += ch;
-            if (setConfigCapturingQuote && setConfigArgBuf.length < 40) setConfigArgBuf += ch;
-          }
+          if (scsCapturingQuote && scsQuoteBuf.length < 40) scsQuoteBuf += ch;
+          if (setConfigCapturingQuote && setConfigArgBuf.length < 40) setConfigArgBuf += ch;
           continue;
         }
         if (pendingSingleQuoteClose) {
           pendingSingleQuoteClose = false;
           if (ch === "'") {
+            singleQuoteTrailingBackslashes = 0;
             continue;
           }
           if (scsCapturingQuote) {
@@ -2744,31 +2843,59 @@ export function createPlainSqlRestoreGuard(options: {
             scsQuoteBuf = '';
           }
           if (setConfigCapturingQuote) {
-            if (setConfigStage === 2) {
-              setConfigStage =
-                setConfigArgBuf.trim().toLowerCase() === 'standard_conforming_strings' ? 3 : 0;
-            } else if (setConfigStage === 3) {
-              const parsed = parseBooleanSqlSetting(setConfigArgBuf);
-              if (parsed !== null) {
-                pendingScsValue = parsed;
-              }
-              setConfigStage = 0;
-            }
+            applyCapturedSetConfigArg(setConfigArgBuf);
             setConfigCapturingQuote = false;
             setConfigArgBuf = '';
           }
           state = 'normal';
-          prevWasIdentChar = false;
+          explicitEscapeString = false;
+          singleQuoteTrailingBackslashes = 0;
+          inUnquotedIdent = false;
+          inNumericLiteral = false;
           i--;
           continue;
         }
-        if (singleQuoteEscape && ch === '\\') {
-          pendingQuoteBackslash = true;
-          continue;
-        }
-        if (ch === "'") {
-          pendingSingleQuoteClose = true;
-          continue;
+        if (explicitEscapeString) {
+          if (ch === '\\') {
+            pendingQuoteBackslash = true;
+            continue;
+          }
+          if (ch === "'") {
+            pendingSingleQuoteClose = true;
+            continue;
+          }
+        } else if (!options.supersedePgDumpRestrict) {
+          // Structural invariant in fallback mode (without native psql \restrict):
+          // standard_conforming_strings=on vs off can ONLY diverge on an odd run of
+          // backslashes immediately before `'` inside a non-E single-quoted literal.
+          // Fail closed so dynamic GUC mutations (RESET ALL, set_config, DO, etc.)
+          // can never desync the guard from psql.
+          if (ch === '\\') {
+            singleQuoteTrailingBackslashes++;
+            if (scsCapturingQuote && scsQuoteBuf.length < 40) scsQuoteBuf += ch;
+            if (setConfigCapturingQuote && setConfigArgBuf.length < 40) setConfigArgBuf += ch;
+            continue;
+          }
+          if (ch === "'") {
+            if (singleQuoteTrailingBackslashes % 2 === 1) {
+              return new Error(
+                'Ambiguous backslash before quote in non-E single-quoted literal rejected in fallback plain SQL restore mode',
+              );
+            }
+            singleQuoteTrailingBackslashes = 0;
+            pendingSingleQuoteClose = true;
+            continue;
+          }
+          singleQuoteTrailingBackslashes = 0;
+        } else {
+          if (singleQuoteEscape && ch === '\\') {
+            pendingQuoteBackslash = true;
+            continue;
+          }
+          if (ch === "'") {
+            pendingSingleQuoteClose = true;
+            continue;
+          }
         }
         if (scsCapturingQuote && scsQuoteBuf.length < 40) {
           scsQuoteBuf += ch;
@@ -2788,21 +2915,30 @@ export function createPlainSqlRestoreGuard(options: {
           state = 'dollar_quote';
           hasPendingSqlStatement = true;
           atLineStart = false;
-          prevWasIdentChar = false;
-          copySawFrom = false;
+          inUnquotedIdent = false;
+          inNumericLiteral = false;
+          resolveNonStdinCopySource();
+          if (setConfigStage === 2 || setConfigStage === 3) {
+            capturingDollarArg = true;
+            dollarArgBuf = '';
+          }
           continue;
         }
-        if (
-          (pendingDollar.length === 1 ? isSqlIdentStartChar(ch) : isDollarTagPartChar(ch)) &&
-          pendingDollar.length <= MAX_DOLLAR_TAG_CHARS
-        ) {
+        if (pendingDollar.length === 1 ? isSqlIdentStartChar(ch) : isDollarTagPartChar(ch)) {
+          if (pendingDollar.length >= MAX_DOLLAR_TAG_CHARS + 1) {
+            return new Error(
+              'Dollar-quoted string tag exceeded maximum supported length in plain SQL backup stream',
+            );
+          }
           pendingDollar += ch;
           continue;
         }
         // Not a dollar-quote (e.g. $1 positional parameter) — abandon pendingDollar and re-process `ch`
         pendingDollar = null;
         hasPendingSqlStatement = true;
-        prevWasIdentChar = false;
+        resolveNonStdinCopySource();
+        inUnquotedIdent = false;
+        inNumericLiteral = false;
         i--;
         continue;
       }
@@ -2815,6 +2951,7 @@ export function createPlainSqlRestoreGuard(options: {
           continue;
         }
         hasPendingSqlStatement = true;
+        resolveNonStdinCopySource();
         i--;
         continue;
       }
@@ -2830,6 +2967,7 @@ export function createPlainSqlRestoreGuard(options: {
           continue;
         }
         hasPendingSqlStatement = true;
+        resolveNonStdinCopySource();
         i--;
         continue;
       }
@@ -2840,11 +2978,15 @@ export function createPlainSqlRestoreGuard(options: {
           currentWord = '';
           state = 'single_quote';
           hasPendingSqlStatement = true;
+          explicitEscapeString = true;
           singleQuoteEscape = true;
+          singleQuoteTrailingBackslashes = 0;
           pendingQuoteBackslash = false;
           pendingSingleQuoteClose = false;
-          copySawFrom = false;
+          resolveNonStdinCopySource();
           atLineStart = false;
+          inUnquotedIdent = false;
+          inNumericLiteral = false;
           if (sawScsIdent) {
             scsCapturingQuote = true;
             scsQuoteBuf = '';
@@ -2873,13 +3015,15 @@ export function createPlainSqlRestoreGuard(options: {
       if (ch === '\n') {
         finishWord();
         atLineStart = true;
-        prevWasIdentChar = false;
+        inUnquotedIdent = false;
+        inNumericLiteral = false;
         continue;
       }
 
       if (ch === ' ' || ch === '\t' || ch === '\r') {
         finishWord();
-        prevWasIdentChar = false;
+        inUnquotedIdent = false;
+        inNumericLiteral = false;
         continue;
       }
 
@@ -2887,7 +3031,8 @@ export function createPlainSqlRestoreGuard(options: {
         finishWord();
         pendingDash = true;
         atLineStart = false;
-        prevWasIdentChar = false;
+        inUnquotedIdent = false;
+        inNumericLiteral = false;
         continue;
       }
 
@@ -2895,7 +3040,8 @@ export function createPlainSqlRestoreGuard(options: {
         finishWord();
         pendingSlash = true;
         atLineStart = false;
-        prevWasIdentChar = false;
+        inUnquotedIdent = false;
+        inNumericLiteral = false;
         continue;
       }
 
@@ -2903,12 +3049,15 @@ export function createPlainSqlRestoreGuard(options: {
         finishWord();
         state = 'single_quote';
         hasPendingSqlStatement = true;
+        explicitEscapeString = false;
         singleQuoteEscape = !standardConformingStrings;
+        singleQuoteTrailingBackslashes = 0;
         pendingQuoteBackslash = false;
         pendingSingleQuoteClose = false;
-        copySawFrom = false;
+        resolveNonStdinCopySource();
         atLineStart = false;
-        prevWasIdentChar = false;
+        inUnquotedIdent = false;
+        inNumericLiteral = false;
         if (sawScsIdent) {
           scsCapturingQuote = true;
           scsQuoteBuf = '';
@@ -2925,34 +3074,43 @@ export function createPlainSqlRestoreGuard(options: {
         state = 'double_quote';
         hasPendingSqlStatement = true;
         pendingDoubleQuoteClose = false;
-        copySawFrom = false;
+        resolveNonStdinCopySource();
+        if (parenDepth === 0 && (stmtFirstWord === 'set' || stmtFirstWord === 'reset')) {
+          capturingDoubleQuoteIdent = true;
+          doubleQuoteIdentBuf = '';
+        }
         atLineStart = false;
-        prevWasIdentChar = false;
+        inUnquotedIdent = false;
+        inNumericLiteral = false;
         continue;
       }
 
-      if (ch === '$' && !prevWasIdentChar) {
+      if (ch === '$' && !inUnquotedIdent) {
         finishWord();
         pendingDollar = '$';
         atLineStart = false;
+        inNumericLiteral = false;
         continue;
       }
 
       if (ch === '(') {
         finishWord();
         hasPendingSqlStatement = true;
+        resolveNonStdinCopySource();
         if (setConfigStage === 1) {
           setConfigStage = 2;
         }
         parenDepth++;
         atLineStart = false;
-        prevWasIdentChar = false;
+        inUnquotedIdent = false;
+        inNumericLiteral = false;
         continue;
       }
 
       if (ch === ')') {
         finishWord();
         hasPendingSqlStatement = true;
+        resolveNonStdinCopySource();
         if (parenDepth > 0) {
           parenDepth--;
         }
@@ -2960,7 +3118,8 @@ export function createPlainSqlRestoreGuard(options: {
           setConfigStage = 0;
         }
         atLineStart = false;
-        prevWasIdentChar = false;
+        inUnquotedIdent = false;
+        inNumericLiteral = false;
         continue;
       }
 
@@ -2972,30 +3131,44 @@ export function createPlainSqlRestoreGuard(options: {
         const enterCopy = stmtFirstWord === 'copy' && copyIsFromStdin;
         resetStatementTracking();
         atLineStart = false;
-        prevWasIdentChar = false;
+        inUnquotedIdent = false;
+        inNumericLiteral = false;
         if (enterCopy) {
           state = 'copy_wait_eol';
+          copyWaitComment = false;
         }
         continue;
       }
 
       if (isSqlIdentPartChar(ch)) {
         hasPendingSqlStatement = true;
-        if (!prevWasIdentChar && (ch === 'E' || ch === 'e')) {
-          pendingEscapeE = true;
+        const code = ch.charCodeAt(0);
+        const isAsciiDigit = code >= 0x30 && code <= 0x39;
+        if (!inUnquotedIdent) {
+          if (isAsciiDigit) {
+            inNumericLiteral = true;
+            resolveNonStdinCopySource();
+          } else if (isSqlIdentStartChar(ch)) {
+            if (!inNumericLiteral && (ch === 'E' || ch === 'e')) {
+              pendingEscapeE = true;
+            }
+            inUnquotedIdent = true;
+            inNumericLiteral = false;
+          }
         }
         if (currentWord.length < 40) {
           currentWord += ch;
         }
-        prevWasIdentChar = true;
         atLineStart = false;
         continue;
       }
 
       finishWord();
       hasPendingSqlStatement = true;
+      resolveNonStdinCopySource();
       atLineStart = false;
-      prevWasIdentChar = false;
+      inUnquotedIdent = false;
+      inNumericLiteral = false;
     }
 
     if (state !== 'backslash_line' && segStart < text.length) {
@@ -3076,6 +3249,50 @@ export function createPlainSqlRestoreGuard(options: {
         state = 'normal';
       }
 
+      if (state === 'single_quote' && pendingSingleQuoteClose) {
+        state = 'normal';
+        pendingSingleQuoteClose = false;
+      }
+
+      if (state === 'double_quote' && pendingDoubleQuoteClose) {
+        state = 'normal';
+        pendingDoubleQuoteClose = false;
+      }
+
+      if (state === 'single_quote') {
+        callback(
+          new Error(
+            'Unterminated single-quoted string literal before end of plain SQL backup stream',
+          ),
+        );
+        return;
+      }
+
+      if (state === 'double_quote') {
+        callback(
+          new Error(
+            'Unterminated double-quoted identifier before end of plain SQL backup stream',
+          ),
+        );
+        return;
+      }
+
+      if (state === 'dollar_quote') {
+        callback(
+          new Error(
+            'Unterminated dollar-quoted string literal before end of plain SQL backup stream',
+          ),
+        );
+        return;
+      }
+
+      if (state === 'block_comment') {
+        callback(
+          new Error('Unterminated block comment before end of plain SQL backup stream'),
+        );
+        return;
+      }
+
       if (state === 'copy_data' && (copyLineState === 2 || copyLineState === 3)) {
         state = 'normal';
       }
@@ -3085,6 +3302,13 @@ export function createPlainSqlRestoreGuard(options: {
           new Error(
             'Unterminated COPY ... FROM stdin block before end of plain SQL backup stream',
           ),
+        );
+        return;
+      }
+
+      if (pendingDollar !== null && pendingDollar.length > 1) {
+        callback(
+          new Error('Unterminated dollar-quote tag before end of plain SQL backup stream'),
         );
         return;
       }
@@ -4118,69 +4342,45 @@ export async function restoreBackupIntoContainer(
         remainingTimeoutMs(restoreDeadlineMs),
       );
 
-      let dockerArgs: string[];
       let eofPrefix: Buffer | undefined;
-      let eofTrailer: Buffer | ((hasPendingSqlStatement: boolean) => Buffer);
+      let eofTrailer: Buffer | undefined;
+
+      // Always deliver DISCARD ALL; and the EOF sentinel out-of-band via `-f - -c ...`
+      // (supported since PostgreSQL 9.6) so the sentinel NEVER enters untrusted stdin in
+      // either native \restrict mode or legacy fallback mode. `-f -` flushes any pending
+      // trailing SQL statement automatically at EOF without emitting a bare `;` (which
+      // would otherwise make psql re-execute a preceding COPY ... FROM stdin; statement).
+      const dockerArgs: string[] = [
+        'exec',
+        '-i',
+        '-u',
+        PG_USER,
+        '-e',
+        'PGPASSWORD',
+        container.containerId,
+        spec.tool,
+        '-h',
+        '127.0.0.1',
+        '-U',
+        PG_USER,
+        '-d',
+        PG_DB,
+        ...spec.flags,
+        '-f',
+        '-',
+        '-c',
+        'DISCARD ALL;',
+        '-c',
+        `\\echo ${eofSentinel} :ON_ERROR_STOP`,
+      ];
 
       if (supportsRestrict) {
-        // Native psql \restrict locks out all backslash meta-commands inside the untrusted stream,
-        // and the EOF sentinel is delivered out-of-band via `-c` after `-f -` so stdin never
-        // contains the sentinel. `-f -` flushes any pending trailing SQL statement automatically
-        // at EOF without emitting a bare `;` (which would otherwise make psql re-execute a
-        // preceding COPY ... FROM stdin; statement). Unterminated COPY/quotes/comments leave
-        // \restrict active so the trailing `-c \echo` fails closed, and `-c DISCARD ALL;` fails
-        // inside any open transaction.
+        // Native psql \restrict locks out all backslash meta-commands inside the untrusted stream.
+        // Unterminated COPY/quotes/comments leave \restrict active so the trailing `-c \echo`
+        // fails closed, and `-c DISCARD ALL;` fails inside any open transaction.
         const restrictKey = crypto.randomBytes(16).toString('hex');
         eofPrefix = Buffer.from(`\\restrict ${restrictKey}\n`, 'utf8');
         eofTrailer = Buffer.from(`\n\\unrestrict ${restrictKey}\n`, 'utf8');
-        dockerArgs = [
-          'exec',
-          '-i',
-          '-u',
-          PG_USER,
-          '-e',
-          'PGPASSWORD',
-          container.containerId,
-          spec.tool,
-          '-h',
-          '127.0.0.1',
-          '-U',
-          PG_USER,
-          '-d',
-          PG_DB,
-          ...spec.flags,
-          '-f',
-          '-',
-          '-c',
-          'DISCARD ALL;',
-          '-c',
-          `\\echo ${eofSentinel} :ON_ERROR_STOP`,
-        ];
-      } else {
-        // Legacy psql without \restrict: streaming guard blocks disallowed top-level meta-commands
-        // and unterminated COPY before bytes reach psql, while the stdin trailer flushes pending
-        // statements (only emitting `;` when an unterminated SQL statement is pending so a bare `;`
-        // after COPY ... \. never re-executes COPY), verifies no open transaction via DISCARD ALL;,
-        // and checks :ON_ERROR_STOP=1.
-        eofTrailer = (hasPendingSqlStatement: boolean) =>
-          buildPlainSqlEofTrailer(eofSentinel, { flushPendingStatement: hasPendingSqlStatement });
-        dockerArgs = [
-          'exec',
-          '-i',
-          '-u',
-          PG_USER,
-          '-e',
-          'PGPASSWORD',
-          container.containerId,
-          spec.tool,
-          '-h',
-          '127.0.0.1',
-          '-U',
-          PG_USER,
-          '-d',
-          PG_DB,
-          ...spec.flags,
-        ];
       }
 
       const res = await streamHandleToDocker(fh, dockerArgs, {
