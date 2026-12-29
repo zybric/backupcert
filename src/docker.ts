@@ -2837,7 +2837,11 @@ export interface EphemeralContainer {
   password: string;
   roUser?: string;
   roPassword?: string;
+  supportsEventTriggersGuc?: boolean;
 }
+
+const UNRECOGNIZED_EVENT_TRIGGERS_GUC_RE =
+  /FATAL:\s+unrecognized configuration parameter "event_triggers"/i;
 
 function getContainerSecrets(container: EphemeralContainer): string[] {
   const secrets = [container.password];
@@ -3459,19 +3463,43 @@ async function runReadOnlyPsql(
   }
 
   const password = useRo ? (container.roPassword as string) : container.password;
+  const tryWithEventTriggersOff = !useRo && container.supportsEventTriggersGuc !== false;
   const args = buildReadOnlyPsqlArgs({
     containerId: container.containerId,
     user: useRo ? (container.roUser as string) : PG_USER,
     sql,
     statementTimeoutMs,
     searchPath: options?.searchPath,
-    disableEventTriggers: !useRo,
+    disableEventTriggers: tryWithEventTriggersOff,
   });
 
-  return runProcess('docker', args, {
+  const res = await runProcess('docker', args, {
     timeoutMs,
     env: { PGPASSWORD: password },
   });
+  if (
+    tryWithEventTriggersOff &&
+    res.exitCode !== 0 &&
+    UNRECOGNIZED_EVENT_TRIGGERS_GUC_RE.test(res.stderr)
+  ) {
+    container.supportsEventTriggersGuc = false;
+    const fallbackArgs = buildReadOnlyPsqlArgs({
+      containerId: container.containerId,
+      user: PG_USER,
+      sql,
+      statementTimeoutMs,
+      searchPath: options?.searchPath,
+      disableEventTriggers: false,
+    });
+    return runProcess('docker', fallbackArgs, {
+      timeoutMs,
+      env: { PGPASSWORD: password },
+    });
+  }
+  if (tryWithEventTriggersOff && res.exitCode === 0) {
+    container.supportsEventTriggersGuc = true;
+  }
+  return res;
 }
 
 /**
@@ -3507,16 +3535,17 @@ END
 $bc_evt$;
 `;
 
-  const disableTriggersRes = await runProcess(
-    'docker',
-    [
+  const runSuperuserSetupPsql = async (sqlCommand: string): Promise<ExecResult> => {
+    const buildArgs = (disableEventTriggers: boolean): string[] => [
       'exec',
       '-u',
       PG_USER,
       '-e',
       'PGPASSWORD',
       '-e',
-      'PGOPTIONS=-c search_path=pg_catalog -c default_transaction_read_only=off -c event_triggers=off',
+      disableEventTriggers
+        ? 'PGOPTIONS=-c search_path=pg_catalog -c default_transaction_read_only=off -c event_triggers=off'
+        : 'PGOPTIONS=-c search_path=pg_catalog -c default_transaction_read_only=off',
       container.containerId,
       'psql',
       '-h',
@@ -3536,13 +3565,32 @@ $bc_evt$;
       '-c',
       'SET search_path = pg_catalog',
       '-c',
-      disableEventTriggersSql,
-    ],
-    {
+      sqlCommand,
+    ];
+
+    const tryWithEventTriggersOff = container.supportsEventTriggersGuc !== false;
+    const res = await runProcess('docker', buildArgs(tryWithEventTriggersOff), {
       timeoutMs: remainingTimeoutMs(setupDeadlineMs),
       env: { PGPASSWORD: container.password },
-    },
-  );
+    });
+    if (
+      tryWithEventTriggersOff &&
+      res.exitCode !== 0 &&
+      UNRECOGNIZED_EVENT_TRIGGERS_GUC_RE.test(res.stderr)
+    ) {
+      container.supportsEventTriggersGuc = false;
+      return runProcess('docker', buildArgs(false), {
+        timeoutMs: remainingTimeoutMs(setupDeadlineMs),
+        env: { PGPASSWORD: container.password },
+      });
+    }
+    if (tryWithEventTriggersOff && res.exitCode === 0) {
+      container.supportsEventTriggersGuc = true;
+    }
+    return res;
+  };
+
+  const disableTriggersRes = await runSuperuserSetupPsql(disableEventTriggersSql);
 
   if (disableTriggersRes.exitCode !== 0) {
     const cleaned = sanitizeStderr(disableTriggersRes.stderr, [container.password], {
@@ -3681,42 +3729,7 @@ END
 $bc_ro$;
 `;
 
-  const res = await runProcess(
-    'docker',
-    [
-      'exec',
-      '-u',
-      PG_USER,
-      '-e',
-      'PGPASSWORD',
-      '-e',
-      'PGOPTIONS=-c search_path=pg_catalog -c default_transaction_read_only=off -c event_triggers=off',
-      container.containerId,
-      'psql',
-      '-h',
-      '127.0.0.1',
-      '-U',
-      PG_USER,
-      '-d',
-      PG_DB,
-      '-X',
-      '-q',
-      '-v',
-      'ON_ERROR_STOP=1',
-      '-c',
-      'SET default_transaction_read_only = off',
-      '-c',
-      'SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE',
-      '-c',
-      'SET search_path = pg_catalog',
-      '-c',
-      setupSql,
-    ],
-    {
-      timeoutMs: remainingTimeoutMs(setupDeadlineMs),
-      env: { PGPASSWORD: container.password },
-    },
-  );
+  const res = await runSuperuserSetupPsql(setupSql);
 
   if (res.exitCode !== 0) {
     const cleaned = sanitizeStderr(res.stderr, [container.password, roPassword], {
