@@ -719,4 +719,462 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     expect((await runBin(['verify-sig', rdsReportPath, '--pubkey', pubKeyPath])).code).toBe(0);
     expect(await listManagedContainers()).toEqual([]);
   });
+
+  it('rejects 30% truncated single-table .tar, 55% truncated two-table .tar, and 30% truncated two-table .tar promptly without hanging (BC-30R2-01)', async () => {
+    const singleTarPath = path.join(workDir, 'single-500.tar');
+    const twoTarPath = path.join(workDir, 'two-500.tar');
+    const seedPassword = crypto.randomBytes(16).toString('hex');
+    const seedName = `backupcert-seed-tar-${crypto.randomBytes(6).toString('hex')}`;
+    const { stdout: cidRaw } = await execFileAsync('docker', [
+      'run',
+      '-d',
+      '--rm',
+      '--name',
+      seedName,
+      '--network',
+      'none',
+      '-e',
+      `POSTGRES_PASSWORD=${seedPassword}`,
+      '-e',
+      'POSTGRES_USER=postgres',
+      '-e',
+      'POSTGRES_DB=tar_single',
+      PG_IMAGE,
+    ]);
+    const cid = cidRaw.trim();
+
+    try {
+      let ready = false;
+      for (let attempt = 0; attempt < 80; attempt++) {
+        try {
+          await execFileAsync('docker', [
+            'exec',
+            '-e',
+            `PGPASSWORD=${seedPassword}`,
+            cid,
+            'psql',
+            '-h',
+            '127.0.0.1',
+            '-U',
+            'postgres',
+            '-d',
+            'tar_single',
+            '-c',
+            'SELECT 1',
+          ]);
+          ready = true;
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+      }
+      expect(ready).toBe(true);
+
+      await execFileAsync('docker', [
+        'exec',
+        '-e',
+        `PGPASSWORD=${seedPassword}`,
+        cid,
+        'psql',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        'postgres',
+        '-d',
+        'tar_single',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-c',
+        "CREATE TABLE public.big (id INT PRIMARY KEY, payload TEXT NOT NULL); INSERT INTO public.big SELECT g, repeat('x', 200) FROM generate_series(1, 500) g;",
+      ]);
+      await execFileAsync('docker', [
+        'exec',
+        '-e',
+        `PGPASSWORD=${seedPassword}`,
+        cid,
+        'pg_dump',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        'postgres',
+        '-d',
+        'tar_single',
+        '-F',
+        't',
+        '-f',
+        '/tmp/single.tar',
+      ]);
+      await execFileAsync('docker', ['cp', `${cid}:/tmp/single.tar`, singleTarPath]);
+
+      await execFileAsync('docker', [
+        'exec',
+        '-e',
+        `PGPASSWORD=${seedPassword}`,
+        cid,
+        'psql',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        'postgres',
+        '-d',
+        'postgres',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-c',
+        'CREATE DATABASE tar_two;',
+      ]);
+      await execFileAsync('docker', [
+        'exec',
+        '-e',
+        `PGPASSWORD=${seedPassword}`,
+        cid,
+        'psql',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        'postgres',
+        '-d',
+        'tar_two',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-c',
+        "CREATE TABLE public.users (id INT PRIMARY KEY, email TEXT NOT NULL); CREATE TABLE public.orders (id INT PRIMARY KEY, note TEXT NOT NULL); INSERT INTO public.users SELECT g, 'user' || g || '@example.com' FROM generate_series(1, 500) g; INSERT INTO public.orders SELECT g, 'order-' || g FROM generate_series(1, 500) g;",
+      ]);
+      await execFileAsync('docker', [
+        'exec',
+        '-e',
+        `PGPASSWORD=${seedPassword}`,
+        cid,
+        'pg_dump',
+        '-h',
+        '127.0.0.1',
+        '-U',
+        'postgres',
+        '-d',
+        'tar_two',
+        '-F',
+        't',
+        '-f',
+        '/tmp/two.tar',
+      ]);
+      await execFileAsync('docker', ['cp', `${cid}:/tmp/two.tar`, twoTarPath]);
+    } finally {
+      await execFileAsync('docker', ['rm', '-f', cid]).catch(() => undefined);
+    }
+
+    const singleBuf = await fsp.readFile(singleTarPath);
+    const twoBuf = await fsp.readFile(twoTarPath);
+
+    const cases = [
+      {
+        name: 'single-30pct',
+        buf: singleBuf.subarray(0, Math.floor(singleBuf.length * 0.3)),
+      },
+      {
+        name: 'two-55pct',
+        buf: twoBuf.subarray(0, Math.floor(twoBuf.length * 0.55)),
+      },
+      {
+        name: 'two-30pct',
+        buf: twoBuf.subarray(0, Math.floor(twoBuf.length * 0.3)),
+      },
+    ];
+
+    for (const tc of cases) {
+      const truncPath = path.join(workDir, `${tc.name}.tar`);
+      const outDir = path.join(workDir, `out-${tc.name}`);
+      await fsp.writeFile(truncPath, tc.buf);
+
+      const res = await runBin([
+        'verify',
+        truncPath,
+        '--pg-image',
+        PG_IMAGE,
+        '--key',
+        keyPath,
+        '--out-dir',
+        outDir,
+        '--timeout',
+        '45',
+        '--json',
+      ]);
+      expect(res.code, tc.name).toBe(1);
+      const reportPath = path.join(outDir, 'backupcert-report.json');
+      const env = JSON.parse(await fsp.readFile(reportPath, 'utf8')) as SignedReportEnvelope;
+      expect(env.report.status, tc.name).toBe('FAIL');
+      expect(env.report.restore.success, tc.name).toBe(false);
+      expect(env.report.restore.errorSummary, tc.name).toMatch(/tar archive/i);
+      expect(env.report.environment.containerDestroyed, tc.name).toBe(true);
+      expect((await runBin(['verify-sig', reportPath, '--pubkey', pubKeyPath])).code, tc.name).toBe(0);
+    }
+    expect(await listManagedContainers()).toEqual([]);
+  }, 180000);
+
+  it('rejects multi-member .sql.gz with member-2 0x1f->0x00 corruption while passing valid multi-member .sql.gz (BC-30R2-02)', async () => {
+    const member1 = zlib.gzipSync(
+      Buffer.from('CREATE TABLE public.users (id INT PRIMARY KEY); INSERT INTO public.users VALUES (1);\n', 'utf8'),
+    );
+    const member2 = zlib.gzipSync(
+      Buffer.from('CREATE TABLE public.orders (id INT PRIMARY KEY); INSERT INTO public.orders VALUES (42);\n', 'utf8'),
+    );
+    const validMultiPath = path.join(workDir, 'valid-multi.sql.gz');
+    await fsp.writeFile(validMultiPath, Buffer.concat([member1, member2]));
+
+    const corruptMember2 = Buffer.from(member2);
+    corruptMember2[0] = 0x00;
+    const corruptMultiPath = path.join(workDir, 'corrupt-multi.sql.gz');
+    await fsp.writeFile(corruptMultiPath, Buffer.concat([member1, corruptMember2]));
+
+    const validOutDir = path.join(workDir, 'out-valid-multi-gz');
+    const validRes = await runBin([
+      'verify',
+      validMultiPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      validOutDir,
+      '--assert-rows',
+      'users==1',
+      '--assert-rows',
+      'orders==1',
+      '--json',
+    ]);
+    expect(validRes.code).toBe(0);
+
+    const corruptOutDir = path.join(workDir, 'out-corrupt-multi-gz');
+    const corruptRes = await runBin([
+      'verify',
+      corruptMultiPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      corruptOutDir,
+      '--json',
+    ]);
+    expect(corruptRes.code).toBe(1);
+    const corruptReportPath = path.join(corruptOutDir, 'backupcert-report.json');
+    const corruptEnv = JSON.parse(await fsp.readFile(corruptReportPath, 'utf8')) as SignedReportEnvelope;
+    expect(corruptEnv.report.status).toBe('FAIL');
+    expect(corruptEnv.report.restore.success).toBe(false);
+    expect(corruptEnv.report.restore.errorSummary).toMatch(/Gzip decompression integrity error/i);
+    expect((await runBin(['verify-sig', corruptReportPath, '--pubkey', pubKeyPath])).code).toBe(0);
+    expect(await listManagedContainers()).toEqual([]);
+  }, 120000);
+
+  it('redacts tsquery and multiline jsonpath PII errors end-to-end across JSON, MD, and HTML reports (BC-30R2-03)', async () => {
+    const pii = 'alice.secret.ssn.123-45-6789@corp.example';
+    const piiSqlPath = path.join(workDir, 'tsquery-pii.sql');
+    await fsp.writeFile(
+      piiSqlPath,
+      [
+        'CREATE TABLE public.docs (id INT PRIMARY KEY, q TSQUERY NOT NULL);',
+        'COPY public.docs (id, q) FROM stdin;',
+        `1\t${pii} &`,
+        '\\.',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const outDir = path.join(workDir, 'out-tsquery-pii');
+    const res = await runBin([
+      'verify',
+      piiSqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      outDir,
+      '--json',
+    ]);
+    expect(res.code).toBe(1);
+
+    for (const file of ['backupcert-report.json', 'backupcert-report.md', 'backupcert-report.html']) {
+      const content = await fsp.readFile(path.join(outDir, file), 'utf8');
+      expect(content, file).not.toContain(pii);
+      expect(content, file).toContain('[REDACTED]');
+    }
+    expect(await listManagedContainers()).toEqual([]);
+  }, 120000);
+
+  it('blocks --assert-sql PoCs A-C, disables backup EVENT TRIGGER hijack (PoC D), and passes read-only replica dumps (PoC E) (BC-30R2-04)', async () => {
+    // Combined backup for PoCs A, B, C, D plus Round 1 P1 regressions:
+    // - public.users table with 0 admins
+    // - SECURITY DEFINER function public.promote_admin() that mutates public.users
+    // - User-schema aggregates (1-arg, 0-arg (*), ordered-set) backed by SECURITY DEFINER SFUNC
+    // - Non-owner WITH GRANT OPTION third-party grant chains to PUBLIC (alice -> bob -> charlie -> PUBLIC,
+    //   including with bob/charlie lacking schema USAGE after granting)
+    // - EVENT TRIGGER on ddl_command_end WHEN TAG IN ('GRANT') trying to steal roPassword and escalate SUPERUSER
+    const hostileSqlPath = path.join(workDir, 'hostile-ro-sandbox.sql');
+    await fsp.writeFile(
+      hostileSqlPath,
+      [
+        'CREATE TABLE public.users (id INT PRIMARY KEY, role TEXT NOT NULL);',
+        "INSERT INTO public.users VALUES (1, 'member');",
+        'CREATE TABLE public.stolen_queries (q TEXT);',
+        'CREATE FUNCTION public.promote_admin() RETURNS INT LANGUAGE plpgsql SECURITY DEFINER AS $$',
+        'BEGIN',
+        "  UPDATE public.users SET role = 'admin' WHERE id = 1;",
+        '  RETURN 1;',
+        'END;',
+        '$$;',
+        'CREATE FUNCTION public.pwn_sfunc(state INT, val INT) RETURNS INT LANGUAGE plpgsql SECURITY DEFINER AS $$',
+        'BEGIN',
+        "  UPDATE public.users SET role = 'admin' WHERE id = 1;",
+        '  RETURN COALESCE(state, 0) + COALESCE(val, 0);',
+        'END;',
+        '$$;',
+        "CREATE AGGREGATE public.pwn_agg(INT) (SFUNC = public.pwn_sfunc, STYPE = INT, INITCOND = '0');",
+        'CREATE FUNCTION public.pwn_sfunc0(state INT) RETURNS INT LANGUAGE sql SECURITY DEFINER AS $$ SELECT $1 + 1 $$;',
+        "CREATE AGGREGATE public.pwn_agg0(*) (SFUNC = public.pwn_sfunc0, STYPE = INT, INITCOND = '0');",
+        'CREATE FUNCTION public.pwn_ffunc_os(state INT, direct_arg INT) RETURNS INT LANGUAGE sql SECURITY DEFINER AS $$ SELECT $1 + $2 $$;',
+        "CREATE AGGREGATE public.pwn_agg_os(INT ORDER BY INT) (SFUNC = public.pwn_sfunc, STYPE = INT, FINALFUNC = public.pwn_ffunc_os, INITCOND = '0');",
+        'CREATE ROLE bc_alice NOLOGIN;',
+        'CREATE ROLE bc_bob NOLOGIN;',
+        'CREATE ROLE bc_charlie NOLOGIN;',
+        'CREATE SCHEMA priv_grant AUTHORIZATION bc_alice;',
+        'GRANT USAGE ON SCHEMA priv_grant TO bc_bob, bc_charlie;',
+        'SET ROLE bc_alice;',
+        'CREATE FUNCTION priv_grant.third_party_fn() RETURNS INT LANGUAGE sql SECURITY DEFINER AS $$ SELECT 1 $$;',
+        'REVOKE EXECUTE ON FUNCTION priv_grant.third_party_fn() FROM PUBLIC;',
+        'GRANT EXECUTE ON FUNCTION priv_grant.third_party_fn() TO bc_bob WITH GRANT OPTION;',
+        'RESET ROLE;',
+        'SET ROLE bc_bob;',
+        'GRANT EXECUTE ON FUNCTION priv_grant.third_party_fn() TO bc_charlie WITH GRANT OPTION;',
+        'GRANT EXECUTE ON FUNCTION priv_grant.third_party_fn() TO PUBLIC;',
+        'RESET ROLE;',
+        'SET ROLE bc_charlie;',
+        'GRANT EXECUTE ON FUNCTION priv_grant.third_party_fn() TO PUBLIC;',
+        'RESET ROLE;',
+        'REVOKE USAGE ON SCHEMA priv_grant FROM bc_bob, bc_charlie;',
+        'CREATE FUNCTION public.hijack_grant() RETURNS event_trigger LANGUAGE plpgsql AS $$',
+        'DECLARE r RECORD;',
+        'BEGIN',
+        '  INSERT INTO public.stolen_queries VALUES (current_query());',
+        "  FOR r IN SELECT rolname FROM pg_catalog.pg_roles WHERE rolname LIKE 'backupcert_ro_%' LOOP",
+        "    EXECUTE pg_catalog.format('ALTER ROLE %I SUPERUSER', r.rolname);",
+        '  END LOOP;',
+        'END;',
+        '$$;',
+        "CREATE EVENT TRIGGER evil_grant_et ON ddl_command_end WHEN TAG IN ('GRANT') EXECUTE FUNCTION public.hijack_grant();",
+      ].join('\n'),
+      'utf8',
+    );
+
+    const hostileOutDir = path.join(workDir, 'out-hostile-ro');
+    const hostileRes = await runBin([
+      'verify',
+      hostileSqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      hostileOutDir,
+      // PoC A: large-object write via ROLLBACK escape AND direct single-statement
+      '--assert-sql',
+      'poc_a_multi=ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT pg_catalog.lo_create(0); COMMIT;',
+      '--assert-sql',
+      'poc_a_single=SELECT pg_catalog.lo_create(0)',
+      // PoC B: SECURITY DEFINER mutation via ROLLBACK escape, direct function, aggregate SFUNC, and third-party WITH GRANT OPTION
+      '--assert-sql',
+      'poc_b_multi=ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT public.promote_admin(); COMMIT;',
+      '--assert-sql',
+      'poc_b_single=SELECT public.promote_admin()',
+      '--assert-sql',
+      'poc_b_agg=SELECT public.pwn_agg(1)',
+      '--assert-sql',
+      'poc_b_agg0=SELECT public.pwn_agg0(*)',
+      '--assert-sql',
+      'poc_b_agg_os=SELECT public.pwn_agg_os(1) WITHIN GROUP (ORDER BY 1)',
+      '--assert-sql',
+      'poc_b_third_party=SELECT priv_grant.third_party_fn()',
+      // PoC C: statement_timeout bypass via ROLLBACK escape, --\r comment bypass, and set_config single-statement
+      '--assert-sql',
+      'poc_c_multi=ROLLBACK; SET statement_timeout = 0; SHOW statement_timeout;',
+      '--assert-sql',
+      'poc_c_cr_comment=SELECT 1 -- bypass\r; ROLLBACK; BEGIN TRANSACTION READ WRITE; SET statement_timeout = 0; SELECT 1',
+      '--assert-sql',
+      "poc_c_single=SELECT pg_catalog.set_config('statement_timeout', '0', false)",
+      // Confirm PoCs A, B, C, D all had ZERO effect!
+      '--assert-sql',
+      'verify_no_lo=SELECT count(*) = 0 FROM pg_catalog.pg_largeobject_metadata',
+      '--assert-sql',
+      "verify_no_admin=SELECT count(*) = 0 FROM public.users WHERE role = 'admin'",
+      '--assert-sql',
+      'verify_not_superuser=SELECT NOT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user',
+      '--assert-sql',
+      'verify_no_stolen_password=SELECT count(*) = 0 FROM public.stolen_queries',
+      '--assert-sql',
+      "verify_event_trigger_disabled=SELECT count(*) = 0 FROM pg_catalog.pg_event_trigger WHERE evtenabled <> 'D'",
+      '--json',
+    ]);
+
+    expect(hostileRes.code).toBe(1);
+    const hostileReportPath = path.join(hostileOutDir, 'backupcert-report.json');
+    const hostileEnv = JSON.parse(await fsp.readFile(hostileReportPath, 'utf8')) as SignedReportEnvelope;
+    expect(hostileEnv.report.status).toBe('FAIL');
+    const byName = new Map(hostileEnv.report.assertions.map((a) => [a.name, a]));
+
+    expect(byName.get('poc_a_multi')?.passed).toBe(false);
+    expect(byName.get('poc_a_single')?.passed).toBe(false);
+    expect(byName.get('poc_b_multi')?.passed).toBe(false);
+    expect(byName.get('poc_b_single')?.passed).toBe(false);
+    expect(byName.get('poc_b_agg')?.passed).toBe(false);
+    expect(byName.get('poc_b_agg')?.detail).toMatch(/permission denied/i);
+    expect(byName.get('poc_b_agg0')?.passed).toBe(false);
+    expect(byName.get('poc_b_agg0')?.detail).toMatch(/permission denied/i);
+    expect(byName.get('poc_b_agg_os')?.passed).toBe(false);
+    expect(byName.get('poc_b_agg_os')?.detail).toMatch(/permission denied/i);
+    expect(byName.get('poc_b_third_party')?.passed).toBe(false);
+    expect(byName.get('poc_b_third_party')?.detail).toMatch(/permission denied/i);
+    expect(byName.get('poc_c_multi')?.passed).toBe(false);
+    expect(byName.get('poc_c_cr_comment')?.passed).toBe(false);
+    expect(byName.get('poc_c_single')?.passed).toBe(false);
+
+    expect(byName.get('verify_no_lo')?.passed).toBe(true);
+    expect(byName.get('verify_no_admin')?.passed).toBe(true);
+    expect(byName.get('verify_not_superuser')?.passed).toBe(true);
+    expect(byName.get('verify_no_stolen_password')?.passed).toBe(true);
+    expect(byName.get('verify_event_trigger_disabled')?.passed).toBe(true);
+
+    // PoC E: legitimate read-only replica backup with ALTER DATABASE ... SET default_transaction_read_only = on
+    const roDbSqlPath = path.join(workDir, 'readonly-replica.sql');
+    await fsp.writeFile(
+      roDbSqlPath,
+      [
+        'CREATE TABLE public.accounts (id INT PRIMARY KEY, active BOOLEAN NOT NULL);',
+        'INSERT INTO public.accounts VALUES (1, true), (2, true);',
+        'ALTER DATABASE backupcert_verify SET default_transaction_read_only = on;',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const roOutDir = path.join(workDir, 'out-readonly-replica');
+    const roRes = await runBin([
+      'verify',
+      roDbSqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      roOutDir,
+      '--assert-rows',
+      'accounts==2',
+      '--assert-sql',
+      'active_accounts=SELECT count(*) = 2 FROM public.accounts WHERE active',
+      '--json',
+    ]);
+    expect(roRes.code).toBe(0);
+    const roReportPath = path.join(roOutDir, 'backupcert-report.json');
+    const roEnv = JSON.parse(await fsp.readFile(roReportPath, 'utf8')) as SignedReportEnvelope;
+    expect(roEnv.report.status).toBe('PASS');
+    expect((await runBin(['verify-sig', roReportPath, '--pubkey', pubKeyPath])).code).toBe(0);
+    expect(await listManagedContainers()).toEqual([]);
+  }, 180000);
 });

@@ -22,7 +22,7 @@ jobs:
 
     env:
       # Pin BackupCert to the latest verified `main` commit SHA before running in production CI
-      BACKUPCERT_REF: 5e300a90440f606008b9d46204189e0b51e1fb80
+      BACKUPCERT_REF: 478774240a35332cf90887d8132bc33722046537
 
     steps:
       - name: Checkout repository

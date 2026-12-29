@@ -6,8 +6,15 @@ import { performance } from 'node:perf_hooks';
 import { Readable, Transform } from 'node:stream';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
-import { evaluateSqlStdout, sanitizeScalarValue } from './assertions.js';
-import { assertSupportedDecompressedGzipPayload } from './format.js';
+import {
+  evaluateSqlStdout,
+  sanitizeScalarValue,
+  validateReadOnlyAssertionSql,
+} from './assertions.js';
+import {
+  assertSupportedDecompressedGzipPayload,
+  createTarFrameValidatorTransform,
+} from './format.js';
 import { isValidDockerImageRef, stripUnsafeControlAndBidi } from './sanitize.js';
 import {
   AssertionResult,
@@ -171,9 +178,20 @@ const PG_COLON_OPEN_QUOTE_RE = /^:\s{0,8}"/;
 const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
   /^(?:date(?:\/time)?|timestamp|time|interval)(?:\s{1,4}field)?\s{1,4}(?:value\s{1,4})?out of range:\s{0,8}"/i,
   /^time\s{1,4}zone\s{1,4}displacement\s{1,4}out of range:\s{0,8}"/i,
+  /^invalid\s{1,4}time\s{1,4}zone\s{1,4}displacement\s{1,4}value:\s{0,8}"/i,
   /^unrecognized\s{1,4}time\s{1,4}zone\s{1,4}name:?\s{0,8}"/i,
   /^malformed\s{1,4}(?:array|record|range|multirange)\s{1,4}literal:\s{0,8}"/i,
   /^syntax error in\s{1,4}(?:tsquery|tsvector):\s{0,8}"/i,
+  /^no\s{1,4}operand\s{1,4}in\s{1,4}tsquery:\s{0,8}"/i,
+  /^there\s{1,4}is\s{1,4}no\s{1,4}escaped\s{1,4}character:\s{0,8}"/i,
+  /^(?:word\s{1,4}is\s{1,4}too\s{1,4}long|value\s{1,4}is\s{1,4}too\s{1,4}big)\s{1,4}in\s{1,4}(?:tsquery|tsvector):\s{0,8}"/i,
+  /^wrong\s{1,4}position\s{1,4}info\s{1,4}in\s{1,4}tsvector:\s{0,8}"/i,
+  /^path\s{1,4}element\s{1,4}at\s{1,4}position\s{1,4}\d{1,12}\s{1,4}is\s{1,4}not\s{1,4}an\s{1,4}integer:\s{0,8}"/i,
+  /^JSON\s{1,4}object\s{1,4}does\s{1,4}not\s{1,4}contain\s{1,4}key\s{1,4}"/i,
+  /^(?:datetime|date|time(?:_tz)?|timestamp(?:_tz)?)\s{1,4}format\s{1,4}is\s{1,4}not\s{1,4}recognized:\s{0,8}"/i,
+  /^invalid\s{1,4}datetime\s{1,4}format\s{1,4}separator:\s{0,8}"/i,
+  /^specifying\s{1,4}both\s{1,4}host\s{1,4}name\s{1,4}and\s{1,4}CIDR\s{1,4}mask\s{1,4}is\s{1,4}invalid:\s{0,8}"/i,
+  /^invalid\s{1,4}octet\s{1,4}value\s{1,4}in\s{1,4}"macaddr8?"\s{1,4}value:\s{0,8}"/i,
   /^invalid\s{1,4}mask\s{1,4}length(?:\s{1,4}(?:value|syntax|literal|input))?:\s{0,8}"/i,
   /^invalid\s{1,4}(?:cidr|inet|macaddr8?|uuid|bytea|json|xml|money|bit|numeric|integer|boolean)\s{1,4}(?:value|syntax|literal|input):\s{0,8}"/i,
   /^invalid\s{1,4}(?:hexadecimal|octal|binary)\s{1,4}digit:\s{0,8}"/i,
@@ -208,8 +226,10 @@ const PG_INLINE_QUOTED_IDENT_RE = '"(?:[^"\\n]|""){1,128}"';
 const PG_INLINE_UNQUOTED_IDENT_RE = '[a-zA-Z_][a-zA-Z0-9_$]{0,62}';
 const PG_BUILTIN_MULTIWORD_TYPE_RE =
   '(?:double precision|(?:character|bit) varying|time(?:stamp)?(?:\\(\\d{1,6}\\))? with(?:out)? time zone)';
+const PG_INLINE_TYPE_EXPR_RE =
+  `(?:${PG_BUILTIN_MULTIWORD_TYPE_RE}|${PG_INLINE_QUOTED_IDENT_RE}(?:\\.(?:${PG_INLINE_QUOTED_IDENT_RE}|${PG_INLINE_UNQUOTED_IDENT_RE}))?|${PG_INLINE_UNQUOTED_IDENT_RE}(?:\\.(?:${PG_INLINE_QUOTED_IDENT_RE}|${PG_INLINE_UNQUOTED_IDENT_RE}))?)(?:\\(\\d{1,6}(?:,\\s?\\d{1,6})?\\))?(?:\\[\\])?`;
 const PG_INLINE_VALUE_SUFFIX_RE = new RegExp(
-  `^" is (?:out of range|too long) for type (?:${PG_BUILTIN_MULTIWORD_TYPE_RE}|${PG_INLINE_QUOTED_IDENT_RE}(?:\\.(?:${PG_INLINE_QUOTED_IDENT_RE}|${PG_INLINE_UNQUOTED_IDENT_RE}))?|${PG_INLINE_UNQUOTED_IDENT_RE}(?:\\.(?:${PG_INLINE_QUOTED_IDENT_RE}|${PG_INLINE_UNQUOTED_IDENT_RE}))?)(?:\\(\\d{1,6}(?:,\\s?\\d{1,6})?\\))?(?:\\[\\])?\\.?$`,
+  `^" is (?:out of range|too long) for type ${PG_INLINE_TYPE_EXPR_RE}\\.?$`,
 );
 
 const PG_INLINE_QUOTED_PATTERNS: readonly InlineQuotedPattern[] = [
@@ -234,6 +254,44 @@ const PG_INLINE_QUOTED_PATTERNS: readonly InlineQuotedPattern[] = [
     suffixNeedles: ['" is not a valid binary digit', '" is not a valid hexadecimal digit'],
     validSuffixRe: /^" is not a valid (?:binary|hexadecimal) digit\.?$/i,
     requireSuffixOrLaterClose: true,
+  },
+  {
+    prefixRe:
+      /^column\s{1,4}name\s{1,4}mismatch\s{1,4}in\s{1,4}header\s{1,4}line\s{1,4}field\s{1,4}\d{1,12}:\s{0,8}got\s{1,4}"/i,
+    suffixNeedles: ['", expected "'],
+    validSuffixRe: new RegExp(`^", expected ${PG_INLINE_QUOTED_IDENT_RE}\\.?$`),
+  },
+  {
+    prefixRe:
+      /^column\s{1,4}name\s{1,4}mismatch\s{1,4}in\s{1,4}header\s{1,4}line\s{1,4}field\s{1,4}\d{1,12}:\s{0,8}got\s{1,4}null\s{1,4}value\s{1,4}\("/i,
+    suffixNeedles: ['"), expected "'],
+    validSuffixRe: new RegExp(`^"\\), expected ${PG_INLINE_QUOTED_IDENT_RE}\\.?$`),
+  },
+  {
+    prefixRe: /^argument\s{1,4}"/i,
+    suffixNeedles: ['" of jsonpath item method .'],
+    validSuffixRe: new RegExp(
+      `^" of jsonpath item method \\.[a-zA-Z_][a-zA-Z0-9_]{0,62}\\(\\) is invalid for type ${PG_INLINE_TYPE_EXPR_RE}\\.?$`,
+      'i',
+    ),
+  },
+  {
+    prefixRe: /^unit\s{1,4}"/i,
+    suffixNeedles: ['" not recognized for type ', '" not supported for type '],
+    validSuffixRe: new RegExp(
+      `^" not (?:recognized|supported) for type ${PG_INLINE_TYPE_EXPR_RE}\\.?$`,
+      'i',
+    ),
+  },
+  {
+    prefixRe: /^numeric\s{1,4}time\s{1,4}zone\s{1,4}"/i,
+    suffixNeedles: ['" out of range'],
+    validSuffixRe: /^" out of range\.?$/i,
+  },
+  {
+    prefixRe: /^interval\s{1,4}time\s{1,4}zone\s{1,4}"/i,
+    suffixNeedles: ['" must be finite', '" must not include months or days'],
+    validSuffixRe: /^" must (?:be finite|not include months or days)\.?$/i,
   },
   {
     prefixRe: /^time zone\s{1,4}"/i,
@@ -2306,6 +2364,7 @@ export async function streamHandleWithSha256(
   destination: NodeJS.WritableStream,
   options?: {
     gzipped?: boolean;
+    validateTarFrames?: boolean;
     maxDecompressedBytes?: number;
     maxExpansionRatio?: number;
     minRatioCheckBytes?: number;
@@ -2333,6 +2392,16 @@ export async function streamHandleWithSha256(
 
   const { stream: fileStream, waitIdle } = createNonClosingHandleReadStream(fh);
   const gunzipStream = options?.gzipped ? zlib.createGunzip({ chunkSize: 64 * 1024 }) : null;
+  const tarValidator =
+    options?.validateTarFrames && !gunzipStream
+      ? createTarFrameValidatorTransform({
+          onValidatedEof: () => {
+            if (!stopped && !errorReported && hashStreamFinished) {
+              streamCompletedCleanly = true;
+            }
+          },
+        })
+      : null;
   const hashingTap = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
       if (stopped) {
@@ -2349,7 +2418,7 @@ export async function streamHandleWithSha256(
     flush(callback) {
       if (!stopped && !errorReported) {
         hashStreamFinished = true;
-        if (!gunzipStream) {
+        if (!gunzipStream && !tarValidator) {
           streamCompletedCleanly = true;
           if (options?.eofTrailer && outputBytes > 0) {
             this.push(options.eofTrailer);
@@ -2446,6 +2515,17 @@ export async function streamHandleWithSha256(
           inspectedHeader = true;
           this.push(combined);
         }
+        // Fail closed if Node zlib.createGunzip() ended early before consuming every
+        // hashed compressed byte (e.g. trailing 0x00 bytes or a corrupted second member).
+        if (!hashStreamFinished || bytesHashed <= 0 || gunzipStream.bytesWritten !== bytesHashed) {
+          stopped = true;
+          callback(
+            new Error(
+              `Gzip decompression integrity error: decompressor stopped after consuming ${gunzipStream.bytesWritten} of ${bytesHashed} compressed bytes (trailing zero-padding corruption, trailing garbage, or corrupted multi-member stream)`,
+            ),
+          );
+          return;
+        }
         if (!stopped && !errorReported && hashStreamFinished) {
           streamCompletedCleanly = true;
           if (options?.eofTrailer && outputBytes > 0) {
@@ -2467,6 +2547,9 @@ export async function streamHandleWithSha256(
     if (gzipGuard) {
       gzipGuard.unpipe();
     }
+    if (tarValidator) {
+      tarValidator.unpipe();
+    }
     fileStream.destroy();
     hashingTap.destroy();
     if (gunzipStream) {
@@ -2474,6 +2557,9 @@ export async function streamHandleWithSha256(
     }
     if (gzipGuard) {
       gzipGuard.destroy();
+    }
+    if (tarValidator) {
+      tarValidator.destroy();
     }
   };
 
@@ -2502,6 +2588,11 @@ export async function streamHandleWithSha256(
       reportError(err);
     });
     fileStream.pipe(hashingTap).pipe(gunzipStream).pipe(gzipGuard).pipe(destination);
+  } else if (tarValidator) {
+    tarValidator.on('error', (err) => {
+      reportError(err);
+    });
+    fileStream.pipe(hashingTap).pipe(tarValidator).pipe(destination);
   } else {
     fileStream.pipe(hashingTap).pipe(destination);
   }
@@ -2544,6 +2635,7 @@ async function streamHandleToDocker(
   options: {
     env?: NodeJS.ProcessEnv;
     gzipped: boolean;
+    validateTarFrames?: boolean;
     eofSentinel?: string;
     timeoutMs: number;
     timeoutLabel: string;
@@ -2623,6 +2715,7 @@ async function streamHandleToDocker(
 
     const streamerPromise = streamHandleWithSha256(fh, child.stdin, {
       gzipped: options.gzipped,
+      validateTarFrames: options.validateTarFrames,
       eofTrailer,
       onError: (err) => {
         if (!streamError) {
@@ -2744,7 +2837,11 @@ export interface EphemeralContainer {
   password: string;
   roUser?: string;
   roPassword?: string;
+  supportsEventTriggersGuc?: boolean;
 }
+
+const UNRECOGNIZED_EVENT_TRIGGERS_GUC_RE =
+  /FATAL:\s+unrecognized configuration parameter "event_triggers"/i;
 
 function getContainerSecrets(container: EphemeralContainer): string[] {
   const secrets = [container.password];
@@ -3186,6 +3283,7 @@ export async function restoreBackupIntoContainer(
       ],
       {
         gzipped: false,
+        validateTarFrames: format === 'tar',
         timeoutMs: remainingTimeoutMs(restoreDeadlineMs),
         timeoutLabel: 'Backup transfer into container',
       },
@@ -3293,15 +3391,28 @@ export function buildReadOnlyPsqlArgs(params: {
   sql: string;
   statementTimeoutMs: number;
   searchPath?: string;
+  disableEventTriggers?: boolean;
 }): string[] {
+  if (params.disableEventTriggers && params.user !== PG_USER) {
+    throw new Error('disableEventTriggers is only permitted for superuser inspection queries');
+  }
   const effectiveStmtTimeout = Math.min(
     MAX_SET_TIMEOUT_MS,
     Math.max(1000, Math.round(params.statementTimeoutMs)),
   );
-  const pgOptions = params.searchPath
-    ? `-c default_transaction_read_only=on -c statement_timeout=${effectiveStmtTimeout} -c search_path=${params.searchPath}`
-    : `-c default_transaction_read_only=on -c statement_timeout=${effectiveStmtTimeout}`;
+  const pgOptionParts = [
+    '-c default_transaction_read_only=on',
+    `-c statement_timeout=${effectiveStmtTimeout}`,
+  ];
+  if (params.searchPath) {
+    pgOptionParts.push(`-c search_path=${params.searchPath}`);
+  }
+  if (params.disableEventTriggers) {
+    pgOptionParts.push('-c event_triggers=off');
+  }
+  const pgOptions = pgOptionParts.join(' ');
   const trimmedSql = params.sql.trim();
+  validateReadOnlyAssertionSql(trimmedSql);
   const queryCommand = `BEGIN TRANSACTION READ ONLY;\n${trimmedSql}`;
 
   return [
@@ -3352,38 +3463,155 @@ async function runReadOnlyPsql(
   }
 
   const password = useRo ? (container.roPassword as string) : container.password;
+  const tryWithEventTriggersOff = !useRo && container.supportsEventTriggersGuc !== false;
   const args = buildReadOnlyPsqlArgs({
     containerId: container.containerId,
     user: useRo ? (container.roUser as string) : PG_USER,
     sql,
     statementTimeoutMs,
     searchPath: options?.searchPath,
+    disableEventTriggers: tryWithEventTriggersOff,
   });
 
-  return runProcess('docker', args, {
+  const res = await runProcess('docker', args, {
     timeoutMs,
     env: { PGPASSWORD: password },
   });
+  if (
+    tryWithEventTriggersOff &&
+    res.exitCode !== 0 &&
+    UNRECOGNIZED_EVENT_TRIGGERS_GUC_RE.test(res.stderr)
+  ) {
+    container.supportsEventTriggersGuc = false;
+    const fallbackArgs = buildReadOnlyPsqlArgs({
+      containerId: container.containerId,
+      user: PG_USER,
+      sql,
+      statementTimeoutMs,
+      searchPath: options?.searchPath,
+      disableEventTriggers: false,
+    });
+    return runProcess('docker', fallbackArgs, {
+      timeoutMs,
+      env: { PGPASSWORD: password },
+    });
+  }
+  if (tryWithEventTriggersOff && res.exitCode === 0) {
+    container.supportsEventTriggersGuc = true;
+  }
+  return res;
 }
 
 /**
  * Provisions a least-privilege non-superuser read-only role inside the ephemeral container
- * for executing user-supplied `--assert-sql` queries. Revokes write/create/temp privileges
- * from PUBLIC so even explicit `BEGIN TRANSACTION READ WRITE` attempts cannot mutate state.
+ * for executing user-supplied `--assert-sql` queries. First disables any restored event
+ * triggers in a separate invocation before the role password is ever passed to PostgreSQL,
+ * ensures read-write setup succeeds even on read-only replica dumps
+ * (`ALTER DATABASE ... SET default_transaction_read_only = on`), and revokes write/create/
+ * temp/large-object/set_config/SECURITY DEFINER/user-function privileges from PUBLIC.
  */
 export async function setupReadOnlyAssertionRole(
   container: EphemeralContainer,
   timeoutMs: number,
 ): Promise<void> {
+  const setupDeadlineMs = performance.now() + timeoutMs;
+
+  // Step 1: Disable all restored event triggers in a separate superuser invocation
+  // BEFORE roPassword is ever generated or passed to PostgreSQL, preventing any
+  // backup-supplied ddl_command_end/ddl_command_start trigger from stealing credentials
+  // via current_query() or escalating the read-only role to SUPERUSER.
+  const disableEventTriggersSql = `
+DO $bc_evt$
+DECLARE
+  et RECORD;
+BEGIN
+  FOR et IN
+    SELECT evtname
+    FROM pg_catalog.pg_event_trigger
+  LOOP
+    EXECUTE pg_catalog.format('ALTER EVENT TRIGGER %I DISABLE', et.evtname);
+  END LOOP;
+END
+$bc_evt$;
+`;
+
+  const runSuperuserSetupPsql = async (sqlCommand: string): Promise<ExecResult> => {
+    const buildArgs = (disableEventTriggers: boolean): string[] => [
+      'exec',
+      '-u',
+      PG_USER,
+      '-e',
+      'PGPASSWORD',
+      '-e',
+      disableEventTriggers
+        ? 'PGOPTIONS=-c search_path=pg_catalog -c default_transaction_read_only=off -c event_triggers=off'
+        : 'PGOPTIONS=-c search_path=pg_catalog -c default_transaction_read_only=off',
+      container.containerId,
+      'psql',
+      '-h',
+      '127.0.0.1',
+      '-U',
+      PG_USER,
+      '-d',
+      PG_DB,
+      '-X',
+      '-q',
+      '-v',
+      'ON_ERROR_STOP=1',
+      '-c',
+      'SET default_transaction_read_only = off',
+      '-c',
+      'SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE',
+      '-c',
+      'SET search_path = pg_catalog',
+      '-c',
+      sqlCommand,
+    ];
+
+    const tryWithEventTriggersOff = container.supportsEventTriggersGuc !== false;
+    const res = await runProcess('docker', buildArgs(tryWithEventTriggersOff), {
+      timeoutMs: remainingTimeoutMs(setupDeadlineMs),
+      env: { PGPASSWORD: container.password },
+    });
+    if (
+      tryWithEventTriggersOff &&
+      res.exitCode !== 0 &&
+      UNRECOGNIZED_EVENT_TRIGGERS_GUC_RE.test(res.stderr)
+    ) {
+      container.supportsEventTriggersGuc = false;
+      return runProcess('docker', buildArgs(false), {
+        timeoutMs: remainingTimeoutMs(setupDeadlineMs),
+        env: { PGPASSWORD: container.password },
+      });
+    }
+    if (tryWithEventTriggersOff && res.exitCode === 0) {
+      container.supportsEventTriggersGuc = true;
+    }
+    return res;
+  };
+
+  const disableTriggersRes = await runSuperuserSetupPsql(disableEventTriggersSql);
+
+  if (disableTriggersRes.exitCode !== 0) {
+    const cleaned = sanitizeStderr(disableTriggersRes.stderr, [container.password], {
+      truncated: disableTriggersRes.stderrTruncated,
+    });
+    throw new Error(`Failed to disable restored event triggers prior to role setup: ${cleaned}`);
+  }
+
   const roUser = `backupcert_ro_${crypto.randomBytes(4).toString('hex')}`;
   const roPassword = crypto.randomBytes(24).toString('hex');
 
   const setupSql = `
-SET search_path = pg_catalog;
 DO $bc_ro$
 DECLARE
   s RECORD;
+  p RECORD;
+  g RECORD;
+  had_usage BOOLEAN;
 BEGIN
+  SET LOCAL search_path = pg_catalog;
+
   EXECUTE pg_catalog.format(
     'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
     '${roUser}',
@@ -3391,6 +3619,17 @@ BEGIN
   );
 
   EXECUTE pg_catalog.format('ALTER ROLE %I SET default_transaction_read_only = on', '${roUser}');
+  EXECUTE pg_catalog.format(
+    'ALTER ROLE %I IN DATABASE %I SET default_transaction_read_only = on',
+    '${roUser}',
+    pg_catalog.current_database()
+  );
+  EXECUTE pg_catalog.format('ALTER ROLE %I SET standard_conforming_strings = on', '${roUser}');
+  EXECUTE pg_catalog.format(
+    'ALTER ROLE %I IN DATABASE %I SET standard_conforming_strings = on',
+    '${roUser}',
+    pg_catalog.current_database()
+  );
   EXECUTE pg_catalog.format('REVOKE CREATE, TEMP ON DATABASE %I FROM PUBLIC', pg_catalog.current_database());
   EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO %I', pg_catalog.current_database(), '${roUser}');
 
@@ -3414,40 +3653,83 @@ BEGIN
     EXECUTE pg_catalog.format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s.nspname, '${roUser}');
     EXECUTE pg_catalog.format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s.nspname, '${roUser}');
   END LOOP;
+
+  -- Revoke EXECUTE from PUBLIC on pg_catalog large-object write/IO functions,
+  -- pg_catalog.set_config (blocks statement_timeout/GUC bypass), all SECURITY DEFINER
+  -- routines, and all functions/procedures/window functions/aggregates in user schemas.
+  -- Also revoke any surviving third-party WITH GRANT OPTION grants to PUBLIC by acting
+  -- as each distinct grantor recorded in pg_proc.proacl.
+  FOR p IN
+    SELECT
+      pr.oid AS proc_oid,
+      n.oid AS nsp_oid,
+      n.nspname,
+      pr.oid::pg_catalog.regprocedure::text AS sig
+    FROM pg_catalog.pg_proc pr
+    JOIN pg_catalog.pg_namespace n ON n.oid = pr.pronamespace
+    WHERE pr.prokind IN ('f', 'p', 'w', 'a')
+      AND (
+        (
+          n.nspname = 'pg_catalog'
+          AND pr.proname IN (
+            'lo_create',
+            'lo_creat',
+            'lo_from_bytea',
+            'lo_open',
+            'lo_put',
+            'lo_truncate',
+            'lo_truncate64',
+            'lo_unlink',
+            'lowrite',
+            'lo_import',
+            'lo_export',
+            'set_config'
+          )
+        )
+        OR pr.prosecdef = true
+        OR (
+          n.nspname NOT IN ('pg_catalog', 'information_schema')
+          AND n.nspname NOT LIKE 'pg_toast%'
+          AND n.nspname NOT LIKE 'pg_temp_%'
+        )
+      )
+  LOOP
+    EXECUTE 'REVOKE EXECUTE ON ROUTINE ' || p.sig || ' FROM PUBLIC';
+
+    FOR g IN
+      SELECT DISTINCT r.oid AS role_oid, r.rolname
+      FROM pg_catalog.pg_proc pr2
+      CROSS JOIN LATERAL pg_catalog.aclexplode(pr2.proacl) a
+      JOIN pg_catalog.pg_roles r ON r.oid = a.grantor
+      WHERE pr2.oid = p.proc_oid
+        AND a.grantee = 0
+        AND a.privilege_type = 'EXECUTE'
+    LOOP
+      had_usage := pg_catalog.has_schema_privilege(g.role_oid, p.nsp_oid, 'USAGE');
+      IF NOT had_usage THEN
+        EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', p.nspname, g.rolname);
+      END IF;
+      BEGIN
+        EXECUTE pg_catalog.format('SET LOCAL ROLE %I', g.rolname);
+        EXECUTE 'REVOKE EXECUTE ON ROUTINE ' || p.sig || ' FROM PUBLIC';
+        EXECUTE 'RESET ROLE';
+      EXCEPTION WHEN OTHERS THEN
+        EXECUTE 'RESET ROLE';
+        IF NOT had_usage THEN
+          EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', p.nspname, g.rolname);
+        END IF;
+        RAISE;
+      END;
+      IF NOT had_usage THEN
+        EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', p.nspname, g.rolname);
+      END IF;
+    END LOOP;
+  END LOOP;
 END
 $bc_ro$;
 `;
 
-  const res = await runProcess(
-    'docker',
-    [
-      'exec',
-      '-u',
-      PG_USER,
-      '-e',
-      'PGPASSWORD',
-      '-e',
-      'PGOPTIONS=-c search_path=pg_catalog',
-      container.containerId,
-      'psql',
-      '-h',
-      '127.0.0.1',
-      '-U',
-      PG_USER,
-      '-d',
-      PG_DB,
-      '-X',
-      '-q',
-      '-v',
-      'ON_ERROR_STOP=1',
-      '-c',
-      setupSql,
-    ],
-    {
-      timeoutMs,
-      env: { PGPASSWORD: container.password },
-    },
-  );
+  const res = await runSuperuserSetupPsql(setupSql);
 
   if (res.exitCode !== 0) {
     const cleaned = sanitizeStderr(res.stderr, [container.password, roPassword], {
@@ -3796,6 +4078,7 @@ export async function runReadOnlySqlAssertion(
   timeoutMs: number,
 ): Promise<AssertionResult> {
   try {
+    validateReadOnlyAssertionSql(spec.sql);
     const res = await runReadOnlyPsql(container, spec.sql, timeoutMs, {
       statementTimeoutMs: Math.min(30000, timeoutMs),
       useReadOnlyRole: true,

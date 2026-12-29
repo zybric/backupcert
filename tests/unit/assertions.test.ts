@@ -7,6 +7,7 @@ import {
   parseRowAssertion,
   parseSqlAssertion,
   sanitizeScalarValue,
+  validateReadOnlyAssertionSql,
 } from '../../src/assertions.js';
 import { generateEd25519KeyPair, verifySignedReport } from '../../src/crypto.js';
 import { parseRestoredInventoryJson } from '../../src/docker.js';
@@ -351,5 +352,112 @@ describe('RTO target threshold (--rto-target-seconds)', () => {
     expect(failEnvelope.report.assertions.some((a) => a.type === 'rto' && !a.passed)).toBe(true);
     // Failure report is still cryptographically valid
     expect(verifySignedReport(failEnvelope, pair.publicKeyPem).valid).toBe(true);
+  });
+});
+
+describe('validateReadOnlyAssertionSql (BC-30R2-04)', () => {
+  it('accepts valid single-statement read-only queries including strings, dollar quotes, comments, and optional trailing semicolon', () => {
+    const validQueries = [
+      'SELECT 1',
+      'SELECT count(*) > 0 FROM public.users;',
+      'SELECT count(*) > 0 FROM public.users; -- trailing comment',
+      'SELECT count(*) > 0 FROM public.users -- trailing cr comment\r',
+      '/* leading /* nested */ comment */ SELECT 1 /* trailing */;',
+      "WITH active AS (SELECT id FROM public.users WHERE role = 'admin') SELECT count(*) FROM active",
+      'VALUES (1)',
+      'TABLE public.users LIMIT 1',
+      '(SELECT 1) UNION (SELECT 2)',
+      '((SELECT count(*) FROM public.users))',
+      "SELECT 'a; ROLLBACK; b' = 'a; ROLLBACK; b'",
+      "SELECT E'it\\'s; still; one\\nstring'",
+      "SELECT U&'semi\\003b; inside' = 'x'",
+      'SELECT $$semi; ROLLBACK; \\! id$$',
+      'SELECT $tag$semi; BEGIN TRANSACTION READ WRITE; $tag$',
+      'SELECT "col;name" FROM public."my;table"',
+      "SELECT 1.5e+2, 1.0, 0x1a, 0o17, 0b1010, B'101', X'ff'",
+    ];
+
+    for (const sql of validQueries) {
+      expect(() => validateReadOnlyAssertionSql(sql), sql).not.toThrow();
+    }
+  });
+
+  it('rejects multi-statement batches, transaction/GUC/DML/DDL starters, backslash meta-commands, escape-string tricks, and unterminated literals/comments', () => {
+    const invalidQueries = [
+      // PoC A / B / C multi-statement escapes
+      'ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT pg_catalog.lo_create(0); COMMIT;',
+      'ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT public.promote_admin(); COMMIT;',
+      'ROLLBACK; SET statement_timeout = 0; SHOW statement_timeout;',
+      'SELECT 1; ROLLBACK;',
+      'SELECT 1; SET statement_timeout = 0',
+      'SELECT 1;;',
+      // CR-terminated single-line comments (matching PostgreSQL scan.l `--[^\r\n]*`)
+      'SELECT 1 -- bypass\r; ROLLBACK; BEGIN TRANSACTION READ WRITE; SET statement_timeout = 0; SELECT 1',
+      'SELECT 1 -- bypass\r\n; ROLLBACK;',
+      '-- bypass\rROLLBACK',
+      'SELECT 1 -- bypass\r\\! id',
+      'SELECT 1 -- bypass\r\\i /etc/passwd',
+      'SELECT 1\r\\! id',
+      // Tricky escape string after numeric dot (`1.` + `e'\''` + `; ROLLBACK;`)
+      "SELECT 1.e'\\''; ROLLBACK;",
+      "SELECT 0x1e'\\''; ROLLBACK;",
+      // Disallowed starters
+      'ROLLBACK',
+      'COMMIT',
+      'END',
+      'BEGIN',
+      'START TRANSACTION READ WRITE',
+      'SET statement_timeout = 0',
+      'RESET ALL',
+      'DO $$ BEGIN PERFORM 1; END $$',
+      'CALL public.my_proc()',
+      'PREPARE p AS SELECT 1',
+      'EXECUTE p',
+      'INSERT INTO public.users VALUES (1)',
+      'UPDATE public.users SET role = \'admin\'',
+      'DELETE FROM public.users',
+      'CREATE TABLE evil(id int)',
+      'ALTER TABLE public.users ADD COLUMN x int',
+      'DROP TABLE public.users',
+      'GRANT ALL ON public.users TO PUBLIC',
+      'REVOKE ALL ON public.users FROM PUBLIC',
+      "COPY (SELECT 1) TO PROGRAM 'id'",
+      'LOCK TABLE public.users',
+      'DISCARD ALL',
+      'EXPLAIN SELECT 1',
+      'SHOW statement_timeout',
+      '(DELETE FROM public.users)',
+      '(ROLLBACK)',
+      // psql backslash meta-commands
+      '\\! echo pwned',
+      'SELECT 1\n\\! echo pwned',
+      'SELECT 1 \\gexec',
+      'SELECT 1 \\g /tmp/out',
+      '\\copy public.users TO STDOUT',
+      '\\i /etc/passwd',
+      '\\connect postgres',
+      // Unterminated literals / comments / unbalanced parens / empty / NUL
+      "SELECT 'unterminated",
+      "SELECT E'unterminated\\'",
+      "SELECT E'trailing-backslash\\",
+      "SELECT U&'unterminated",
+      'SELECT "unterminated',
+      'SELECT $$unterminated',
+      'SELECT $abc$unterminated',
+      'SELECT 1 /* unterminated',
+      'SELECT 1 /* outer /* inner */ still open',
+      'SELECT (1',
+      'SELECT 1)',
+      'SELECT (1; 2)',
+      '',
+      '   -- only comment',
+      '/* only comment */',
+      ';',
+      'SELECT 1\0',
+    ];
+
+    for (const sql of invalidQueries) {
+      expect(() => validateReadOnlyAssertionSql(sql), sql).toThrow(AssertionValidationError);
+    }
   });
 });
