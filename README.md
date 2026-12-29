@@ -5,7 +5,7 @@
 BackupCert restores your PostgreSQL backups inside an ephemeral, network-isolated Docker container (`--network none`), validates schema integrity, exact table row counts, custom read-only SQL assertions, and Recovery Time Objective (RTO) targets, destroys the container, and emits an **Ed25519-signed** JSON evidence report (`backupcert-report.json`) alongside derived human-readable Markdown and self-contained printable HTML views.
 
 - **Website:** https://backupcert.com
-- **Maintained by:** Zybric (support@zybric.com)
+- **Maintained by:** Zybric (support@backupcert.com)
 - **License:** MIT
 
 ---
@@ -278,5 +278,5 @@ Note that only `backupcert-report.json` is cryptographically signed; `backupcert
 ## Support
 
 - Documentation & updates: https://backupcert.com
-- Security & support: support@zybric.com
+- Security & support: support@backupcert.com
 - Copyright (c) 2026 Zybric — Licensed under the [MIT License](LICENSE).

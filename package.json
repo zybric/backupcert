@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Zero-egress PostgreSQL backup restore verification CLI with Ed25519 signed compliance evidence",
   "license": "MIT",
-  "author": "Zybric <support@zybric.com>",
+  "author": "Zybric <support@backupcert.com>",
   "homepage": "https://backupcert.com",
   "repository": {
     "type": "git",
