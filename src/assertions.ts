@@ -195,9 +195,19 @@ function stripLoneSurrogates(input: string): string {
   return out;
 }
 
-export function sanitizeScalarValue(rawValue: string): string {
+/**
+ * Strips ANSI CSI/OSC/DCS/nF/2-byte ESC sequences, C0/C1 control characters,
+ * Unicode BiDi control characters (U+061C, U+200E..U+200F, U+202A..U+202E,
+ * U+2066..U+2069), and lone UTF-16 surrogates.
+ * When `preserveNewlines` is true, normalizes CRLF/CR to LF and preserves `\n` and `\t`
+ * (suitable for multiline blocks); otherwise flattens `\r`, `\n`, and `\t` to spaces.
+ */
+export function stripUnsafeControlAndBidi(
+  input: string,
+  options?: { preserveNewlines?: boolean },
+): string {
   const cleaned = stripLoneSurrogates(
-    rawValue
+    input
       .replace(SCALAR_ANSI_OSC_RE, '')
       .replace(SCALAR_ANSI_STR_CTRL_RE, '')
       .replace(SCALAR_ANSI_CSI_RE, '')
@@ -205,7 +215,14 @@ export function sanitizeScalarValue(rawValue: string): string {
       .replace(SCALAR_ANSI_ESC_RE, '')
       .replace(SCALAR_CTRL_AND_BIDI_RE, ''),
   );
-  const singleLine = cleaned.replace(/[\r\n\t]+/g, ' ').trim();
+  if (options?.preserveNewlines) {
+    return cleaned.replace(/\r\n?/g, '\n');
+  }
+  return cleaned.replace(/[\r\n\t]+/g, ' ');
+}
+
+export function sanitizeScalarValue(rawValue: string): string {
+  const singleLine = stripUnsafeControlAndBidi(rawValue).trim();
   if (singleLine.length <= 64) {
     return singleLine;
   }

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { stripUnsafeControlAndBidi } from '../../src/assertions.js';
 import { generateEd25519KeyPair } from '../../src/crypto.js';
 import {
+  escapeHtml,
   escapeMarkdownText,
   formatMarkdownCodeBlock,
   formatMarkdownInlineCode,
@@ -393,5 +395,105 @@ describe('report renderers', () => {
     expect(html).toContain('(<strong>0</strong> empty)');
     expect(html).not.toContain('Restored PostgreSQL Extensions');
     expect(html).not.toMatch(/https?:\/\//i);
+  });
+
+  it('strips ANSI CSI/OSC/ESC sequences, Unicode BiDi controls, lone surrogates, and C0/C1 control chars across all HTML and Markdown report fields (BC-R6-03)', () => {
+    const allBidi = '\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069';
+    const ansiAndCtrl =
+      '\x1b[31mred\x1b[0m\x1b]0;window-title\x07\x1b]8;;https://evil.example\x07click\x1b]8;;\x07\x9b32m\x9d0;c1osc\x9c\x85\x00\x07\x08\x0b\x0c\x7f\ud800';
+
+    // Direct helper assertions
+    expect(stripUnsafeControlAndBidi(`safe${allBidi}${ansiAndCtrl}end`)).toBe('saferedclickend');
+    expect(escapeHtml(`a\u202e\x1b[31m\x00<b>\r\nc`)).toBe('a&lt;b&gt;\nc');
+    expect(formatMarkdownInlineCode(`a\u202e\x1b[31m\x00\tb`)).toBe('`a b`');
+    expect(formatMarkdownInlineCode('\u202e\x1b[31m\x00')).toBe('_(empty)_');
+    expect(formatMarkdownCodeBlock(`line1\u202e\x1b[31m\r\nline2\x00`, 'text\x1b[31m')).toBe(
+      '```text\nline1\nline2\n```',
+    );
+    expect(escapeMarkdownText(`msg\u202e\x1b]0;t\x07\x00ok`)).toBe('msgok');
+
+    const pair = generateEd25519KeyPair();
+    const envelope = buildAndSignVerificationReport({
+      drillId: '11111111-2222-3333-4444-555555555555',
+      timestampUtc: '2026-12-29T15:00:00.000Z',
+      label: `prod${allBidi}${ansiAndCtrl}`,
+      frameworks: ['SOC2-A1.3', `CUSTOM${allBidi}\x1b[31m\x00`],
+      backup: {
+        fileName: `dump\u202e\x1b[31m\x00\x1b]0;title\x07.sql`,
+        sizeBytes: 1024,
+        sha256: 'a'.repeat(64),
+        detectedFormat: 'plain',
+        formatUsed: 'plain',
+      },
+      environment: {
+        pgImage: `postgres:16-alpine\u202e\x1b[31m`,
+        postgresVersion: `PostgreSQL 16.6${allBidi}\x1b[31m\x00`,
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 100,
+        restoreDurationMs: 200,
+        verificationDurationMs: 50,
+        rtoMs: 350,
+        rtoTargetSeconds: 60,
+      },
+      restore: {
+        success: false,
+        exitCode: 1,
+        errorSummary: `ERROR: failed${allBidi}${ansiAndCtrl}\nline2\u202e\x00`,
+      },
+      tables: [
+        {
+          schema: `public\x1b[31m\u202e\x00\x9b31m`,
+          table: `users\x1b]0;evil\x07${allBidi}\x85`,
+          columnCount: 3,
+          rowCount: 10,
+        },
+      ],
+      extensions: [
+        {
+          name: `pg_trgm\u202e\x1b[31m`,
+          version: `1.6\x00\u2066`,
+          schema: `public\x9d0;t\x9c`,
+        },
+      ],
+      assertions: [
+        {
+          type: 'sql',
+          name: `chk\u202e\x1b[31m`,
+          passed: false,
+          expected: `> 0${allBidi}\x00`,
+          actual: `0\x1b[31m\u202e`,
+          detail: `failed${allBidi}${ansiAndCtrl}`,
+        },
+      ],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+
+    const html = renderHtmlReport(envelope);
+    const md = renderMarkdownReport(envelope);
+
+    // Unsafe C0 (excluding \n and \t), DEL, C1, and all Unicode BiDi control characters
+    const unsafeControlOrBidiRe =
+      /[\x00-\x08\x0b\x0c\x0d\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+
+    expect(html).not.toMatch(unsafeControlOrBidiRe);
+    expect(md).not.toMatch(unsafeControlOrBidiRe);
+    expect(html).not.toContain('\x1b');
+    expect(md).not.toContain('\x1b');
+    expect(html).not.toContain('\x00');
+    expect(md).not.toContain('\x00');
+    expect(html).not.toContain('\u202e');
+    expect(md).not.toContain('\u202e');
+    expect(html).not.toMatch(/https?:\/\//i);
+    // Clean visible identifiers remain intact
+    expect(html).toContain('<code>public</code>');
+    expect(html).toContain('<code>users</code>');
+    expect(md).toContain('| `public` | `users` | 3 | 10 |');
   });
 });

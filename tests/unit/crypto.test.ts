@@ -8,8 +8,11 @@ import {
   DuplicateJsonKeyError,
   generateEd25519KeyPair,
   KeyError,
+  loadPrivateKey,
   loadPublicKey,
+  MAX_KEY_FILE_BYTES,
   parseJsonNoDuplicateKeys,
+  readRegularFileUtf8,
   ReportFormatError,
   signReport,
   verifySignedReport,
@@ -309,6 +312,45 @@ describe('Ed25519 signing and verification', () => {
     expect(unpinned.valid).toBe(true);
     expect(unpinned.usedPinnedKey).toBe(false);
     expect(unpinned.warning).toContain('--pubkey');
+  });
+
+  it('fails closed with KeyError when verifySignedReport receives empty, whitespace, or non-string pinnedPublicKeyPem (BC-R6-01)', () => {
+    const attacker = generateEd25519KeyPair();
+    const report = makeSampleReport(attacker.publicKeyFingerprintSha256);
+    const forgedEnvelope = signReport(report, attacker.privateKey, 'provided');
+
+    // Empty string, whitespace-only string, and JS null must NEVER degrade to unpinned verification
+    expect(() => verifySignedReport(forgedEnvelope, '')).toThrow(KeyError);
+    expect(() => verifySignedReport(forgedEnvelope, '   \n\t  ')).toThrow(KeyError);
+    expect(() => verifySignedReport(forgedEnvelope, null as unknown as string)).toThrow(KeyError);
+
+    // Omitted (undefined) pinnedPublicKeyPem preserves backward-compatible unpinned verification
+    const unpinned = verifySignedReport(forgedEnvelope);
+    expect(unpinned.valid).toBe(true);
+    expect(unpinned.usedPinnedKey).toBe(false);
+
+    // Valid pinned key continues to verify normally
+    const pinned = verifySignedReport(forgedEnvelope, attacker.publicKeyPem);
+    expect(pinned.valid).toBe(true);
+    expect(pinned.usedPinnedKey).toBe(true);
+  });
+
+  it('enforces bounded file size caps in readRegularFileUtf8, loadPublicKey, and loadPrivateKey (P2)', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-sizecap-'));
+    try {
+      const smallPath = path.join(tmpDir, 'small.txt');
+      await fsp.writeFile(smallPath, 'hello world', 'utf8');
+      expect(await readRegularFileUtf8(smallPath, 64)).toBe('hello world');
+      await expect(readRegularFileUtf8(smallPath, 5)).rejects.toThrow('exceeds maximum allowed size');
+
+      // Oversized PEM key file (> MAX_KEY_FILE_BYTES) is rejected cleanly with KeyError
+      const hugePemPath = path.join(tmpDir, 'huge.pem');
+      await fsp.writeFile(hugePemPath, Buffer.alloc(MAX_KEY_FILE_BYTES + 1024, 0x41));
+      await expect(loadPublicKey(hugePemPath)).rejects.toThrow(KeyError);
+      await expect(loadPrivateKey(hugePemPath)).rejects.toThrow(KeyError);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 
