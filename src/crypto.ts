@@ -360,15 +360,17 @@ export async function sha256File(filePath: string): Promise<{ sha256: string; si
   }
 }
 
-// Strict ASCII-only framing around a single PEM block (rejects UTF-8 BOM \ufeff,
-// non-ASCII whitespace such as NBSP / U+2028 / U+2029, multiple blocks, and trailing text).
+// Strict canonical single-line Ed25519 PEM framing:
+// - Ed25519 SPKI DER is always 44 bytes (60 Base64 chars)
+// - Ed25519 PKCS#8 v1 DER is always 48 bytes (64 Base64 chars)
+// Rejects leading/trailing whitespace smuggling, mixed CRLF/LF newlines, arbitrary line wrapping,
+// double trailing newlines, UTF-8 BOM, NBSP, U+2028/U+2029, and multiple PEM blocks.
 const STRICT_SPKI_PEM_CAPTURE_RE =
-  /^[ \t\r\n]*-----BEGIN PUBLIC KEY-----\r?\n([A-Za-z0-9+/=]+(?:\r?\n[A-Za-z0-9+/=]+)*)\r?\n-----END PUBLIC KEY-----[ \t\r\n]*$/;
+  /^-----BEGIN PUBLIC KEY-----(\r?\n)([A-Za-z0-9+/=]{60})\1-----END PUBLIC KEY-----(?:\1)?$/;
 const STRICT_PKCS8_PRIVATE_KEY_PEM_CAPTURE_RE =
-  /^[ \t\r\n]*-----BEGIN PRIVATE KEY-----\r?\n([A-Za-z0-9+/=]+(?:\r?\n[A-Za-z0-9+/=]+)*)\r?\n-----END PRIVATE KEY-----[ \t\r\n]*$/;
+  /^-----BEGIN PRIVATE KEY-----(\r?\n)([A-Za-z0-9+/=]{64})\1-----END PRIVATE KEY-----(?:\1)?$/;
 const PRIVATE_KEY_PEM_HEADER_RE = /-----BEGIN\b[^-]*PRIVATE KEY-----/i;
 const STRICT_CANONICAL_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
-const PEM_BASE64_LINE_RE = /^[A-Za-z0-9+/=]+$/;
 
 function decodeStrictPemDer(
   pem: string,
@@ -379,17 +381,10 @@ function decodeStrictPemDer(
   const match = captureRe.exec(pem);
   if (!match) {
     throw new KeyError(
-      `${contextLabel} must contain a single ${expectedHeaderLabel} PEM block with ASCII-only framing`,
+      `${contextLabel} must contain a single canonical ${expectedHeaderLabel} PEM block`,
     );
   }
-  const rawBody = match[1] ?? '';
-  const lines = rawBody.split(/\r?\n/);
-  for (const line of lines) {
-    if (!PEM_BASE64_LINE_RE.test(line)) {
-      throw new KeyError(`${contextLabel} contains invalid or blank Base64 lines`);
-    }
-  }
-  const b64 = lines.join('');
+  const b64 = match[2] ?? '';
   if (b64.length === 0 || b64.length % 4 !== 0 || !STRICT_CANONICAL_BASE64_RE.test(b64)) {
     throw new KeyError(`${contextLabel} contains non-canonical Base64 PEM body`);
   }

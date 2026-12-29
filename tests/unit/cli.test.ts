@@ -2232,24 +2232,48 @@ describe('CLI commands: keygen and verify-sig', () => {
 
       const spki1 = kp1.publicKey.export({ type: 'spki', format: 'der' });
       const spki2 = kp2.publicKey.export({ type: 'spki', format: 'der' });
-      const smuggled = structuredClone(env);
-      smuggled.signature.publicKeyPem = `-----BEGIN PUBLIC KEY-----\n${Buffer.concat([
-        spki1,
-        spki2,
-        Buffer.from('SMUGGLED'),
-      ]).toString('base64')}\n-----END PUBLIC KEY-----\n`;
+      const spki1B64 = spki1.toString('base64');
+      const wsPad = ' \t\n'.repeat(1366);
 
-      const repPath = path.join(tmpDir, 'smuggled-report.json');
-      await fsp.writeFile(repPath, JSON.stringify(smuggled), 'utf8');
+      const smuggledVariants: Array<[string, string]> = [
+        [
+          'dual-key-trailing-der',
+          `-----BEGIN PUBLIC KEY-----\n${Buffer.concat([
+            spki1,
+            spki2,
+            Buffer.from('SMUGGLED'),
+          ]).toString('base64')}\n-----END PUBLIC KEY-----\n`,
+        ],
+        [
+          'ws-mixed-eol-60-line-wrap',
+          `${wsPad}-----BEGIN PUBLIC KEY-----\r\n${spki1B64.split('').join('\n')}\n-----END PUBLIC KEY-----\r\n${wsPad}`,
+        ],
+        [
+          '30-30-line-wrap',
+          `-----BEGIN PUBLIC KEY-----\n${spki1B64.slice(0, 30)}\n${spki1B64.slice(30)}\n-----END PUBLIC KEY-----\n`,
+        ],
+        [
+          'double-trailing-newline',
+          `${kp1.publicKeyPem}\n`,
+        ],
+      ];
 
-      const cap = createMemoryIo();
-      const code = await runCli(['verify-sig', repPath, '--pubkey', pubPath, '--json'], cap.io);
-      expect(code).toBe(1);
-      const parsed = JSON.parse(cap.stdout) as { valid: boolean; errors: string[] };
-      expect(parsed.valid).toBe(false);
-      expect(parsed.errors.some((e) => e.includes('non-canonical') || e.includes('trailing'))).toBe(
-        true,
-      );
+      for (const [label, badPubPem] of smuggledVariants) {
+        const smuggled = structuredClone(env);
+        smuggled.signature.publicKeyPem = badPubPem;
+        const repPath = path.join(tmpDir, `${label}.json`);
+        await fsp.writeFile(repPath, JSON.stringify(smuggled), 'utf8');
+
+        const cap = createMemoryIo();
+        const code = await runCli(['verify-sig', repPath, '--pubkey', pubPath, '--json'], cap.io);
+        expect(code, label).toBe(1);
+        const parsed = JSON.parse(cap.stdout) as { valid: boolean; errors: string[] };
+        expect(parsed.valid, label).toBe(false);
+        expect(
+          parsed.errors.some((e) => e.includes('canonical') || e.includes('trailing')),
+          label,
+        ).toBe(true);
+      }
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true });
     }

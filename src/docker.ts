@@ -116,9 +116,90 @@ const MAX_BODY_PREFIX_CHARS = 384;
 const MAX_DETAIL_SUFFIX_TAIL_CHARS = 384;
 
 // Linear O(N) regex for matching URI authority segments (e.g. postgres://user:p@ss@host:5432/db).
-// Redaction splits on the LAST `@` within the authority segment so passwords containing unencoded `@`,
-// quotes, or angle brackets are redacted cleanly without crossing path/query/fragment or wrapper delimiters.
+// Redaction uses an explicit monotonic `exec` cursor loop so truncated/non-credential authorities
+// rewind `lastIndex` and never swallow adjacent `scheme://` URIs in compact JSON/CSV/XML strings.
 const URL_AUTHORITY_RE = /([a-zA-Z][a-zA-Z0-9+.-]{0,31}:\/\/)([^\s/?#]+)/g;
+const URI_USER_PREFIX_RE = /^[A-Za-z0-9._~%+-]+:/;
+const URI_UNQUOTED_BOUNDARY_RE = /[,;)}\]]/;
+const URI_QUOTE_OR_ANGLE_RE = /["'<>]/;
+const URI_NON_CRED_STOP_RE = /["'<>,;)}\]]/;
+const URI_STRUCTURAL_AFTER_CLOSER_RE = /[,;)}\]<>]/;
+
+function scanUriHostEnd(str: string, start: number): number {
+  const len = str.length;
+  if (start >= len) {
+    return start;
+  }
+  let i = start;
+  if (str[i] === '[') {
+    i++;
+    const ipStart = i;
+    while (i < len && /[0-9A-Fa-f:.]/.test(str[i] ?? '')) {
+      i++;
+    }
+    if (i === ipStart || i >= len || str[i] !== ']') {
+      return start;
+    }
+    i++;
+  } else {
+    while (i < len && /[A-Za-z0-9._~%-]/.test(str[i] ?? '')) {
+      i++;
+    }
+    if (i === start) {
+      return start;
+    }
+  }
+  if (i < len && str[i] === ':') {
+    let p = i + 1;
+    while (p < len && str.charCodeAt(p) >= 0x30 && str.charCodeAt(p) <= 0x39) {
+      p++;
+    }
+    if (p > i + 1) {
+      i = p;
+    }
+  }
+  return i;
+}
+
+function findStructuralCloser(rawAuthority: string, closer: string, fromIdx: number): number {
+  let idx = rawAuthority.indexOf(closer, fromIdx);
+  while (idx !== -1) {
+    const next = idx + 1 < rawAuthority.length ? rawAuthority[idx + 1] ?? '' : '';
+    if (next === '' || URI_STRUCTURAL_AFTER_CLOSER_RE.test(next)) {
+      return idx;
+    }
+    idx = rawAuthority.indexOf(closer, idx + 1);
+  }
+  return -1;
+}
+
+function selectUrlAuthorityCandidate(rawAuthority: string, closer: string): string {
+  if (closer) {
+    const firstClose = rawAuthority.indexOf(closer);
+    if (firstClose === -1) {
+      return rawAuthority;
+    }
+    const beforeClose = rawAuthority.slice(0, firstClose);
+    if (beforeClose.includes('@') || !URI_USER_PREFIX_RE.test(beforeClose)) {
+      return beforeClose;
+    }
+    const nextAfterFirst =
+      firstClose + 1 < rawAuthority.length ? rawAuthority[firstClose + 1] ?? '' : '';
+    if (nextAfterFirst === '' || URI_STRUCTURAL_AFTER_CLOSER_RE.test(nextAfterFirst)) {
+      return beforeClose;
+    }
+    const structuralClose = findStructuralCloser(rawAuthority, closer, firstClose + 1);
+    return structuralClose === -1 ? rawAuthority : rawAuthority.slice(0, structuralClose);
+  }
+
+  const boundaryIdx = rawAuthority.search(URI_UNQUOTED_BOUNDARY_RE);
+  const bounded = boundaryIdx === -1 ? rawAuthority : rawAuthority.slice(0, boundaryIdx);
+  const quoteIdx = bounded.search(URI_QUOTE_OR_ANGLE_RE);
+  if (quoteIdx !== -1 && !URI_USER_PREFIX_RE.test(bounded.slice(0, quoteIdx))) {
+    return bounded.slice(0, quoteIdx);
+  }
+  return bounded;
+}
 
 function redactSecretsAndUrlCredentials(input: string, secrets: string[]): string {
   let out = input;
@@ -127,37 +208,57 @@ function redactSecretsAndUrlCredentials(input: string, secrets: string[]): strin
       out = out.split(secret).join('[REDACTED]');
     }
   }
-  if (out.includes('://')) {
-    out = out.replace(
-      URL_AUTHORITY_RE,
-      (match, scheme: string, authority: string, offset: number, full: string) => {
-        // When the URI is wrapped in quotes or angle brackets, stop the authority at the
-        // matching closing delimiter so adjacent non-URI text (e.g. HTML/JSON attributes) is untouched.
-        const opener = offset > 0 ? full[offset - 1] : '';
-        const closer = opener === '"' ? '"' : opener === "'" ? "'" : opener === '<' ? '>' : '';
-        let activeAuthority = authority;
-        let suffix = '';
-        if (closer) {
-          const closeIdx = authority.indexOf(closer);
-          if (closeIdx !== -1) {
-            activeAuthority = authority.slice(0, closeIdx);
-            suffix = authority.slice(closeIdx);
+  if (!out.includes('://')) {
+    return out;
+  }
+
+  const re = new RegExp(URL_AUTHORITY_RE.source, 'g');
+  const parts: string[] = [];
+  let copiedPos = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = re.exec(out)) !== null) {
+    const scheme = match[1] ?? '';
+    const rawAuthority = match[2] ?? '';
+    const authStart = match.index + scheme.length;
+    const opener = match.index > 0 ? out[match.index - 1] ?? '' : '';
+    const closer = opener === '"' ? '"' : opener === "'" ? "'" : opener === '<' ? '>' : '';
+
+    if (rawAuthority.includes('@')) {
+      const candidate = selectUrlAuthorityCandidate(rawAuthority, closer);
+      const lastAt = candidate.lastIndexOf('@');
+      if (lastAt > 0) {
+        const userInfo = candidate.slice(0, lastAt);
+        const colonIdx = userInfo.indexOf(':');
+        if (colonIdx > 0 && colonIdx < userInfo.length - 1) {
+          const hostEnd = scanUriHostEnd(candidate, lastAt + 1);
+          if (hostEnd > lastAt + 1) {
+            parts.push(out.slice(copiedPos, match.index));
+            parts.push(`${scheme}[REDACTED]${candidate.slice(lastAt, hostEnd)}`);
+            copiedPos = authStart + hostEnd;
+            re.lastIndex = copiedPos;
+            continue;
           }
         }
-        const lastAt = activeAuthority.lastIndexOf('@');
-        if (lastAt <= 0) {
-          return match;
-        }
-        const userInfo = activeAuthority.slice(0, lastAt);
-        const colonIdx = userInfo.indexOf(':');
-        if (colonIdx <= 0 || colonIdx >= userInfo.length - 1) {
-          return match;
-        }
-        return `${scheme}[REDACTED]${activeAuthority.slice(lastAt)}${suffix}`;
-      },
-    );
+      }
+    }
+
+    // Rewind cursor to the earliest safe delimiter inside rawAuthority so any adjacent
+    // `scheme://` URI in the remainder of `rawAuthority` is rescanned on the next iteration.
+    if (closer) {
+      const firstClose = rawAuthority.indexOf(closer);
+      re.lastIndex = firstClose !== -1 ? authStart + firstClose + 1 : authStart + rawAuthority.length;
+    } else {
+      const stopIdx = rawAuthority.search(URI_NON_CRED_STOP_RE);
+      re.lastIndex = stopIdx !== -1 ? authStart + stopIdx + 1 : authStart + rawAuthority.length;
+    }
   }
-  return out;
+
+  if (copiedPos === 0) {
+    return out;
+  }
+  parts.push(out.slice(copiedPos));
+  return parts.join('');
 }
 
 const FAILING_ROW_PREFIX_RE = /^(?:Partition key of the\s{1,8})?Failing row contains\s{0,8}\(/i;

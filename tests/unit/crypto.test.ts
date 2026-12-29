@@ -756,6 +756,9 @@ describe('Ed25519 signing and verification', () => {
     const wrapPriv = (b64: string) =>
       `-----BEGIN PRIVATE KEY-----\n${b64}\n-----END PRIVATE KEY-----\n`;
 
+    const canonicalPrivB64 = pkcs8_1.toString('base64');
+    const wsPayload = ' \t\n'.repeat(1366); // > 4 KiB whitespace payload
+
     const badPubPems: Array<[string, string]> = [
       ['concatenated dual SPKI + trailing bytes', wrapPub(Buffer.concat([spki1, spki2, Buffer.from('SMUGGLED')]).toString('base64'))],
       ['trailing DER garbage', wrapPub(Buffer.concat([spki1, Buffer.from([0x00, 0x01, 0x02])]).toString('base64'))],
@@ -767,6 +770,14 @@ describe('Ed25519 signing and verification', () => {
       ['trailing U+2029 paragraph separator', `${kp1.publicKeyPem}\u2029`],
       ['blank line inside PEM body', `-----BEGIN PUBLIC KEY-----\n${canonicalPubB64.slice(0, 20)}\n\n${canonicalPubB64.slice(20)}\n-----END PUBLIC KEY-----\n`],
       ['missing Base64 padding', wrapPub(canonicalPubB64.replace(/=+$/, ''))],
+      ['leading 4 KiB whitespace smuggling', `${wsPayload}${kp1.publicKeyPem}`],
+      ['trailing 4 KiB whitespace smuggling', `${kp1.publicKeyPem}${wsPayload}`],
+      ['mixed CRLF and LF newlines', `-----BEGIN PUBLIC KEY-----\r\n${canonicalPubB64}\n-----END PUBLIC KEY-----\r\n`],
+      ['mixed LF and CRLF trailing newline', `-----BEGIN PUBLIC KEY-----\n${canonicalPubB64}\n-----END PUBLIC KEY-----\r\n`],
+      ['double trailing LF newline', `${kp1.publicKeyPem}\n`],
+      ['double trailing CRLF newline', `${kp1.publicKeyPem.replace(/\r?\n/g, '\r\n')}\r\n`],
+      ['30+30 line-wrapped SPKI body', `-----BEGIN PUBLIC KEY-----\n${canonicalPubB64.slice(0, 30)}\n${canonicalPubB64.slice(30)}\n-----END PUBLIC KEY-----\n`],
+      ['60 single-char lines SPKI body', `-----BEGIN PUBLIC KEY-----\n${canonicalPubB64.split('').join('\n')}\n-----END PUBLIC KEY-----\n`],
     ];
 
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-r10-01-'));
@@ -790,12 +801,18 @@ describe('Ed25519 signing and verification', () => {
         await expect(loadPublicKey(pubFile), `loadPublicKey: ${label}`).rejects.toThrow(KeyError);
       }
 
-      // Private key strict validation (trailing DER, dual PKCS#8, BOM, NBSP)
+      // Private key strict validation (trailing DER, dual PKCS#8, BOM, NBSP, whitespace/mixed EOL/wrapping)
       const badPrivPems: Array<[string, string]> = [
         ['concatenated dual PKCS#8', wrapPriv(Buffer.concat([pkcs8_1, pkcs8_2]).toString('base64'))],
         ['trailing DER garbage', wrapPriv(Buffer.concat([pkcs8_1, Buffer.from('JUNK')]).toString('base64'))],
         ['leading UTF-8 BOM', `\ufeff${kp1.privateKeyPem}`],
         ['leading NBSP', `\u00a0${kp1.privateKeyPem}`],
+        ['leading 4 KiB whitespace smuggling', `${wsPayload}${kp1.privateKeyPem}`],
+        ['trailing 4 KiB whitespace smuggling', `${kp1.privateKeyPem}${wsPayload}`],
+        ['mixed CRLF and LF newlines', `-----BEGIN PRIVATE KEY-----\r\n${canonicalPrivB64}\n-----END PRIVATE KEY-----\r\n`],
+        ['double trailing LF newline', `${kp1.privateKeyPem}\n`],
+        ['32+32 line-wrapped PKCS#8 body', `-----BEGIN PRIVATE KEY-----\n${canonicalPrivB64.slice(0, 32)}\n${canonicalPrivB64.slice(32)}\n-----END PRIVATE KEY-----\n`],
+        ['64 single-char lines PKCS#8 body', `-----BEGIN PRIVATE KEY-----\n${canonicalPrivB64.split('').join('\n')}\n-----END PRIVATE KEY-----\n`],
       ];
       for (const [label, badPrivPem] of badPrivPems) {
         const privFile = path.join(tmpDir, `priv_${label.replace(/[^a-z0-9]/gi, '_')}.key`);
@@ -803,22 +820,37 @@ describe('Ed25519 signing and verification', () => {
         await expect(loadPrivateKey(privFile), `loadPrivateKey: ${label}`).rejects.toThrow(KeyError);
       }
 
-      // Positive: canonical LF and CRLF Ed25519 public and private PEMs continue to pass
-      const crlfPub = kp1.publicKeyPem.replace(/\r?\n/g, '\r\n');
-      const crlfPriv = kp1.privateKeyPem.replace(/\r?\n/g, '\r\n');
-      const crlfPubFile = path.join(tmpDir, 'valid-crlf.pub');
-      const crlfPrivFile = path.join(tmpDir, 'valid-crlf.key');
-      await fsp.writeFile(crlfPubFile, crlfPub, 'utf8');
-      await fsp.writeFile(crlfPrivFile, crlfPriv, 'utf8');
-      expect((await loadPublicKey(crlfPubFile)).publicKeyFingerprintSha256).toBe(
-        kp1.publicKeyFingerprintSha256,
-      );
-      expect((await loadPrivateKey(crlfPrivFile)).publicKeyFingerprintSha256).toBe(
-        kp1.publicKeyFingerprintSha256,
-      );
-      const crlfEnv = structuredClone(envelope);
-      crlfEnv.signature.publicKeyPem = crlfPub;
-      expect(verifySignedReport(crlfEnv, crlfPub).valid).toBe(true);
+      // Positive: canonical LF, CRLF, and no-trailing-newline Ed25519 public and private PEMs continue to pass
+      const validPubVariants: Array<[string, string]> = [
+        ['valid-lf.pub', kp1.publicKeyPem],
+        ['valid-crlf.pub', kp1.publicKeyPem.replace(/\r?\n/g, '\r\n')],
+        ['valid-no-eol.pub', kp1.publicKeyPem.replace(/\r?\n$/, '')],
+        ['valid-crlf-no-eol.pub', kp1.publicKeyPem.replace(/\r?\n$/, '').replace(/\n/g, '\r\n')],
+      ];
+      for (const [name, pem] of validPubVariants) {
+        const pubFile = path.join(tmpDir, name);
+        await fsp.writeFile(pubFile, pem, 'utf8');
+        expect((await loadPublicKey(pubFile)).publicKeyFingerprintSha256, name).toBe(
+          kp1.publicKeyFingerprintSha256,
+        );
+        const variantEnv = structuredClone(envelope);
+        variantEnv.signature.publicKeyPem = pem;
+        expect(verifySignedReport(variantEnv, pem).valid, name).toBe(true);
+      }
+
+      const validPrivVariants: Array<[string, string]> = [
+        ['valid-lf.key', kp1.privateKeyPem],
+        ['valid-crlf.key', kp1.privateKeyPem.replace(/\r?\n/g, '\r\n')],
+        ['valid-no-eol.key', kp1.privateKeyPem.replace(/\r?\n$/, '')],
+        ['valid-crlf-no-eol.key', kp1.privateKeyPem.replace(/\r?\n$/, '').replace(/\n/g, '\r\n')],
+      ];
+      for (const [name, pem] of validPrivVariants) {
+        const privFile = path.join(tmpDir, name);
+        await fsp.writeFile(privFile, pem, 'utf8');
+        expect((await loadPrivateKey(privFile)).publicKeyFingerprintSha256, name).toBe(
+          kp1.publicKeyFingerprintSha256,
+        );
+      }
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true });
     }
