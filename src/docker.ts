@@ -1544,9 +1544,9 @@ export function sanitizeStderr(
   const isTruncated = options?.truncated === true;
   // Pass 1: redact explicit secrets and URI credentials before stripping ANSI/control/BiDi sequences.
   let clean = redactSecretsAndUrlCredentials(raw, secrets);
-  clean = stripUnsafeControlAndBidi(clean, { preserveNewlines: true });
+  const stripped = stripUnsafeControlAndBidi(clean, { preserveNewlines: true });
   // Pass 2: redact again after stripping escape/control/BiDi sequences so secrets split by escapes cannot bypass redaction.
-  clean = redactSecretsAndUrlCredentials(clean, secrets);
+  clean = stripped !== clean ? redactSecretsAndUrlCredentials(stripped, secrets) : stripped;
 
   const lines = clean.split('\n');
   const sanitizedLines: string[] = [];

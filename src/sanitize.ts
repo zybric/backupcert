@@ -12,6 +12,8 @@ export const CTRL_AND_BIDI_RE =
   /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
 
 const SURROGATE_RE = /[\ud800-\udfff]/;
+const ANY_UNSAFE_OR_SURROGATE_RE =
+  /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/;
 
 function stripLoneSurrogates(input: string): string {
   if (!SURROGATE_RE.test(input)) {
@@ -51,17 +53,19 @@ export function stripUnsafeControlAndBidi(
   input: string,
   options?: { preserveNewlines?: boolean },
 ): string {
-  const cleaned = stripLoneSurrogates(
-    input
-      .replace(ANSI_OSC_RE, '')
-      .replace(ANSI_STR_CTRL_RE, '')
-      .replace(ANSI_CSI_RE, '')
-      .replace(ANSI_NF_ESC_RE, '')
-      .replace(ANSI_ESC_RE, '')
-      .replace(CTRL_AND_BIDI_RE, ''),
-  );
+  const cleaned = ANY_UNSAFE_OR_SURROGATE_RE.test(input)
+    ? stripLoneSurrogates(
+        input
+          .replace(ANSI_OSC_RE, '')
+          .replace(ANSI_STR_CTRL_RE, '')
+          .replace(ANSI_CSI_RE, '')
+          .replace(ANSI_NF_ESC_RE, '')
+          .replace(ANSI_ESC_RE, '')
+          .replace(CTRL_AND_BIDI_RE, ''),
+      )
+    : input;
   if (options?.preserveNewlines) {
-    return cleaned.replace(/\r\n?/g, '\n');
+    return cleaned.includes('\r') ? cleaned.replace(/\r\n?/g, '\n') : cleaned;
   }
   return cleaned.replace(/[\r\n\t\u2028\u2029]+/g, ' ');
 }
