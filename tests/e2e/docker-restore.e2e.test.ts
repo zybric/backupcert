@@ -1465,4 +1465,227 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     expect((await runBin(['verify-sig', roReportPath, '--pubkey', pubKeyPath])).code).toBe(0);
     expect(await listManagedContainers()).toEqual([]);
   }, 180000);
+
+  it('revokes non-default-PUBLIC pg_catalog functions and third-party datacl/nspacl/relacl/attacl grants while preserving built-ins, cross-schema param types, and superuser role=none (BC-30R4B-01 & BC-30R4B-03)', async () => {
+    const r4SqlPath = path.join(workDir, 'r4-sandbox-hardening.sql');
+    await fsp.writeFile(
+      r4SqlPath,
+      [
+        'CREATE ROLE bc_owner NOLOGIN;',
+        'CREATE ROLE bc_grantor NOLOGIN;',
+        'CREATE ROLE bc_lowpriv NOLOGIN;',
+        'CREATE TABLE public.accounts (id INT PRIMARY KEY, secret TEXT NOT NULL);',
+        "INSERT INTO public.accounts VALUES (1, 'v1');",
+        // BC-30R4B-01 Part A: backup grants restricted pg_catalog functions directly and via third-party WITH GRANT OPTION
+        'GRANT EXECUTE ON FUNCTION pg_catalog.pg_read_file(text) TO PUBLIC;',
+        'GRANT EXECUTE ON FUNCTION pg_catalog.pg_ls_dir(text) TO bc_grantor WITH GRANT OPTION;',
+        'GRANT EXECUTE ON FUNCTION pg_catalog.pg_stat_reset() TO PUBLIC;',
+        'GRANT EXECUTE ON FUNCTION pg_catalog.pg_reload_conf() TO PUBLIC;',
+        'SET ROLE bc_grantor;',
+        'GRANT EXECUTE ON FUNCTION pg_catalog.pg_ls_dir(text) TO PUBLIC;',
+        'RESET ROLE;',
+        // Grant EXECUTE on default-PUBLIC built-in length(text) to a role so proacl IS NOT NULL
+        'GRANT EXECUTE ON FUNCTION pg_catalog.length(text) TO bc_lowpriv;',
+        // Non-bootstrap function placed in pg_catalog (oid >= 16384)
+        'CREATE FUNCTION pg_catalog.bc_injected_fn() RETURNS INT LANGUAGE sql AS $$ SELECT 42 $$;',
+        // BC-30R4B-01 Part B: third-party WITH GRANT OPTION grants to PUBLIC on database, schema, table, column, sequence
+        'GRANT CREATE, TEMP ON DATABASE backupcert_verify TO bc_grantor WITH GRANT OPTION;',
+        'CREATE SCHEMA priv_s AUTHORIZATION bc_owner;',
+        'GRANT CREATE, USAGE ON SCHEMA priv_s TO bc_grantor WITH GRANT OPTION;',
+        'SET ROLE bc_owner;',
+        'CREATE TABLE priv_s.items (id INT PRIMARY KEY, note TEXT);',
+        'CREATE SEQUENCE priv_s.items_seq;',
+        'GRANT INSERT, DELETE ON TABLE priv_s.items TO bc_grantor WITH GRANT OPTION;',
+        'GRANT UPDATE (note) ON TABLE priv_s.items TO bc_grantor WITH GRANT OPTION;',
+        'GRANT USAGE, UPDATE ON SEQUENCE priv_s.items_seq TO bc_grantor WITH GRANT OPTION;',
+        'RESET ROLE;',
+        'SET ROLE bc_grantor;',
+        'GRANT CREATE, TEMP ON DATABASE backupcert_verify TO PUBLIC;',
+        'GRANT CREATE ON SCHEMA priv_s TO PUBLIC;',
+        'GRANT INSERT, DELETE ON TABLE priv_s.items TO PUBLIC;',
+        'GRANT UPDATE (note) ON TABLE priv_s.items TO PUBLIC;',
+        'GRANT USAGE, UPDATE ON SEQUENCE priv_s.items_seq TO PUBLIC;',
+        'RESET ROLE;',
+        'REVOKE USAGE ON SCHEMA priv_s FROM bc_grantor;',
+        // BC-30R4B-03 Part A: cross-schema parameter type s1.f_cross(s2.custom_t) where grantor lacks USAGE on s2
+        'CREATE SCHEMA s1 AUTHORIZATION bc_owner;',
+        'CREATE SCHEMA s2 AUTHORIZATION bc_owner;',
+        'SET ROLE bc_owner;',
+        'CREATE TYPE s2.custom_t AS (v INT);',
+        'CREATE FUNCTION s1.f_cross(x s2.custom_t) RETURNS INT LANGUAGE sql SECURITY DEFINER AS $$ SELECT ($1).v $$;',
+        'REVOKE EXECUTE ON FUNCTION s1.f_cross(s2.custom_t) FROM PUBLIC;',
+        'GRANT USAGE ON SCHEMA s1, s2 TO bc_grantor;',
+        'GRANT EXECUTE ON FUNCTION s1.f_cross(s2.custom_t) TO bc_grantor WITH GRANT OPTION;',
+        'RESET ROLE;',
+        'SET ROLE bc_grantor;',
+        'GRANT EXECUTE ON FUNCTION s1.f_cross(s2.custom_t) TO PUBLIC;',
+        'RESET ROLE;',
+        'REVOKE USAGE ON SCHEMA s1, s2 FROM bc_grantor;',
+        // BC-30R4B-03 Part B: malicious role downgrade on database & postgres superuser
+        "ALTER DATABASE backupcert_verify SET role = 'bc_lowpriv';",
+        "ALTER ROLE postgres SET role = 'bc_lowpriv';",
+        "ALTER ROLE postgres IN DATABASE backupcert_verify SET role = 'bc_lowpriv';",
+      ].join('\n'),
+      'utf8',
+    );
+
+    const outDir = path.join(workDir, 'out-r4-hardening');
+    const res = await runBin([
+      'verify',
+      r4SqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      outDir,
+      '--assert-rows',
+      'accounts==1',
+      // Restricted pg_catalog functions & injected pg_catalog function MUST fail with permission denied
+      '--assert-sql',
+      "deny_read_file=SELECT pg_catalog.pg_read_file('PG_VERSION')",
+      '--assert-sql',
+      "deny_ls_dir=SELECT count(*) FROM pg_catalog.pg_ls_dir('.')",
+      '--assert-sql',
+      'deny_stat_reset=SELECT pg_catalog.pg_stat_reset() IS NULL',
+      '--assert-sql',
+      'deny_reload_conf=SELECT pg_catalog.pg_reload_conf()',
+      '--assert-sql',
+      'deny_injected_pg_catalog=SELECT pg_catalog.bc_injected_fn()',
+      '--assert-sql',
+      'deny_cross_schema_fn=SELECT s1.f_cross(ROW(1)::s2.custom_t)',
+      // Normal default-PUBLIC built-ins MUST still work
+      '--assert-sql',
+      "allow_builtins=SELECT pg_catalog.length('abc') = 3 AND pg_catalog.now() IS NOT NULL AND (SELECT pg_catalog.count(*) FROM public.accounts) = 1",
+      // Third-party datacl/nspacl/relacl/attacl/sequence grants to PUBLIC MUST all be revoked
+      '--assert-sql',
+      "verify_acls_revoked=SELECT NOT pg_catalog.has_database_privilege(current_user, pg_catalog.current_database(), 'CREATE') AND NOT pg_catalog.has_database_privilege(current_user, pg_catalog.current_database(), 'TEMP') AND NOT pg_catalog.has_schema_privilege(current_user, 'priv_s', 'CREATE') AND NOT pg_catalog.has_table_privilege(current_user, 'priv_s.items', 'INSERT') AND NOT pg_catalog.has_table_privilege(current_user, 'priv_s.items', 'DELETE') AND NOT pg_catalog.has_column_privilege(current_user, 'priv_s.items', 'note', 'UPDATE') AND NOT pg_catalog.has_sequence_privilege(current_user, 'priv_s.items_seq', 'USAGE') AND NOT pg_catalog.has_sequence_privilege(current_user, 'priv_s.items_seq', 'UPDATE')",
+      // Temporary USAGE on s2 granted during proacl revocation MUST be revoked afterwards
+      '--assert-sql',
+      "verify_s2_usage_restored=SELECT NOT pg_catalog.has_schema_privilege('bc_grantor', 's2', 'USAGE') AND NOT pg_catalog.has_schema_privilege('bc_grantor', 'priv_s', 'USAGE')",
+      '--json',
+    ]);
+
+    // Exit code 1 (assertion FAIL for the 6 intentionally denied exploit probes), NEVER exit code 2 (crash)
+    expect(res.code).toBe(1);
+    const reportPath = path.join(outDir, 'backupcert-report.json');
+    const env = JSON.parse(await fsp.readFile(reportPath, 'utf8')) as SignedReportEnvelope;
+    expect(env.report.restore.success).toBe(true);
+    const byName = new Map(env.report.assertions.map((a) => [a.name, a]));
+
+    for (const denied of [
+      'deny_read_file',
+      'deny_ls_dir',
+      'deny_stat_reset',
+      'deny_reload_conf',
+      'deny_injected_pg_catalog',
+      'deny_cross_schema_fn',
+    ]) {
+      expect(byName.get(denied)?.passed, denied).toBe(false);
+      expect(byName.get(denied)?.detail, denied).toMatch(/permission denied/i);
+    }
+
+    expect(byName.get('allow_builtins')?.passed).toBe(true);
+    expect(byName.get('verify_acls_revoked')?.passed).toBe(true);
+    expect(byName.get('verify_s2_usage_restored')?.passed).toBe(true);
+    expect((await runBin(['verify-sig', reportPath, '--pubkey', pubKeyPath])).code).toBe(0);
+
+    // Confirm clean PASS (exit code 0) with only legitimate assertions on the same cross-schema + role-downgraded backup
+    const passOutDir = path.join(workDir, 'out-r4-pass');
+    const passRes = await runBin([
+      'verify',
+      r4SqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      passOutDir,
+      '--assert-rows',
+      'accounts==1',
+      '--assert-sql',
+      "allow_builtins=SELECT pg_catalog.length('abc') = 3 AND pg_catalog.now() IS NOT NULL",
+      '--assert-sql',
+      "verify_s2_usage_restored=SELECT NOT pg_catalog.has_schema_privilege('bc_grantor', 's2', 'USAGE')",
+      '--json',
+    ]);
+    expect(passRes.code).toBe(0);
+    const passReportPath = path.join(passOutDir, 'backupcert-report.json');
+    const passEnv = JSON.parse(await fsp.readFile(passReportPath, 'utf8')) as SignedReportEnvelope;
+    expect(passEnv.report.status).toBe('PASS');
+    expect((await runBin(['verify-sig', passReportPath, '--pubkey', pubKeyPath])).code).toBe(0);
+
+    // PR20-R1-01: Isolated single-privilege third-party WITH GRANT OPTION objects
+    // (each object has ONLY one single-privilege third-party grant so bulk pushdown
+    // to system column "tableoid" or table-level REVOKE for attacl-only grantors
+    // cannot be masked by bundled grants on the same object).
+    const isolatedAclSqlPath = path.join(workDir, 'r4-isolated-single-priv.sql');
+    await fsp.writeFile(
+      isolatedAclSqlPath,
+      [
+        'CREATE ROLE iso_owner NOLOGIN;',
+        'CREATE ROLE iso_grantor NOLOGIN;',
+        'CREATE SCHEMA iso_s AUTHORIZATION iso_owner;',
+        'GRANT USAGE ON SCHEMA iso_s TO iso_grantor;',
+        'SET ROLE iso_owner;',
+        'CREATE SEQUENCE iso_s.seq_usage_only;',
+        'CREATE TABLE iso_s.t_delete_only (id INT PRIMARY KEY, body TEXT);',
+        'CREATE TABLE iso_s.t_truncate_only (id INT PRIMARY KEY, body TEXT);',
+        'CREATE TABLE iso_s.t_trigger_only (id INT PRIMARY KEY, body TEXT);',
+        'CREATE TABLE iso_s.t_col_update_only (id INT PRIMARY KEY, "weird ""col"", name" TEXT);',
+        'CREATE TABLE iso_s.t_col_insert_only (id INT PRIMARY KEY, note TEXT);',
+        'CREATE TABLE iso_s.t_col_refs_only (id INT PRIMARY KEY, ref_code INT);',
+        'GRANT USAGE ON SEQUENCE iso_s.seq_usage_only TO iso_grantor WITH GRANT OPTION;',
+        'GRANT DELETE ON TABLE iso_s.t_delete_only TO iso_grantor WITH GRANT OPTION;',
+        'GRANT TRUNCATE ON TABLE iso_s.t_truncate_only TO iso_grantor WITH GRANT OPTION;',
+        'GRANT TRIGGER ON TABLE iso_s.t_trigger_only TO iso_grantor WITH GRANT OPTION;',
+        'GRANT UPDATE ("weird ""col"", name") ON TABLE iso_s.t_col_update_only TO iso_grantor WITH GRANT OPTION;',
+        'GRANT INSERT (note) ON TABLE iso_s.t_col_insert_only TO iso_grantor WITH GRANT OPTION;',
+        'GRANT REFERENCES (ref_code) ON TABLE iso_s.t_col_refs_only TO iso_grantor WITH GRANT OPTION;',
+        'RESET ROLE;',
+        'SET ROLE iso_grantor;',
+        'GRANT USAGE ON SEQUENCE iso_s.seq_usage_only TO PUBLIC;',
+        'GRANT DELETE ON TABLE iso_s.t_delete_only TO PUBLIC;',
+        'GRANT TRUNCATE ON TABLE iso_s.t_truncate_only TO PUBLIC;',
+        'GRANT TRIGGER ON TABLE iso_s.t_trigger_only TO PUBLIC;',
+        'GRANT UPDATE ("weird ""col"", name") ON TABLE iso_s.t_col_update_only TO PUBLIC;',
+        'GRANT INSERT (note) ON TABLE iso_s.t_col_insert_only TO PUBLIC;',
+        'GRANT REFERENCES (ref_code) ON TABLE iso_s.t_col_refs_only TO PUBLIC;',
+        'RESET ROLE;',
+        'REVOKE USAGE ON SCHEMA iso_s FROM iso_grantor;',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const isoOutDir = path.join(workDir, 'out-r4-isolated-single-priv');
+    const isoRes = await runBin([
+      'verify',
+      isolatedAclSqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      isoOutDir,
+      '--assert-sql',
+      [
+        'verify_isolated_revoked=SELECT',
+        "NOT pg_catalog.has_sequence_privilege(current_user, 'iso_s.seq_usage_only', 'USAGE')",
+        "AND NOT pg_catalog.has_table_privilege(current_user, 'iso_s.t_delete_only', 'DELETE')",
+        "AND NOT pg_catalog.has_table_privilege(current_user, 'iso_s.t_truncate_only', 'TRUNCATE')",
+        "AND NOT pg_catalog.has_table_privilege(current_user, 'iso_s.t_trigger_only', 'TRIGGER')",
+        `AND NOT pg_catalog.has_column_privilege(current_user, 'iso_s.t_col_update_only', 'weird "col", name', 'UPDATE')`,
+        "AND NOT pg_catalog.has_column_privilege(current_user, 'iso_s.t_col_insert_only', 'note', 'INSERT')",
+        "AND NOT pg_catalog.has_column_privilege(current_user, 'iso_s.t_col_refs_only', 'ref_code', 'REFERENCES')",
+        "AND NOT pg_catalog.has_schema_privilege('iso_grantor', 'iso_s', 'USAGE')",
+      ].join(' '),
+      '--json',
+    ]);
+    expect(isoRes.code).toBe(0);
+    const isoReportPath = path.join(isoOutDir, 'backupcert-report.json');
+    const isoEnv = JSON.parse(await fsp.readFile(isoReportPath, 'utf8')) as SignedReportEnvelope;
+    expect(isoEnv.report.status).toBe('PASS');
+    expect((await runBin(['verify-sig', isoReportPath, '--pubkey', pubKeyPath])).code).toBe(0);
+    expect(await listManagedContainers()).toEqual([]);
+  }, 240000);
 });
