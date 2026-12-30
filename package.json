@@ -7,10 +7,13 @@
   "homepage": "https://backupcert.com",
   "repository": {
     "type": "git",
-    "url": "https://github.com/zybric/backupcert.git"
+    "url": "git+https://github.com/zybric/backupcert.git"
   },
   "bugs": {
     "url": "https://github.com/zybric/backupcert/issues"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "keywords": [
     "postgresql",
