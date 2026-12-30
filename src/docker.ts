@@ -3515,14 +3515,14 @@ export async function streamHandleWithSha256(
     },
   });
 
-  // For gzipped streams, inspect up to the first 262 decompressed bytes before
-  // forwarding to psql so binary archives (PGDMP/tar/nested gzip) and 0-byte
-  // decompressed payloads never reach psql or emit a false PASS, and enforce
+  // For gzipped streams, inspect up to the first 512 decompressed bytes before
+  // forwarding to psql so binary archives (PGDMP/tar with full 512-byte header checksum/nested gzip)
+  // and 0-byte decompressed payloads never reach psql or emit a false PASS, and enforce
   // bounded decompressed output + extreme expansion-ratio circuit breaking against
   // gzip decompression bombs.
   let gzipGuard: Transform | null = null;
   if (gunzipStream) {
-    const GZIP_HEAD_INSPECT_BYTES = 262;
+    const GZIP_HEAD_INSPECT_BYTES = 512;
     let inspectedHeader = false;
     const headChunks: Buffer[] = [];
     let headLen = 0;
