@@ -104,15 +104,63 @@ export function parseSqlAssertion(raw: string): SqlAssertionSpec {
 
 const ALLOWED_READ_ONLY_SQL_STARTERS = new Set(['SELECT', 'WITH', 'VALUES', 'TABLE']);
 
+function isPgHorizSpace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0c || code === 0x0b;
+}
+
+function isPgNewline(code: number): boolean {
+  return code === 0x0a || code === 0x0d;
+}
+
 function isSqlWhitespace(code: number): boolean {
-  return (
-    code === 0x20 ||
-    code === 0x09 ||
-    code === 0x0a ||
-    code === 0x0d ||
-    code === 0x0c ||
-    code === 0x0b
-  );
+  return isPgHorizSpace(code) || isPgNewline(code);
+}
+
+/**
+ * Matches PostgreSQL `scan.l` `{quotecontinue}` (`{whitespace_with_newline}'`)
+ * immediately after a closing `'`:
+ *   horiz_space             = [ \t\f\v]
+ *   newline                 = [\n\r]
+ *   comment                 = --[^\n\r]*
+ *   horiz_whitespace        = ({horiz_space}|{comment})
+ *   space                   = [ \t\n\r\f\v]
+ *   whitespace              = ({space}+|{comment})
+ *   whitespace_with_newline = ({horiz_whitespace}*{newline}{whitespace}*)
+ *
+ * Block comments (`/* ... *\/`) are intentionally not part of `whitespace_with_newline`.
+ * Returns the index of the continuation opening `'` on match, or -1 on `quotecontinuefail`
+ * so the caller backtracks cleanly to immediately after the closing `'`.
+ */
+function findPgQuoteContinue(sql: string, afterCloseIdx: number): number {
+  const len = sql.length;
+  let k = afterCloseIdx;
+  let sawNewline = false;
+
+  while (k < len) {
+    const code = sql.charCodeAt(k);
+    if (isPgHorizSpace(code)) {
+      k++;
+      continue;
+    }
+    if (isPgNewline(code)) {
+      sawNewline = true;
+      k++;
+      continue;
+    }
+    if (code === 0x2d && sql.charCodeAt(k + 1) === 0x2d) {
+      k += 2;
+      while (k < len && !isPgNewline(sql.charCodeAt(k))) {
+        k++;
+      }
+      continue;
+    }
+    break;
+  }
+
+  if (sawNewline && k < len && sql.charCodeAt(k) === 0x27) {
+    return k;
+  }
+  return -1;
 }
 
 function isPgIdentStart(code: number): boolean {
@@ -177,7 +225,13 @@ function scanEscapeSingleQuotedString(sql: string, quoteIdx: number): number {
         i += 2;
         continue;
       }
-      return i + 1;
+      const afterClose = i + 1;
+      const nextQuote = findPgQuoteContinue(sql, afterClose);
+      if (nextQuote !== -1) {
+        i = nextQuote + 1;
+        continue;
+      }
+      return afterClose;
     }
     i++;
   }

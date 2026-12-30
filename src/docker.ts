@@ -196,7 +196,11 @@ const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
   /^invalid\s{1,4}(?:cidr|inet|macaddr8?|uuid|bytea|json|xml|money|bit|numeric|integer|boolean)\s{1,4}(?:value|syntax|literal|input):\s{0,8}"/i,
   /^invalid\s{1,4}(?:hexadecimal|octal|binary)\s{1,4}digit:\s{0,8}"/i,
   /^invalid\s{1,4}type\s{1,4}name:?\s{1,4}"/i,
-  /^invalid\s{1,4}encoding\s{1,4}name:?\s{0,8}"/i,
+  /^invalid\s{1,4}(?:(?:source|destination)\s{1,4})?encoding\s{1,4}name:?\s{0,8}"/i,
+  /^unrecognized\s{1,4}encoding:\s{0,8}"/i,
+  /^unrecognized\s{1,4}key\s{1,4}word:\s{0,8}"/i,
+  /^could\s{1,4}not\s{1,4}find\s{1,4}jsonpath\s{1,4}variable\s{1,4}"/i,
+  /^unrecognized\s{1,4}headline\s{1,4}parameter:\s{0,8}"/i,
   /^invalid\s{1,4}size:\s{0,8}"/i,
   /^invalid\s{1,4}value\s{1,4}for\s{1,4}parameter\s{1,4}"(?:[^"\n]|""){1,128}":\s{0,8}"/i,
   /^Expected\s{1,4}[^\n]{1,128}?,\s{0,4}but found\s{1,4}"/i,
@@ -282,6 +286,12 @@ const PG_INLINE_QUOTED_PATTERNS: readonly InlineQuotedPattern[] = [
       `^" not (?:recognized|supported) for type ${PG_INLINE_TYPE_EXPR_RE}\\.?$`,
       'i',
     ),
+  },
+  {
+    prefixRe:
+      /^(?:(?:timestamp|time)(?:\s{1,4}with(?:out)?\s{1,4}time\s{1,4}zone)?|interval|date)\s{1,4}units\s{1,4}"/i,
+    suffixNeedles: ['" not recognized', '" not supported'],
+    validSuffixRe: /^" not (?:recognized|supported)\.?$/i,
   },
   {
     prefixRe: /^numeric\s{1,4}time\s{1,4}zone\s{1,4}"/i,
@@ -372,6 +382,7 @@ type ClosedBlockHint =
 interface SqlLiteralState {
   inSingleQuote: boolean;
   inEscapeString: boolean;
+  pendingEscapeQuoteContinue: boolean;
   inDoubleQuote: boolean;
   dollarTag: string | null;
   blockCommentDepth: number;
@@ -388,6 +399,7 @@ function createSqlLiteralState(): SqlLiteralState {
   return {
     inSingleQuote: false,
     inEscapeString: false,
+    pendingEscapeQuoteContinue: false,
     inDoubleQuote: false,
     dollarTag: null,
     blockCommentDepth: 0,
@@ -416,7 +428,7 @@ function isInsideSqlLiteralOrComment(state: SqlLiteralState): boolean {
   );
 }
 
-function isDolqStart(code: number): boolean {
+function isPgIdentStart(code: number): boolean {
   return (
     (code >= 0x41 && code <= 0x5a) ||
     (code >= 0x61 && code <= 0x7a) ||
@@ -425,8 +437,28 @@ function isDolqStart(code: number): boolean {
   );
 }
 
+function isPgIdentCont(code: number): boolean {
+  return isPgIdentStart(code) || (code >= 0x30 && code <= 0x39) || code === 0x24;
+}
+
+function isDolqStart(code: number): boolean {
+  return isPgIdentStart(code);
+}
+
 function isDolqCont(code: number): boolean {
   return isDolqStart(code) || (code >= 0x30 && code <= 0x39);
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 0x30 && code <= 0x39;
+}
+
+function isAsciiHexDigit(code: number): boolean {
+  return (
+    isAsciiDigit(code) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
 }
 
 function matchDollarQuoteTag(
@@ -475,6 +507,15 @@ function advanceSqlLiteralState(
   let i = 0;
   let sawOddBackslashQuoteClose = false;
   let endedWithTopLevelSemicolon = false;
+  let xeContinue: 'none' | 'need-newline' | 'ready' = state.pendingEscapeQuoteContinue
+    ? 'ready'
+    : 'none';
+
+  const finalize = (): boolean => {
+    state.pendingEscapeQuoteContinue =
+      !isInsideSqlLiteralOrComment(state) && xeContinue !== 'none';
+    return sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon);
+  };
 
   while (i < len) {
     if (state.blockCommentDepth > 0) {
@@ -530,6 +571,7 @@ function advanceSqlLiteralState(
         const wasEscapeString = state.inEscapeString;
         state.inSingleQuote = false;
         state.inEscapeString = false;
+        xeContinue = wasEscapeString ? 'need-newline' : 'none';
         if (!legacyEscapeStrings && !wasEscapeString) {
           let bs = 0;
           for (let k = i - 1; k >= 0 && line[k] === '\\'; k--) {
@@ -547,23 +589,38 @@ function advanceSqlLiteralState(
     }
 
     // Outside quotes and comments
-    const ch = line[i];
+    const ch = line[i]!;
+    const code = line.charCodeAt(i);
+    if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v') {
+      i++;
+      continue;
+    }
+    if (ch === '\r' || ch === '\n') {
+      if (xeContinue === 'need-newline') {
+        xeContinue = 'ready';
+      }
+      i++;
+      continue;
+    }
     if (ch === '-' && line[i + 1] === '-') {
-      // Single-line SQL comment runs to end of line
-      return sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon);
+      // Single-line SQL comment runs to end of line and is part of PG horiz_whitespace
+      return finalize();
     }
     if (ch === '/' && line[i + 1] === '*') {
+      xeContinue = 'none';
       state.blockCommentDepth = 1;
       i += 2;
       continue;
     }
     if (ch === '(') {
+      xeContinue = 'none';
       state.parenDepth++;
       endedWithTopLevelSemicolon = false;
       i++;
       continue;
     }
     if (ch === ')') {
+      xeContinue = 'none';
       if (state.parenDepth > 0) {
         state.parenDepth--;
       }
@@ -571,31 +628,23 @@ function advanceSqlLiteralState(
       i++;
       continue;
     }
-    if (
-      (ch === 'E' || ch === 'e') &&
-      line[i + 1] === "'" &&
-      (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1] ?? ''))
-    ) {
-      state.inSingleQuote = true;
-      state.inEscapeString = true;
-      endedWithTopLevelSemicolon = false;
-      i += 2;
-      continue;
-    }
     if (ch === "'") {
       state.inSingleQuote = true;
-      state.inEscapeString = false;
+      state.inEscapeString = xeContinue === 'ready';
+      xeContinue = 'none';
       endedWithTopLevelSemicolon = false;
       i++;
       continue;
     }
     if (ch === '"') {
+      xeContinue = 'none';
       state.inDoubleQuote = true;
       endedWithTopLevelSemicolon = false;
       i++;
       continue;
     }
     if (ch === '$') {
+      xeContinue = 'none';
       const tagMatch = matchDollarQuoteTag(line, i);
       endedWithTopLevelSemicolon = false;
       if (tagMatch.tag !== null) {
@@ -606,15 +655,127 @@ function advanceSqlLiteralState(
       }
       continue;
     }
+    // Numeric literals (including trailing identifier characters like `1e`, `1.e`, `0x1e`
+    // that PG lexes as numeric/numericfail rather than an `<xe>` prefix, while leaving `$`
+    // unconsumed so `1$$...$$` still enters dollar-quoted string state).
+    if (
+      isAsciiDigit(code) ||
+      (ch === '.' && i + 1 < len && isAsciiDigit(line.charCodeAt(i + 1)))
+    ) {
+      xeContinue = 'none';
+      endedWithTopLevelSemicolon = false;
+      if (ch === '0' && i + 2 < len) {
+        const next = line[i + 1];
+        const afterNext = line.charCodeAt(i + 2);
+        if ((next === 'x' || next === 'X') && isAsciiHexDigit(afterNext)) {
+          i += 2;
+          while (i < len && (isAsciiHexDigit(line.charCodeAt(i)) || line[i] === '_')) {
+            i++;
+          }
+          if (i < len && isPgIdentStart(line.charCodeAt(i))) {
+            i++;
+            while (i < len && isPgIdentCont(line.charCodeAt(i))) {
+              i++;
+            }
+          }
+          continue;
+        }
+        if ((next === 'o' || next === 'O') && afterNext >= 0x30 && afterNext <= 0x37) {
+          i += 2;
+          while (
+            i < len &&
+            ((line.charCodeAt(i) >= 0x30 && line.charCodeAt(i) <= 0x37) || line[i] === '_')
+          ) {
+            i++;
+          }
+          if (i < len && isPgIdentStart(line.charCodeAt(i))) {
+            i++;
+            while (i < len && isPgIdentCont(line.charCodeAt(i))) {
+              i++;
+            }
+          }
+          continue;
+        }
+        if ((next === 'b' || next === 'B') && (afterNext === 0x30 || afterNext === 0x31)) {
+          i += 2;
+          while (i < len && (line[i] === '0' || line[i] === '1' || line[i] === '_')) {
+            i++;
+          }
+          if (i < len && isPgIdentStart(line.charCodeAt(i))) {
+            i++;
+            while (i < len && isPgIdentCont(line.charCodeAt(i))) {
+              i++;
+            }
+          }
+          continue;
+        }
+      }
+
+      if (ch === '.') {
+        i++;
+        while (i < len && (isAsciiDigit(line.charCodeAt(i)) || line[i] === '_')) {
+          i++;
+        }
+      } else {
+        while (i < len && (isAsciiDigit(line.charCodeAt(i)) || line[i] === '_')) {
+          i++;
+        }
+        if (i < len && line[i] === '.' && line[i + 1] !== '.') {
+          i++;
+          while (i < len && (isAsciiDigit(line.charCodeAt(i)) || line[i] === '_')) {
+            i++;
+          }
+        }
+      }
+
+      if (i < len && (line[i] === 'e' || line[i] === 'E')) {
+        let expPos = i + 1;
+        if (expPos < len && (line[expPos] === '+' || line[expPos] === '-')) {
+          expPos++;
+        }
+        if (expPos < len && isAsciiDigit(line.charCodeAt(expPos))) {
+          i = expPos;
+          while (i < len && (isAsciiDigit(line.charCodeAt(i)) || line[i] === '_')) {
+            i++;
+          }
+        }
+      }
+
+      if (i < len && isPgIdentStart(line.charCodeAt(i))) {
+        i++;
+        while (i < len && isPgIdentCont(line.charCodeAt(i))) {
+          i++;
+        }
+      }
+      continue;
+    }
+    // Consume whole unquoted PG identifiers atomically (including `$` and non-ASCII >= 0x80)
+    // so `a$$`/`a$x$` never enter dollar-quote state and `äe'...'`/`col_e'...'` never enter `<xe>`.
+    if (isPgIdentStart(code)) {
+      xeContinue = 'none';
+      endedWithTopLevelSemicolon = false;
+      const start = i;
+      i++;
+      while (i < len && isPgIdentCont(line.charCodeAt(i))) {
+        i++;
+      }
+      if (i - start === 1 && (ch === 'E' || ch === 'e') && i < len && line[i] === "'") {
+        state.inSingleQuote = true;
+        state.inEscapeString = true;
+        i++;
+      }
+      continue;
+    }
+    xeContinue = 'none';
     if (ch === ';') {
       endedWithTopLevelSemicolon = state.parenDepth === 0;
-    } else if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
+    } else {
       endedWithTopLevelSemicolon = false;
     }
     i++;
   }
 
-  return sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon);
+  return finalize();
 }
 
 function countUnescapedSingleQuotes(line: string): number {
@@ -661,6 +822,23 @@ function advanceDualSqlState(line: string, dual: DualSqlLiteralState, locked: bo
     if (!isInsideSqlLiteralOrComment(dual.legacy)) {
       dual.std = cloneSqlLiteralState(dual.legacy);
       dual.ambiguousBackslashQuote = false;
+    }
+    return;
+  }
+
+  // Symmetric resync: if we are locked solely in standard mode while legacy already closed
+  // (e.g. `äe'\', 'hello\n...\n');`), advance only the standard state until it closes, then
+  // resync legacy so the closing `'` does not falsely open a new quote in legacy mode.
+  if (locked && stdInside && !legacyInside) {
+    const closedAmbiguousBsQuote = advanceSqlLiteralState(line, dual.std, false);
+    if (!isInsideSqlLiteralOrComment(dual.std)) {
+      dual.legacy = cloneSqlLiteralState(dual.std);
+      if (closedAmbiguousBsQuote) {
+        dual.legacy.inSingleQuote = true;
+        dual.ambiguousBackslashQuote = true;
+      } else {
+        dual.ambiguousBackslashQuote = false;
+      }
     }
     return;
   }
@@ -3510,6 +3688,138 @@ async function runReadOnlyPsql(
  * (`ALTER DATABASE ... SET default_transaction_read_only = on`), and revokes write/create/
  * temp/large-object/set_config/SECURITY DEFINER/user-function privileges from PUBLIC.
  */
+/**
+ * Builds the superuser SQL script that provisions a least-privilege, zero-membership
+ * non-superuser read-only assertion role (`NOINHERIT`, no `pg_read_all_data` or other
+ * role grants) with explicit `USAGE`/`SELECT` on all non-system schemas, relations,
+ * and sequences, and revokes routine `EXECUTE` from `PUBLIC`.
+ */
+export function buildReadOnlyRoleSetupSql(roUser: string, roPassword: string): string {
+  return `
+DO $bc_ro$
+DECLARE
+  s RECORD;
+  p RECORD;
+  g RECORD;
+  had_usage BOOLEAN;
+BEGIN
+  SET LOCAL search_path = pg_catalog;
+
+  EXECUTE pg_catalog.format(
+    'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
+    '${roUser}',
+    '${roPassword}'
+  );
+
+  EXECUTE pg_catalog.format('ALTER ROLE %I SET default_transaction_read_only = on', '${roUser}');
+  EXECUTE pg_catalog.format(
+    'ALTER ROLE %I IN DATABASE %I SET default_transaction_read_only = on',
+    '${roUser}',
+    pg_catalog.current_database()
+  );
+  EXECUTE pg_catalog.format('ALTER ROLE %I SET standard_conforming_strings = on', '${roUser}');
+  EXECUTE pg_catalog.format(
+    'ALTER ROLE %I IN DATABASE %I SET standard_conforming_strings = on',
+    '${roUser}',
+    pg_catalog.current_database()
+  );
+  EXECUTE pg_catalog.format('REVOKE CREATE, TEMP ON DATABASE %I FROM PUBLIC', pg_catalog.current_database());
+  EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO %I', pg_catalog.current_database(), '${roUser}');
+
+  -- Grant explicit USAGE/SELECT on all non-system schemas, relations (ordinary/partitioned
+  -- tables, views, materialized views, foreign tables), and sequences without granting
+  -- pg_read_all_data or any other role membership (blocks SET ROLE privilege escalation).
+  FOR s IN
+    SELECT nspname
+    FROM pg_catalog.pg_namespace
+    WHERE nspname NOT IN ('pg_catalog', 'information_schema')
+      AND nspname NOT LIKE 'pg_toast%'
+      AND nspname NOT LIKE 'pg_temp_%'
+  LOOP
+    EXECUTE pg_catalog.format('REVOKE CREATE ON SCHEMA %I FROM PUBLIC', s.nspname);
+    EXECUTE pg_catalog.format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA %I FROM PUBLIC', s.nspname);
+    EXECUTE pg_catalog.format('REVOKE USAGE, UPDATE ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC', s.nspname);
+    EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, '${roUser}');
+    EXECUTE pg_catalog.format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s.nspname, '${roUser}');
+    EXECUTE pg_catalog.format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s.nspname, '${roUser}');
+  END LOOP;
+
+  -- Revoke EXECUTE from PUBLIC on pg_catalog large-object write/IO functions,
+  -- pg_catalog.set_config (blocks statement_timeout/GUC bypass), all SECURITY DEFINER
+  -- routines, and all functions/procedures/window functions/aggregates in user schemas.
+  -- Also revoke any surviving third-party WITH GRANT OPTION grants to PUBLIC by acting
+  -- as each distinct grantor recorded in pg_proc.proacl.
+  FOR p IN
+    SELECT
+      pr.oid AS proc_oid,
+      n.oid AS nsp_oid,
+      n.nspname,
+      pr.oid::pg_catalog.regprocedure::text AS sig
+    FROM pg_catalog.pg_proc pr
+    JOIN pg_catalog.pg_namespace n ON n.oid = pr.pronamespace
+    WHERE pr.prokind IN ('f', 'p', 'w', 'a')
+      AND (
+        (
+          n.nspname = 'pg_catalog'
+          AND pr.proname IN (
+            'lo_create',
+            'lo_creat',
+            'lo_from_bytea',
+            'lo_open',
+            'lo_put',
+            'lo_truncate',
+            'lo_truncate64',
+            'lo_unlink',
+            'lowrite',
+            'lo_import',
+            'lo_export',
+            'set_config'
+          )
+        )
+        OR pr.prosecdef = true
+        OR (
+          n.nspname NOT IN ('pg_catalog', 'information_schema')
+          AND n.nspname NOT LIKE 'pg_toast%'
+          AND n.nspname NOT LIKE 'pg_temp_%'
+        )
+      )
+  LOOP
+    EXECUTE 'REVOKE EXECUTE ON ROUTINE ' || p.sig || ' FROM PUBLIC';
+
+    FOR g IN
+      SELECT DISTINCT r.oid AS role_oid, r.rolname
+      FROM pg_catalog.pg_proc pr2
+      CROSS JOIN LATERAL pg_catalog.aclexplode(pr2.proacl) a
+      JOIN pg_catalog.pg_roles r ON r.oid = a.grantor
+      WHERE pr2.oid = p.proc_oid
+        AND a.grantee = 0
+        AND a.privilege_type = 'EXECUTE'
+    LOOP
+      had_usage := pg_catalog.has_schema_privilege(g.role_oid, p.nsp_oid, 'USAGE');
+      IF NOT had_usage THEN
+        EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', p.nspname, g.rolname);
+      END IF;
+      BEGIN
+        EXECUTE pg_catalog.format('SET LOCAL ROLE %I', g.rolname);
+        EXECUTE 'REVOKE EXECUTE ON ROUTINE ' || p.sig || ' FROM PUBLIC';
+        EXECUTE 'RESET ROLE';
+      EXCEPTION WHEN OTHERS THEN
+        EXECUTE 'RESET ROLE';
+        IF NOT had_usage THEN
+          EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', p.nspname, g.rolname);
+        END IF;
+        RAISE;
+      END;
+      IF NOT had_usage THEN
+        EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', p.nspname, g.rolname);
+      END IF;
+    END LOOP;
+  END LOOP;
+END
+$bc_ro$;
+`;
+}
+
 export async function setupReadOnlyAssertionRole(
   container: EphemeralContainer,
   timeoutMs: number,
@@ -3601,133 +3911,7 @@ $bc_evt$;
 
   const roUser = `backupcert_ro_${crypto.randomBytes(4).toString('hex')}`;
   const roPassword = crypto.randomBytes(24).toString('hex');
-
-  const setupSql = `
-DO $bc_ro$
-DECLARE
-  s RECORD;
-  p RECORD;
-  g RECORD;
-  had_usage BOOLEAN;
-BEGIN
-  SET LOCAL search_path = pg_catalog;
-
-  EXECUTE pg_catalog.format(
-    'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION PASSWORD %L',
-    '${roUser}',
-    '${roPassword}'
-  );
-
-  EXECUTE pg_catalog.format('ALTER ROLE %I SET default_transaction_read_only = on', '${roUser}');
-  EXECUTE pg_catalog.format(
-    'ALTER ROLE %I IN DATABASE %I SET default_transaction_read_only = on',
-    '${roUser}',
-    pg_catalog.current_database()
-  );
-  EXECUTE pg_catalog.format('ALTER ROLE %I SET standard_conforming_strings = on', '${roUser}');
-  EXECUTE pg_catalog.format(
-    'ALTER ROLE %I IN DATABASE %I SET standard_conforming_strings = on',
-    '${roUser}',
-    pg_catalog.current_database()
-  );
-  EXECUTE pg_catalog.format('REVOKE CREATE, TEMP ON DATABASE %I FROM PUBLIC', pg_catalog.current_database());
-  EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO %I', pg_catalog.current_database(), '${roUser}');
-
-  -- Grant pg_read_all_data where available (PostgreSQL 14+), and also grant explicit
-  -- USAGE/SELECT on all non-system schemas and tables (required with NOINHERIT and PG < 14).
-  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'pg_read_all_data') THEN
-    EXECUTE pg_catalog.format('GRANT pg_read_all_data TO %I', '${roUser}');
-  END IF;
-
-  FOR s IN
-    SELECT nspname
-    FROM pg_catalog.pg_namespace
-    WHERE nspname NOT IN ('pg_catalog', 'information_schema')
-      AND nspname NOT LIKE 'pg_toast%'
-      AND nspname NOT LIKE 'pg_temp_%'
-  LOOP
-    EXECUTE pg_catalog.format('REVOKE CREATE ON SCHEMA %I FROM PUBLIC', s.nspname);
-    EXECUTE pg_catalog.format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA %I FROM PUBLIC', s.nspname);
-    EXECUTE pg_catalog.format('REVOKE USAGE, UPDATE ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC', s.nspname);
-    EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, '${roUser}');
-    EXECUTE pg_catalog.format('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I', s.nspname, '${roUser}');
-    EXECUTE pg_catalog.format('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I', s.nspname, '${roUser}');
-  END LOOP;
-
-  -- Revoke EXECUTE from PUBLIC on pg_catalog large-object write/IO functions,
-  -- pg_catalog.set_config (blocks statement_timeout/GUC bypass), all SECURITY DEFINER
-  -- routines, and all functions/procedures/window functions/aggregates in user schemas.
-  -- Also revoke any surviving third-party WITH GRANT OPTION grants to PUBLIC by acting
-  -- as each distinct grantor recorded in pg_proc.proacl.
-  FOR p IN
-    SELECT
-      pr.oid AS proc_oid,
-      n.oid AS nsp_oid,
-      n.nspname,
-      pr.oid::pg_catalog.regprocedure::text AS sig
-    FROM pg_catalog.pg_proc pr
-    JOIN pg_catalog.pg_namespace n ON n.oid = pr.pronamespace
-    WHERE pr.prokind IN ('f', 'p', 'w', 'a')
-      AND (
-        (
-          n.nspname = 'pg_catalog'
-          AND pr.proname IN (
-            'lo_create',
-            'lo_creat',
-            'lo_from_bytea',
-            'lo_open',
-            'lo_put',
-            'lo_truncate',
-            'lo_truncate64',
-            'lo_unlink',
-            'lowrite',
-            'lo_import',
-            'lo_export',
-            'set_config'
-          )
-        )
-        OR pr.prosecdef = true
-        OR (
-          n.nspname NOT IN ('pg_catalog', 'information_schema')
-          AND n.nspname NOT LIKE 'pg_toast%'
-          AND n.nspname NOT LIKE 'pg_temp_%'
-        )
-      )
-  LOOP
-    EXECUTE 'REVOKE EXECUTE ON ROUTINE ' || p.sig || ' FROM PUBLIC';
-
-    FOR g IN
-      SELECT DISTINCT r.oid AS role_oid, r.rolname
-      FROM pg_catalog.pg_proc pr2
-      CROSS JOIN LATERAL pg_catalog.aclexplode(pr2.proacl) a
-      JOIN pg_catalog.pg_roles r ON r.oid = a.grantor
-      WHERE pr2.oid = p.proc_oid
-        AND a.grantee = 0
-        AND a.privilege_type = 'EXECUTE'
-    LOOP
-      had_usage := pg_catalog.has_schema_privilege(g.role_oid, p.nsp_oid, 'USAGE');
-      IF NOT had_usage THEN
-        EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', p.nspname, g.rolname);
-      END IF;
-      BEGIN
-        EXECUTE pg_catalog.format('SET LOCAL ROLE %I', g.rolname);
-        EXECUTE 'REVOKE EXECUTE ON ROUTINE ' || p.sig || ' FROM PUBLIC';
-        EXECUTE 'RESET ROLE';
-      EXCEPTION WHEN OTHERS THEN
-        EXECUTE 'RESET ROLE';
-        IF NOT had_usage THEN
-          EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', p.nspname, g.rolname);
-        END IF;
-        RAISE;
-      END;
-      IF NOT had_usage THEN
-        EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', p.nspname, g.rolname);
-      END IF;
-    END LOOP;
-  END LOOP;
-END
-$bc_ro$;
-`;
+  const setupSql = buildReadOnlyRoleSetupSql(roUser, roPassword);
 
   const res = await runSuperuserSetupPsql(setupSql);
 
