@@ -205,7 +205,11 @@ const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
   /^invalid\s{1,4}(?:cidr|inet|macaddr8?|uuid|bytea|json|xml|money|bit|numeric|integer|boolean)\s{1,4}(?:value|syntax|literal|input):\s{0,8}"/i,
   /^invalid\s{1,4}(?:hexadecimal|octal|binary)\s{1,4}digit:\s{0,8}"/i,
   /^invalid\s{1,4}type\s{1,4}name:?\s{1,4}"/i,
-  /^invalid\s{1,4}encoding\s{1,4}name:?\s{0,8}"/i,
+  /^invalid\s{1,4}(?:(?:source|destination)\s{1,4})?encoding\s{1,4}name:?\s{0,8}"/i,
+  /^unrecognized\s{1,4}encoding:\s{0,8}"/i,
+  /^unrecognized\s{1,4}key\s{1,4}word:\s{0,8}"/i,
+  /^could\s{1,4}not\s{1,4}find\s{1,4}jsonpath\s{1,4}variable\s{1,4}"/i,
+  /^unrecognized\s{1,4}headline\s{1,4}parameter:\s{0,8}"/i,
   /^invalid\s{1,4}size:\s{0,8}"/i,
   /^invalid\s{1,4}value\s{1,4}for\s{1,4}parameter\s{1,4}"(?:[^"\n]|""){1,128}":\s{0,8}"/i,
   /^Expected\s{1,4}[^\n]{1,128}?,\s{0,4}but found\s{1,4}"/i,
@@ -291,6 +295,12 @@ const PG_INLINE_QUOTED_PATTERNS: readonly InlineQuotedPattern[] = [
       `^" not (?:recognized|supported) for type ${PG_INLINE_TYPE_EXPR_RE}\\.?$`,
       'i',
     ),
+  },
+  {
+    prefixRe:
+      /^(?:(?:timestamp|time)(?:\s{1,4}with(?:out)?\s{1,4}time\s{1,4}zone)?|interval|date)\s{1,4}units\s{1,4}"/i,
+    suffixNeedles: ['" not recognized', '" not supported'],
+    validSuffixRe: /^" not (?:recognized|supported)\.?$/i,
   },
   {
     prefixRe: /^numeric\s{1,4}time\s{1,4}zone\s{1,4}"/i,
@@ -381,38 +391,32 @@ type ClosedBlockHint =
 interface SqlLiteralState {
   inSingleQuote: boolean;
   inEscapeString: boolean;
+  pendingEscapeQuoteContinue: boolean;
   inDoubleQuote: boolean;
   dollarTag: string | null;
   blockCommentDepth: number;
-  parenDepth: number;
 }
 
 interface DualSqlLiteralState {
   std: SqlLiteralState;
   legacy: SqlLiteralState;
-  ambiguousBackslashQuote: boolean;
 }
 
 function createSqlLiteralState(): SqlLiteralState {
   return {
     inSingleQuote: false,
     inEscapeString: false,
+    pendingEscapeQuoteContinue: false,
     inDoubleQuote: false,
     dollarTag: null,
     blockCommentDepth: 0,
-    parenDepth: 0,
   };
-}
-
-function cloneSqlLiteralState(state: SqlLiteralState): SqlLiteralState {
-  return { ...state };
 }
 
 function createDualSqlLiteralState(): DualSqlLiteralState {
   return {
     std: createSqlLiteralState(),
     legacy: createSqlLiteralState(),
-    ambiguousBackslashQuote: false,
   };
 }
 
@@ -425,7 +429,7 @@ function isInsideSqlLiteralOrComment(state: SqlLiteralState): boolean {
   );
 }
 
-function isDolqStart(code: number): boolean {
+function isPgIdentStart(code: number): boolean {
   return (
     (code >= 0x41 && code <= 0x5a) ||
     (code >= 0x61 && code <= 0x7a) ||
@@ -434,8 +438,28 @@ function isDolqStart(code: number): boolean {
   );
 }
 
+function isPgIdentCont(code: number): boolean {
+  return isPgIdentStart(code) || (code >= 0x30 && code <= 0x39) || code === 0x24;
+}
+
+function isDolqStart(code: number): boolean {
+  return isPgIdentStart(code);
+}
+
 function isDolqCont(code: number): boolean {
   return isDolqStart(code) || (code >= 0x30 && code <= 0x39);
+}
+
+function isAsciiDigit(code: number): boolean {
+  return code >= 0x30 && code <= 0x39;
+}
+
+function isAsciiHexDigit(code: number): boolean {
+  return (
+    isAsciiDigit(code) ||
+    (code >= 0x41 && code <= 0x46) ||
+    (code >= 0x61 && code <= 0x66)
+  );
 }
 
 function matchDollarQuoteTag(
@@ -471,19 +495,17 @@ function matchDollarQuoteTag(
  *
  * When `legacyEscapeStrings` is true (modeling `standard_conforming_strings = off`), backslashes
  * inside plain `'...'` literals escape the following character (e.g. `\'`).
- * Returns true in standard mode when a plain `'...'` literal closed on an odd-backslash `\'`
- * and the line did NOT finish with a complete top-level statement terminator `;` at `parenDepth === 0`
- * (signaling an ambiguous legacy multiline or truncated continuation).
  */
 function advanceSqlLiteralState(
   line: string,
   state: SqlLiteralState,
   legacyEscapeStrings = false,
-): boolean {
+): void {
   const len = line.length;
   let i = 0;
-  let sawOddBackslashQuoteClose = false;
-  let endedWithTopLevelSemicolon = false;
+  let xeContinue: 'none' | 'need-newline' | 'ready' = state.pendingEscapeQuoteContinue
+    ? 'ready'
+    : 'none';
 
   while (i < len) {
     if (state.blockCommentDepth > 0) {
@@ -539,15 +561,7 @@ function advanceSqlLiteralState(
         const wasEscapeString = state.inEscapeString;
         state.inSingleQuote = false;
         state.inEscapeString = false;
-        if (!legacyEscapeStrings && !wasEscapeString) {
-          let bs = 0;
-          for (let k = i - 1; k >= 0 && line[k] === '\\'; k--) {
-            bs++;
-          }
-          if (bs % 2 === 1) {
-            sawOddBackslashQuoteClose = true;
-          }
-        }
+        xeContinue = wasEscapeString ? 'need-newline' : 'none';
         i++;
         continue;
       }
@@ -556,57 +570,47 @@ function advanceSqlLiteralState(
     }
 
     // Outside quotes and comments
-    const ch = line[i];
+    const ch = line[i]!;
+    const code = line.charCodeAt(i);
+    if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v') {
+      i++;
+      continue;
+    }
+    if (ch === '\r' || ch === '\n') {
+      if (xeContinue === 'need-newline') {
+        xeContinue = 'ready';
+      }
+      i++;
+      continue;
+    }
     if (ch === '-' && line[i + 1] === '-') {
-      // Single-line SQL comment runs to end of line
-      return sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon);
+      // Single-line SQL comment runs to end of line and is part of PG horiz_whitespace
+      state.pendingEscapeQuoteContinue =
+        !isInsideSqlLiteralOrComment(state) && xeContinue !== 'none';
+      return;
     }
     if (ch === '/' && line[i + 1] === '*') {
+      xeContinue = 'none';
       state.blockCommentDepth = 1;
-      i += 2;
-      continue;
-    }
-    if (ch === '(') {
-      state.parenDepth++;
-      endedWithTopLevelSemicolon = false;
-      i++;
-      continue;
-    }
-    if (ch === ')') {
-      if (state.parenDepth > 0) {
-        state.parenDepth--;
-      }
-      endedWithTopLevelSemicolon = false;
-      i++;
-      continue;
-    }
-    if (
-      (ch === 'E' || ch === 'e') &&
-      line[i + 1] === "'" &&
-      (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1] ?? ''))
-    ) {
-      state.inSingleQuote = true;
-      state.inEscapeString = true;
-      endedWithTopLevelSemicolon = false;
       i += 2;
       continue;
     }
     if (ch === "'") {
       state.inSingleQuote = true;
-      state.inEscapeString = false;
-      endedWithTopLevelSemicolon = false;
+      state.inEscapeString = xeContinue === 'ready';
+      xeContinue = 'none';
       i++;
       continue;
     }
     if (ch === '"') {
+      xeContinue = 'none';
       state.inDoubleQuote = true;
-      endedWithTopLevelSemicolon = false;
       i++;
       continue;
     }
     if (ch === '$') {
+      xeContinue = 'none';
       const tagMatch = matchDollarQuoteTag(line, i);
-      endedWithTopLevelSemicolon = false;
       if (tagMatch.tag !== null) {
         state.dollarTag = tagMatch.tag;
         i = tagMatch.end;
@@ -615,79 +619,138 @@ function advanceSqlLiteralState(
       }
       continue;
     }
-    if (ch === ';') {
-      endedWithTopLevelSemicolon = state.parenDepth === 0;
-    } else if (ch !== ' ' && ch !== '\t' && ch !== '\r') {
-      endedWithTopLevelSemicolon = false;
+    // Numeric literals (including trailing identifier characters like `1e`, `1.e`, `0x1e`
+    // that PG lexes as numeric/numericfail rather than an `<xe>` prefix, while leaving `$`
+    // unconsumed so `1$$...$$` still enters dollar-quoted string state).
+    if (
+      isAsciiDigit(code) ||
+      (ch === '.' && i + 1 < len && isAsciiDigit(line.charCodeAt(i + 1)))
+    ) {
+      xeContinue = 'none';
+      if (ch === '0' && i + 2 < len) {
+        const next = line[i + 1];
+        const afterNext = line.charCodeAt(i + 2);
+        if ((next === 'x' || next === 'X') && isAsciiHexDigit(afterNext)) {
+          i += 2;
+          while (i < len && (isAsciiHexDigit(line.charCodeAt(i)) || line[i] === '_')) {
+            i++;
+          }
+          if (i < len && isPgIdentStart(line.charCodeAt(i))) {
+            i++;
+            while (i < len && isPgIdentCont(line.charCodeAt(i))) {
+              i++;
+            }
+          }
+          continue;
+        }
+        if ((next === 'o' || next === 'O') && afterNext >= 0x30 && afterNext <= 0x37) {
+          i += 2;
+          while (
+            i < len &&
+            ((line.charCodeAt(i) >= 0x30 && line.charCodeAt(i) <= 0x37) || line[i] === '_')
+          ) {
+            i++;
+          }
+          if (i < len && isPgIdentStart(line.charCodeAt(i))) {
+            i++;
+            while (i < len && isPgIdentCont(line.charCodeAt(i))) {
+              i++;
+            }
+          }
+          continue;
+        }
+        if ((next === 'b' || next === 'B') && (afterNext === 0x30 || afterNext === 0x31)) {
+          i += 2;
+          while (i < len && (line[i] === '0' || line[i] === '1' || line[i] === '_')) {
+            i++;
+          }
+          if (i < len && isPgIdentStart(line.charCodeAt(i))) {
+            i++;
+            while (i < len && isPgIdentCont(line.charCodeAt(i))) {
+              i++;
+            }
+          }
+          continue;
+        }
+      }
+
+      if (ch === '.') {
+        i++;
+        while (i < len && (isAsciiDigit(line.charCodeAt(i)) || line[i] === '_')) {
+          i++;
+        }
+      } else {
+        while (i < len && (isAsciiDigit(line.charCodeAt(i)) || line[i] === '_')) {
+          i++;
+        }
+        if (i < len && line[i] === '.' && line[i + 1] !== '.') {
+          i++;
+          while (i < len && (isAsciiDigit(line.charCodeAt(i)) || line[i] === '_')) {
+            i++;
+          }
+        }
+      }
+
+      if (i < len && (line[i] === 'e' || line[i] === 'E')) {
+        let expPos = i + 1;
+        if (expPos < len && (line[expPos] === '+' || line[expPos] === '-')) {
+          expPos++;
+        }
+        if (expPos < len && isAsciiDigit(line.charCodeAt(expPos))) {
+          i = expPos;
+          while (i < len && (isAsciiDigit(line.charCodeAt(i)) || line[i] === '_')) {
+            i++;
+          }
+        }
+      }
+
+      if (i < len && isPgIdentStart(line.charCodeAt(i))) {
+        i++;
+        while (i < len && isPgIdentCont(line.charCodeAt(i))) {
+          i++;
+        }
+      }
+      continue;
     }
+    // Consume whole unquoted PG identifiers atomically (including `$` and non-ASCII >= 0x80)
+    // so `a$$`/`a$x$` never enter dollar-quote state and `äe'...'`/`col_e'...'` never enter `<xe>`.
+    if (isPgIdentStart(code)) {
+      xeContinue = 'none';
+      const start = i;
+      i++;
+      while (i < len && isPgIdentCont(line.charCodeAt(i))) {
+        i++;
+      }
+      if (i - start === 1 && (ch === 'E' || ch === 'e') && i < len && line[i] === "'") {
+        state.inSingleQuote = true;
+        state.inEscapeString = true;
+        i++;
+      }
+      continue;
+    }
+    xeContinue = 'none';
     i++;
   }
 
-  return sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon);
+  state.pendingEscapeQuoteContinue =
+    !isInsideSqlLiteralOrComment(state) && xeContinue !== 'none';
 }
 
-function countUnescapedSingleQuotes(line: string): number {
-  let count = 0;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === '\\') {
-      i++;
-      continue;
-    }
-    if (ch === "'") {
-      if (line[i + 1] === "'") {
-        i++;
-        continue;
-      }
-      count++;
-    }
-  }
-  return count;
-}
-
-function isDualSqlStateLocked(
-  dual: DualSqlLiteralState,
-  hasLaterSingleQuote: boolean,
-): boolean {
-  if (isInsideSqlLiteralOrComment(dual.std)) {
-    return true;
-  }
-  if (isInsideSqlLiteralOrComment(dual.legacy)) {
-    return hasLaterSingleQuote || dual.std.parenDepth > 0 || dual.ambiguousBackslashQuote;
-  }
-  return false;
-}
-
-function advanceDualSqlState(line: string, dual: DualSqlLiteralState, locked: boolean): void {
-  const stdInside = isInsideSqlLiteralOrComment(dual.std);
-  const legacyInside = isInsideSqlLiteralOrComment(dual.legacy);
-
-  // If we are locked solely due to legacy `standard_conforming_strings = off` `\'` escaping,
-  // advance only the legacy state until the legacy string closes, then resync standard state
-  // so the closing `'` does not falsely open a new quote in standard mode.
-  if (locked && !stdInside && legacyInside) {
-    advanceSqlLiteralState(line, dual.legacy, true);
-    if (!isInsideSqlLiteralOrComment(dual.legacy)) {
-      dual.std = cloneSqlLiteralState(dual.legacy);
-      dual.ambiguousBackslashQuote = false;
-    }
-    return;
-  }
-
-  // If we are unlocked (standard mode closed cleanly on a literal trailing backslash like
-  // `'C:\path\');` with no later closing quote), resync legacy state to standard before advancing.
-  if (!locked && !stdInside && legacyInside) {
-    dual.legacy = cloneSqlLiteralState(dual.std);
-    dual.ambiguousBackslashQuote = false;
-  }
-
-  const closedAmbiguousBsQuote = advanceSqlLiteralState(line, dual.std, false);
+function advanceDualSqlState(line: string, dual: DualSqlLiteralState): void {
+  // Always advance BOTH standard (`standard_conforming_strings = on`) and legacy
+  // (`standard_conforming_strings = off`) state machines strictly independently.
+  // Never overwrite or reset one mode based on the other; single-sided ambiguity
+  // remains fail-closed until a strong trusted tool boundary is reached.
+  advanceSqlLiteralState(line, dual.std, false);
   advanceSqlLiteralState(line, dual.legacy, true);
-  if (!isInsideSqlLiteralOrComment(dual.legacy)) {
-    dual.ambiguousBackslashQuote = false;
-  } else if (closedAmbiguousBsQuote) {
-    dual.ambiguousBackslashQuote = true;
-  }
+}
+
+function isStrongTrustedToolBoundary(head: string): boolean {
+  return (
+    PG_SAFE_FAIL_CLOSED_PG_RESTORE_RE.test(head) ||
+    PG_STRICT_PG_RESTORE_QUERY_ERROR_RE.test(head) ||
+    PG_STRICT_PSQL_ERROR_RE.test(head)
+  );
 }
 
 /**
@@ -720,12 +783,16 @@ function countChar(text: string, target: string): number {
   return count;
 }
 
-function matchesInlinePatternClosingLine(line: string, pattern: InlineQuotedPattern): boolean {
+function matchesInlinePatternClosingLine(
+  line: string,
+  pattern: InlineQuotedPattern,
+  lowerLine?: string,
+): boolean {
   const quoteChar = pattern.quoteChar ?? '"';
   if (!line.includes(quoteChar)) {
     return false;
   }
-  const lower = line.toLowerCase();
+  const lower = lowerLine ?? line.toLowerCase();
   let suffixStartIdx = -1;
   for (const needle of pattern.suffixNeedles) {
     const idx = lower.lastIndexOf(needle);
@@ -1631,8 +1698,7 @@ export function sanitizeStderr(
 
   // Single O(N) backward pass to precompute the LAST closing-line index for all 5
   // close-delimited multiline block kinds (failing-row, detail-key, copy-quote,
-  // trailing-quote, inline-pattern), plus whether a later unescaped `'` exists for legacy
-  // `standard_conforming_strings = off` SQL literal tracking.
+  // trailing-quote, inline-pattern).
   // Crucially, opener lines NEVER skip recording outer closer indices for OTHER block types
   // or for mismatched/unclosed suffixes: a closer slot is skipped ONLY for `opener.kind`
   // itself when line `i` is a valid complete closing line for its own `opener.kind`.
@@ -1642,14 +1708,12 @@ export function sanitizeStderr(
   const lastCopyQuoteClose = new Int32Array(lines.length).fill(-1);
   const lastTrailingQuoteClose = new Int32Array(lines.length).fill(-1);
   const lastInlineClose = new Int32Array(lines.length * patternCount).fill(-1);
-  const hasClosingSingleQuoteFrom = new Uint8Array(lines.length);
 
   let seenFailingRowClose = -1;
   let seenDetailKeyClose = -1;
   let seenCopyQuoteClose = -1;
   let seenTrailingQuoteClose = -1;
   const seenInlineClose = new Int32Array(patternCount).fill(-1);
-  let seenClosingSingleQuote = false;
 
   const recordOuterClosers = (
     lineIdx: number,
@@ -1695,23 +1759,34 @@ export function sanitizeStderr(
       }
     }
 
-    for (let p = 0; p < patternCount; p++) {
-      if (seenInlineClose[p] !== -1) {
-        continue;
-      }
-      const pat = PG_INLINE_QUOTED_PATTERNS[p];
-      if (!pat) {
-        continue;
-      }
-      if (
-        ownInlinePattern &&
-        opener !== null &&
-        (p === opener.inlineIdx || pat.validSuffixRe === ownInlinePattern.validSuffixRe)
-      ) {
-        continue;
-      }
-      if (matchesInlinePatternClosingLine(line, pat)) {
-        seenInlineClose[p] = lineIdx;
+    const hasAnyInlineQuote = doubleQuoteCount > 0 || line.includes("'");
+    if (hasAnyInlineQuote) {
+      let lowerLine: string | undefined;
+      for (let p = 0; p < patternCount; p++) {
+        if (seenInlineClose[p] !== -1) {
+          continue;
+        }
+        const pat = PG_INLINE_QUOTED_PATTERNS[p];
+        if (!pat) {
+          continue;
+        }
+        if (
+          ownInlinePattern &&
+          opener !== null &&
+          (p === opener.inlineIdx || pat.validSuffixRe === ownInlinePattern.validSuffixRe)
+        ) {
+          continue;
+        }
+        const quoteChar = pat.quoteChar ?? '"';
+        if (quoteChar === '"' ? doubleQuoteCount === 0 : !line.includes(quoteChar)) {
+          continue;
+        }
+        if (lowerLine === undefined) {
+          lowerLine = line.toLowerCase();
+        }
+        if (matchesInlinePatternClosingLine(line, pat, lowerLine)) {
+          seenInlineClose[p] = lineIdx;
+        }
       }
     }
   };
@@ -1730,12 +1805,6 @@ export function sanitizeStderr(
     const head = line.slice(0, MAX_HEADER_SCAN_CHARS);
 
     if (matchStrictPsqlPrefixEnd(line) !== -1 || PG_STRICT_PG_RESTORE_RE.test(head)) {
-      const lineHasSingleQuote = countUnescapedSingleQuotes(line) > 0;
-      hasClosingSingleQuoteFrom[i] = seenClosingSingleQuote || lineHasSingleQuote ? 1 : 0;
-      if (lineHasSingleQuote) {
-        seenClosingSingleQuote = true;
-      }
-
       const trimmedEnd = line.trimEnd();
       const parsedToolLine = parsePgDiagnosticLine(line, 'none');
       const opener: OpenerClassification =
@@ -1753,15 +1822,9 @@ export function sanitizeStderr(
     }
 
     if (PG_STMT_TAG_RE.test(head)) {
-      // Do NOT clear outer `seen*Close` indices or `seenClosingSingleQuote`: an embedded
-      // `LINE 1:` / `STATEMENT:` / `QUERY:` / `Command was:` line inside a multiline value
-      // must never erase a later closing delimiter or closing single quote.
-      const singleQuoteCount = countUnescapedSingleQuotes(line);
-      const lineHasSingleQuote = singleQuoteCount % 2 === 1;
-      hasClosingSingleQuoteFrom[i] = seenClosingSingleQuote || lineHasSingleQuote ? 1 : 0;
-      if (lineHasSingleQuote) {
-        seenClosingSingleQuote = true;
-      }
+      // Do NOT clear outer `seen*Close` indices: an embedded `LINE 1:` / `STATEMENT:` /
+      // `QUERY:` / `Command was:` line inside a multiline value must never erase a later
+      // closing delimiter.
       const trimmedEnd = line.trimEnd();
       if (seenFailingRowClose === -1 && trimmedEnd.endsWith(').')) {
         seenFailingRowClose = i;
@@ -1769,8 +1832,9 @@ export function sanitizeStderr(
       if (seenDetailKeyClose === -1 && isDetailKeyClosingLine(line)) {
         seenDetailKeyClose = i;
       }
+      const stmtDoubleQuoteCount = countChar(trimmedEnd, '"');
       if (
-        countChar(trimmedEnd, '"') % 2 === 1 &&
+        stmtDoubleQuoteCount % 2 === 1 &&
         (trimmedEnd.endsWith('"') || trimmedEnd.endsWith('".'))
       ) {
         if (seenCopyQuoteClose === -1 && trimmedEnd.endsWith('"')) {
@@ -1780,22 +1844,29 @@ export function sanitizeStderr(
           seenTrailingQuoteClose = i;
         }
       }
-      for (let p = 0; p < patternCount; p++) {
-        if (seenInlineClose[p] !== -1) {
-          continue;
-        }
-        const pat = PG_INLINE_QUOTED_PATTERNS[p];
-        if (pat && matchesInlinePatternClosingLine(line, pat)) {
-          seenInlineClose[p] = i;
+      if (stmtDoubleQuoteCount > 0 || line.includes("'")) {
+        let lowerLine: string | undefined;
+        for (let p = 0; p < patternCount; p++) {
+          if (seenInlineClose[p] !== -1) {
+            continue;
+          }
+          const pat = PG_INLINE_QUOTED_PATTERNS[p];
+          if (!pat) {
+            continue;
+          }
+          const quoteChar = pat.quoteChar ?? '"';
+          if (quoteChar === '"' ? stmtDoubleQuoteCount === 0 : !line.includes(quoteChar)) {
+            continue;
+          }
+          if (lowerLine === undefined) {
+            lowerLine = line.toLowerCase();
+          }
+          if (matchesInlinePatternClosingLine(line, pat, lowerLine)) {
+            seenInlineClose[p] = i;
+          }
         }
       }
       continue;
-    }
-
-    const lineHasSingleQuote = countUnescapedSingleQuotes(line) > 0;
-    hasClosingSingleQuoteFrom[i] = seenClosingSingleQuote || lineHasSingleQuote ? 1 : 0;
-    if (lineHasSingleQuote) {
-      seenClosingSingleQuote = true;
     }
 
     const trimmedEnd = line.trimEnd();
@@ -1891,57 +1962,56 @@ export function sanitizeStderr(
 
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const originalLine = lines[lineIdx] ?? '';
-    const hasLaterQuote = hasClosingSingleQuoteFrom[lineIdx] === 1;
 
     // Once inside a pg_restore `Command was:` multiline SQL block, never exit while inside an
-    // unclosed SQL string literal (standard OR legacy `standard_conforming_strings = off`),
-    // quoted identifier, dollar-quote, or block comment; once closed, ONLY a structured
-    // `pg_restore:` diagnostic line may exit. When entered from a fail-closed or strict-detail
-    // block, restore that block kind on exit and require a strict safe tool boundary so
-    // embedded `Command was:` + `pg_restore: warning: <PII>` can never break out.
+    // unclosed SQL string literal, quoted identifier, dollar-quote, or block comment in BOTH
+    // standard and legacy modes. When only one mode is open (single-sided ambiguity), stay
+    // fail-closed and exit ONLY on a strong trusted tool boundary into `fail-closed-context`
+    // so forged headers inside a multiline value can never leak arbitrary error text or
+    // subsequent `WARNING:`/`HINT:` lines.
     if (inCommandBlock) {
-      const cmdLocked = isDualSqlStateLocked(commandSqlState, hasLaterQuote);
-      if (cmdLocked) {
-        advanceDualSqlState(originalLine, commandSqlState, true);
+      const stdInside = isInsideSqlLiteralOrComment(commandSqlState.std);
+      const legacyInside = isInsideSqlLiteralOrComment(commandSqlState.legacy);
+      if (stdInside && legacyInside) {
+        advanceDualSqlState(originalLine, commandSqlState);
         continue;
       }
       const head = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
-      const legacyStillOpen = isInsideSqlLiteralOrComment(commandSqlState.legacy);
+      const singleSidedAmbiguous = stdInside !== legacyInside;
       const canExitCommand =
-        legacyStillOpen || commandReturnBlockKind !== 'none'
-          ? PG_SAFE_FAIL_CLOSED_PG_RESTORE_RE.test(head) ||
-            PG_STRICT_PG_RESTORE_QUERY_ERROR_RE.test(head) ||
-            (commandReturnBlockKind !== 'none' && PG_STRICT_PSQL_ERROR_RE.test(head))
+        singleSidedAmbiguous || commandReturnBlockKind !== 'none'
+          ? isStrongTrustedToolBoundary(head)
           : PG_STRICT_PG_RESTORE_RE.test(head);
       if (!canExitCommand) {
-        advanceDualSqlState(originalLine, commandSqlState, legacyStillOpen);
+        advanceDualSqlState(originalLine, commandSqlState);
         continue;
       }
       inCommandBlock = false;
-      redactedBlockKind = commandReturnBlockKind;
+      redactedBlockKind = singleSidedAmbiguous ? 'fail-closed-context' : commandReturnBlockKind;
       commandReturnBlockKind = 'none';
       awaitingClose = null;
       commandSqlState = createDualSqlLiteralState();
     }
 
     // While inside an unclosed SQL literal/identifier/comment in STATEMENT:/LINE N:/QUERY:,
-    // no column-0 severity header (such as `WARNING:  ...`) may exit the redacted block.
+    // never exit when both modes are open; when only one mode is open (single-sided ambiguity),
+    // stay fail-closed and exit ONLY on a strong trusted tool boundary into `fail-closed-context`.
     if (stmtSqlState !== null) {
-      const stmtLocked = isDualSqlStateLocked(stmtSqlState, hasLaterQuote);
-      if (stmtLocked) {
-        advanceDualSqlState(originalLine, stmtSqlState, true);
+      const stdInside = isInsideSqlLiteralOrComment(stmtSqlState.std);
+      const legacyInside = isInsideSqlLiteralOrComment(stmtSqlState.legacy);
+      if (stdInside && legacyInside) {
+        advanceDualSqlState(originalLine, stmtSqlState);
         continue;
       }
-      if (isInsideSqlLiteralOrComment(stmtSqlState.legacy)) {
+      if (stdInside !== legacyInside) {
         const head = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
-        const canExitAmbiguousStmt =
-          PG_SAFE_FAIL_CLOSED_PG_RESTORE_RE.test(head) ||
-          PG_STRICT_PG_RESTORE_QUERY_ERROR_RE.test(head) ||
-          PG_STRICT_PSQL_ERROR_RE.test(head);
-        if (!canExitAmbiguousStmt) {
-          advanceDualSqlState(originalLine, stmtSqlState, true);
+        if (!isStrongTrustedToolBoundary(head)) {
+          advanceDualSqlState(originalLine, stmtSqlState);
           continue;
         }
+        redactedBlockKind = 'fail-closed-context';
+        awaitingClose = null;
+        stmtSqlState = null;
       }
     }
 
@@ -2005,10 +2075,10 @@ export function sanitizeStderr(
             : 'none';
         stmtSqlState = null;
         commandSqlState = createDualSqlLiteralState();
-        advanceDualSqlState(parsed.remainder, commandSqlState, false);
+        advanceDualSqlState(parsed.remainder, commandSqlState);
       } else {
         stmtSqlState = createDualSqlLiteralState();
-        advanceDualSqlState(parsed.remainder, stmtSqlState, false);
+        advanceDualSqlState(parsed.remainder, stmtSqlState);
       }
       continue;
     }
@@ -2117,7 +2187,7 @@ export function sanitizeStderr(
     // Drop continuation lines belonging to a redacted DETAIL / CONTEXT / STATEMENT / LINE / Command / literal block
     if (redactedBlockKind !== 'none') {
       if (stmtSqlState !== null) {
-        advanceDualSqlState(originalLine, stmtSqlState, false);
+        advanceDualSqlState(originalLine, stmtSqlState);
       }
       continue;
     }
@@ -2134,10 +2204,10 @@ export function sanitizeStderr(
           commandReturnBlockKind = isTruncated ? 'fail-closed-detail' : 'none';
           stmtSqlState = null;
           commandSqlState = createDualSqlLiteralState();
-          advanceDualSqlState(inlineSplit.remainder, commandSqlState, false);
+          advanceDualSqlState(inlineSplit.remainder, commandSqlState);
         } else {
           stmtSqlState = createDualSqlLiteralState();
-          advanceDualSqlState(inlineSplit.remainder, stmtSqlState, false);
+          advanceDualSqlState(inlineSplit.remainder, stmtSqlState);
         }
         continue;
       }
@@ -4839,86 +4909,14 @@ export function buildSetupReadOnlyRoleArgs(
  * streams setup SQL (containing the ephemeral role password) over stdin via `psql -f -`
  * so secrets never appear in host process `argv`.
  */
-export async function setupReadOnlyAssertionRole(
-  container: EphemeralContainer,
-  timeoutMs: number,
-): Promise<void> {
-  const setupDeadlineMs = performance.now() + timeoutMs;
-
-  // Step 1: Disable all restored event triggers in a separate superuser invocation
-  // BEFORE roPassword is ever generated or passed to PostgreSQL, preventing any
-  // backup-supplied ddl_command_end/ddl_command_start trigger from stealing credentials
-  // via current_query() or escalating the read-only role to SUPERUSER.
-  const disableEventTriggersSql = `
-DO $bc_evt$
-DECLARE
-  et RECORD;
-BEGIN
-  FOR et IN
-    SELECT evtname
-    FROM pg_catalog.pg_event_trigger
-  LOOP
-    EXECUTE pg_catalog.format('ALTER EVENT TRIGGER %I DISABLE', et.evtname);
-  END LOOP;
-END
-$bc_evt$;
-`;
-
-  const runSuperuserSetupPsql = async (sqlCommand: string): Promise<ExecResult> => {
-    const fullStdin = [
-      'SET default_transaction_read_only = off;',
-      'SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE;',
-      'SET search_path = pg_catalog;',
-      sqlCommand,
-    ].join('\n');
-
-    const tryWithEventTriggersOff = container.supportsEventTriggersGuc !== false;
-    const res = await runProcess(
-      'docker',
-      buildSetupReadOnlyRoleArgs(container.containerId, {
-        disableEventTriggers: tryWithEventTriggersOff,
-      }),
-      {
-        timeoutMs: remainingTimeoutMs(setupDeadlineMs),
-        env: { PGPASSWORD: container.password },
-        stdinText: fullStdin,
-      },
-    );
-    if (
-      tryWithEventTriggersOff &&
-      res.exitCode !== 0 &&
-      UNRECOGNIZED_EVENT_TRIGGERS_GUC_RE.test(res.stderr)
-    ) {
-      container.supportsEventTriggersGuc = false;
-      return runProcess(
-        'docker',
-        buildSetupReadOnlyRoleArgs(container.containerId, { disableEventTriggers: false }),
-        {
-          timeoutMs: remainingTimeoutMs(setupDeadlineMs),
-          env: { PGPASSWORD: container.password },
-          stdinText: fullStdin,
-        },
-      );
-    }
-    if (tryWithEventTriggersOff && res.exitCode === 0) {
-      container.supportsEventTriggersGuc = true;
-    }
-    return res;
-  };
-
-  const disableTriggersRes = await runSuperuserSetupPsql(disableEventTriggersSql);
-
-  if (disableTriggersRes.exitCode !== 0) {
-    const cleaned = sanitizeStderr(disableTriggersRes.stderr, [container.password], {
-      truncated: disableTriggersRes.stderrTruncated,
-    });
-    throw new Error(`Failed to disable restored event triggers prior to role setup: ${cleaned}`);
-  }
-
-  const roUser = `backupcert_ro_${crypto.randomBytes(4).toString('hex')}`;
-  const roPassword = crypto.randomBytes(24).toString('hex');
-
-  const setupSql = `
+/**
+ * Builds the superuser SQL script that provisions a least-privilege, zero-membership
+ * non-superuser read-only assertion role (`NOINHERIT`, no `pg_read_all_data` or other
+ * role grants) with explicit `USAGE`/`SELECT` on all non-system schemas, relations,
+ * and sequences, and revokes routine `EXECUTE` from `PUBLIC`.
+ */
+export function buildReadOnlyRoleSetupSql(roUser: string, roPassword: string): string {
+  return `
 DO $bc_ro$
 DECLARE
   s RECORD;
@@ -4949,12 +4947,9 @@ BEGIN
   EXECUTE pg_catalog.format('REVOKE CREATE, TEMP ON DATABASE %I FROM PUBLIC', pg_catalog.current_database());
   EXECUTE pg_catalog.format('GRANT CONNECT ON DATABASE %I TO %I', pg_catalog.current_database(), '${roUser}');
 
-  -- Grant pg_read_all_data where available (PostgreSQL 14+), and also grant explicit
-  -- USAGE/SELECT on all non-system schemas and tables (required with NOINHERIT and PG < 14).
-  IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'pg_read_all_data') THEN
-    EXECUTE pg_catalog.format('GRANT pg_read_all_data TO %I', '${roUser}');
-  END IF;
-
+  -- Grant explicit USAGE/SELECT on all non-system schemas, relations (ordinary/partitioned
+  -- tables, views, materialized views, foreign tables), and sequences without granting
+  -- pg_read_all_data or any other role membership (blocks SET ROLE privilege escalation).
   FOR s IN
     SELECT nspname
     FROM pg_catalog.pg_namespace
@@ -5044,6 +5039,87 @@ BEGIN
 END
 $bc_ro$;
 `;
+}
+
+export async function setupReadOnlyAssertionRole(
+  container: EphemeralContainer,
+  timeoutMs: number,
+): Promise<void> {
+  const setupDeadlineMs = performance.now() + timeoutMs;
+
+  // Step 1: Disable all restored event triggers in a separate superuser invocation
+  // BEFORE roPassword is ever generated or passed to PostgreSQL, preventing any
+  // backup-supplied ddl_command_end/ddl_command_start trigger from stealing credentials
+  // via current_query() or escalating the read-only role to SUPERUSER.
+  const disableEventTriggersSql = `
+DO $bc_evt$
+DECLARE
+  et RECORD;
+BEGIN
+  FOR et IN
+    SELECT evtname
+    FROM pg_catalog.pg_event_trigger
+  LOOP
+    EXECUTE pg_catalog.format('ALTER EVENT TRIGGER %I DISABLE', et.evtname);
+  END LOOP;
+END
+$bc_evt$;
+`;
+
+  const runSuperuserSetupPsql = async (sqlCommand: string): Promise<ExecResult> => {
+    const fullStdin = [
+      'SET default_transaction_read_only = off;',
+      'SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE;',
+      'SET search_path = pg_catalog;',
+      sqlCommand,
+    ].join('\n');
+
+    const tryWithEventTriggersOff = container.supportsEventTriggersGuc !== false;
+    const res = await runProcess(
+      'docker',
+      buildSetupReadOnlyRoleArgs(container.containerId, {
+        disableEventTriggers: tryWithEventTriggersOff,
+      }),
+      {
+        timeoutMs: remainingTimeoutMs(setupDeadlineMs),
+        env: { PGPASSWORD: container.password },
+        stdinText: fullStdin,
+      },
+    );
+    if (
+      tryWithEventTriggersOff &&
+      res.exitCode !== 0 &&
+      UNRECOGNIZED_EVENT_TRIGGERS_GUC_RE.test(res.stderr)
+    ) {
+      container.supportsEventTriggersGuc = false;
+      return runProcess(
+        'docker',
+        buildSetupReadOnlyRoleArgs(container.containerId, { disableEventTriggers: false }),
+        {
+          timeoutMs: remainingTimeoutMs(setupDeadlineMs),
+          env: { PGPASSWORD: container.password },
+          stdinText: fullStdin,
+        },
+      );
+    }
+    if (tryWithEventTriggersOff && res.exitCode === 0) {
+      container.supportsEventTriggersGuc = true;
+    }
+    return res;
+  };
+
+  const disableTriggersRes = await runSuperuserSetupPsql(disableEventTriggersSql);
+
+  if (disableTriggersRes.exitCode !== 0) {
+    const cleaned = sanitizeStderr(disableTriggersRes.stderr, [container.password], {
+      truncated: disableTriggersRes.stderrTruncated,
+    });
+    throw new Error(`Failed to disable restored event triggers prior to role setup: ${cleaned}`);
+  }
+
+  const roUser = `backupcert_ro_${crypto.randomBytes(4).toString('hex')}`;
+  const roPassword = crypto.randomBytes(24).toString('hex');
+  const setupSql = buildReadOnlyRoleSetupSql(roUser, roPassword);
 
   const res = await runSuperuserSetupPsql(setupSql);
 

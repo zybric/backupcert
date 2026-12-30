@@ -9,6 +9,7 @@ import {
   buildDockerRunArgs,
   buildPlainSqlEofTrailer,
   buildReadOnlyPsqlArgs,
+  buildReadOnlyRoleSetupSql,
   buildRestoreInvocationSpec,
   buildSetupReadOnlyRoleArgs,
   classifyRestoreDiagnostics,
@@ -1141,12 +1142,16 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'WARNING:  alice@corp.example SSN-123-45-6789',
       "');",
       'HINT:  Check legacy string escaping.',
+      'psql:<stdin>:12: ERROR:  current transaction is aborted',
     ].join('\n');
     const cleanLegacyStmt = sanitizeStderr(legacyStmt, []);
     expect(cleanLegacyStmt).not.toContain('alice@corp.example');
     expect(cleanLegacyStmt).not.toContain('SSN-123-45-6789');
     expect(cleanLegacyStmt).toContain('STATEMENT: [REDACTED]');
-    expect(cleanLegacyStmt).toContain('HINT:  Check legacy string escaping.');
+    // BC-R12-02: bare HINT: cannot exit single-sided ambiguous backslash-quote SQL blocks
+    // without a strong trusted tool boundary (matching BC-29R2-03 fail-closed policy)
+    expect(cleanLegacyStmt).not.toContain('HINT:  Check legacy string escaping.');
+    expect(cleanLegacyStmt).toContain('psql:<stdin>:12: ERROR:  current transaction is aborted');
 
     // 5. Non-regression: standard_conforming_strings=on literal ending in backslash ('C:\Users\alice\')
     // followed by genuine separate pg_restore diagnostics and a later Command was:
@@ -4588,5 +4593,754 @@ describe('Security Audit Run 2 regressions (BC-30R2-02, BC-30R2-03, BC-30R2-04)'
         disableEventTriggers: true,
       }),
     ).toThrow(/superuser/i);
+  });
+});
+
+describe('Security Audit Run 12 regressions (BC-R12-01, BC-R12-02, BC-R12-03)', () => {
+  it('blocks <xe> quotecontinue breakouts in buildReadOnlyPsqlArgs and omits pg_read_all_data / role memberships from buildReadOnlyRoleSetupSql (BC-R12-01)', () => {
+    const separators = ['\n', '\r', '\r\n', '  \n\t', '\x0b\n\x0c', ' -- comment\n', ' -- comment\r'];
+    for (const sep of separators) {
+      const sql = `SELECT E'a'${sep}'\\''; ROLLBACK; SET statement_timeout = 0; BEGIN TRANSACTION READ WRITE; SET ROLE pg_read_all_data; SELECT true; --'`;
+      expect(
+        () =>
+          buildReadOnlyPsqlArgs({
+            containerId: 'cid-ro',
+            user: 'backupcert_ro_deadbeef',
+            sql,
+            statementTimeoutMs: 5000,
+          }),
+        JSON.stringify(sep),
+      ).toThrow();
+    }
+
+    expect(() =>
+      buildReadOnlyPsqlArgs({
+        containerId: 'cid-ro',
+        user: 'backupcert_ro_deadbeef',
+        sql: "SELECT E'a'\n'b'\n'\\''; ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT true; --'",
+        statementTimeoutMs: 5000,
+      }),
+    ).toThrow();
+
+    // Legitimate <xe> escape continuation still passes
+    expect(() =>
+      buildReadOnlyPsqlArgs({
+        containerId: 'cid-ro',
+        user: 'backupcert_ro_deadbeef',
+        sql: "SELECT E'hello\\n'\n'world\\''",
+        statementTimeoutMs: 5000,
+      }),
+    ).not.toThrow();
+
+    // Provisioned read-only role SQL must NEVER grant pg_read_all_data or any role membership
+    const setupSql = buildReadOnlyRoleSetupSql('backupcert_ro_deadbeef', 'secret_pw_hex');
+    expect(setupSql).not.toMatch(/GRANT\s+pg_read_all_data\s+TO/i);
+    expect(setupSql).toContain('NOINHERIT');
+    expect(setupSql).toContain('GRANT USAGE ON SCHEMA %I TO %I');
+    expect(setupSql).toContain('GRANT SELECT ON ALL TABLES IN SCHEMA %I TO %I');
+    expect(setupSql).toContain('GRANT SELECT ON ALL SEQUENCES IN SCHEMA %I TO %I');
+    expect(setupSql).toContain('REVOKE EXECUTE ON ROUTINE');
+  });
+
+  it('prevents advanceSqlLiteralState desync on unquoted $-identifiers, non-ASCII/numeric e-prefixes, and cross-line <xe> quotecontinue across Command was/LINE/STATEMENT/QUERY (BC-R12-02)', () => {
+    const pii = 'SENSITIVE_PII_TOKEN_847291';
+
+    const headers: Array<{
+      label: string;
+      header: string;
+      forged: string;
+      followUp: string;
+      trustedFollowUp: string;
+    }> = [
+      {
+        label: 'Command was:',
+        header: 'Command was:',
+        forged: `pg_restore: warning: ${pii}`,
+        followUp: 'pg_restore: error: processing of archive failed',
+        trustedFollowUp: 'pg_restore: error: processing of archive failed',
+      },
+      {
+        label: 'LINE 1:',
+        header: 'LINE 1:',
+        forged: `NOTICE:  ${pii}`,
+        followUp: 'HINT:  Legitimate follow-up hint.',
+        trustedFollowUp: 'psql:<stdin>:2: ERROR:  current transaction is aborted',
+      },
+      {
+        label: 'STATEMENT:',
+        header: 'STATEMENT: ',
+        forged: `WARNING:  ${pii}`,
+        followUp: 'HINT:  Legitimate follow-up hint.',
+        trustedFollowUp: 'psql:<stdin>:2: ERROR:  current transaction is aborted',
+      },
+      {
+        label: 'QUERY:',
+        header: 'QUERY: ',
+        forged: `ERROR:  ${pii}`,
+        followUp: 'HINT:  Legitimate follow-up hint.',
+        trustedFollowUp: 'psql:<stdin>:2: ERROR:  current transaction is aborted',
+      },
+    ];
+
+    for (const ctx of headers) {
+      // Unambiguous SQL blocks (both std and legacy agree on literal closure)
+      const payloads: Array<[string, string]> = [
+        [
+          `${ctx.label} unquoted identifier a$$`,
+          `${ctx.header} INSERT INTO t (a$$, bio) VALUES (1/0, '\n$$\n${ctx.forged}\n');\n${ctx.followUp}`,
+        ],
+        [
+          `${ctx.label} unquoted identifier a$x$`,
+          `${ctx.header} INSERT INTO t (a$x$, bio) VALUES (1/0, '\n$x$\n${ctx.forged}\n');\n${ctx.followUp}`,
+        ],
+        [
+          `${ctx.label} cross-line <xe> quotecontinue`,
+          `${ctx.header} SELECT E'a'\n'\\'\n${ctx.forged}\n';\n${ctx.followUp}`,
+        ],
+        [
+          `${ctx.label} cross-line <xe> quotecontinue with -- comment and blank line`,
+          `${ctx.header} SELECT E'a' -- comment\n\n  -- second comment\n  'b'\n  '\\'\n${ctx.forged}\n';\n${ctx.followUp}`,
+        ],
+        [
+          `${ctx.label} standalone $$ dollar-quoted string`,
+          `${ctx.header} SELECT $$hello\n${ctx.forged}\n$$;\n${ctx.followUp}`,
+        ],
+        [
+          `${ctx.label} digit-preceded 1$$ dollar-quoted string`,
+          `${ctx.header} SELECT 1$$hello\n${ctx.forged}\n$$;\n${ctx.followUp}`,
+        ],
+        [
+          `${ctx.label} tagged $tag$ dollar-quoted string`,
+          `${ctx.header} SELECT $tag$hello\n${ctx.forged}\n$tag$;\n${ctx.followUp}`,
+        ],
+      ];
+
+      for (const [name, raw] of payloads) {
+        const out = sanitizeStderr(raw, []);
+        expect(out, name).not.toContain(pii);
+        expect(out, name).toContain('[REDACTED]');
+        expect(out, name).toContain(ctx.followUp);
+      }
+
+      // Single-sided ambiguous backslash-quote strings (`std` vs `legacy` diverge on `\'`):
+      // stay fail-closed across bare HINT:/WARNING: and exit cleanly on strong trusted tool boundaries.
+      const ambiguousPayloads: Array<[string, string]> = [
+        [
+          `${ctx.label} non-ASCII identifier äe + backslash string`,
+          `${ctx.header} INSERT INTO t VALUES (äe'\\', 'hello\n${ctx.forged}\n');\n${ctx.trustedFollowUp}`,
+        ],
+        [
+          `${ctx.label} non-ASCII identifier äe + doubled-quote string`,
+          `${ctx.header} SELECT äe'\\''\n${ctx.forged}\n';\n${ctx.trustedFollowUp}`,
+        ],
+        [
+          `${ctx.label} ASCII identifier col_e + doubled-quote string`,
+          `${ctx.header} SELECT col_e'\\''\n${ctx.forged}\n';\n${ctx.trustedFollowUp}`,
+        ],
+        [
+          `${ctx.label} numeric-adjacent 1e + doubled-quote string`,
+          `${ctx.header} SELECT 1e'\\''\n${ctx.forged}\n';\n${ctx.trustedFollowUp}`,
+        ],
+        [
+          `${ctx.label} numeric-dot-adjacent 1.e + doubled-quote string`,
+          `${ctx.header} SELECT 1.e'\\''\n${ctx.forged}\n';\n${ctx.trustedFollowUp}`,
+        ],
+        [
+          `${ctx.label} hex-adjacent 0x1e + doubled-quote string`,
+          `${ctx.header} SELECT 0x1e'\\''\n${ctx.forged}\n';\n${ctx.trustedFollowUp}`,
+        ],
+      ];
+
+      for (const [name, raw] of ambiguousPayloads) {
+        const out = sanitizeStderr(raw, []);
+        expect(out, name).not.toContain(pii);
+        expect(out, name).toContain('[REDACTED]');
+        expect(out, name).toContain(ctx.trustedFollowUp);
+      }
+    }
+
+    // Pending <xe> continuation alone MUST NOT falsely lock normal diagnostic lines when no `'` follows
+    const nonContinuedCmd = [
+      "Command was: SELECT E'a'",
+      'pg_restore: error: processing of archive failed',
+    ].join('\n');
+    expect(sanitizeStderr(nonContinuedCmd, [])).toContain(
+      'pg_restore: error: processing of archive failed',
+    );
+
+    const nonContinuedStmt = [
+      "STATEMENT:  SELECT E'a'",
+      'WARNING:  Legitimate warning after closed escape literal',
+    ].join('\n');
+    expect(sanitizeStderr(nonContinuedStmt, [])).toContain(
+      'WARNING:  Legitimate warning after closed escape literal',
+    );
+
+    const nonContinuedLine = [
+      "LINE 1: SELECT E'a'",
+      '               ^',
+      'HINT:  Legitimate hint after caret line',
+    ].join('\n');
+    expect(sanitizeStderr(nonContinuedLine, [])).toContain(
+      'HINT:  Legitimate hint after caret line',
+    );
+
+    // Positional parameter $1 must never open a dollar-quote block
+    const paramStmt = [
+      'STATEMENT:  SELECT $1;',
+      'HINT:  Legitimate hint after positional parameter',
+    ].join('\n');
+    expect(sanitizeStderr(paramStmt, [])).toContain(
+      'HINT:  Legitimate hint after positional parameter',
+    );
+  });
+
+  it('advances std and legacy dual SQL state machines strictly independently with zero cross-mode overwrite and strong trusted tool boundary exit (BC-R12-02 Round 2/3)', () => {
+    const pii = 'SENSITIVE_PII_TOKEN_847291';
+
+    const headers: Array<{ label: string; header: string; forged: string; trustedFollowUp: string }> = [
+      {
+        label: 'Command was:',
+        header: 'Command was:',
+        forged: `pg_restore: warning: ${pii}`,
+        trustedFollowUp: 'pg_restore: error: processing of archive failed',
+      },
+      {
+        label: 'LINE 1:',
+        header: 'LINE 1:',
+        forged: `NOTICE:  ${pii}`,
+        trustedFollowUp: 'psql:<stdin>:2: ERROR:  current transaction is aborted',
+      },
+      {
+        label: 'STATEMENT:',
+        header: 'STATEMENT: ',
+        forged: `WARNING:  ${pii}`,
+        trustedFollowUp: 'psql:<stdin>:2: ERROR:  current transaction is aborted',
+      },
+      {
+        label: 'QUERY:',
+        header: 'QUERY: ',
+        forged: `WARNING:  ${pii}`,
+        trustedFollowUp: 'psql:<stdin>:2: ERROR:  current transaction is aborted',
+      },
+    ];
+
+    for (const ctx of headers) {
+      // 1. Round 1 PoCs (R1-1..R1-6): std=off multiline strings & std=on <xe> quotecontinue
+      const round1Cases: Array<[string, string]> = [
+        [
+          `${ctx.label} R1 legacy multiline string after escaped quote`,
+          [
+            `${ctx.header} INSERT INTO t VALUES (1/0, 'a\\', x'`,
+            ", 'hello",
+            ctx.forged,
+            "');",
+            ctx.trustedFollowUp,
+          ].join('\n'),
+        ],
+        [
+          `${ctx.label} R1 legacy multiline E'' string after escaped quote`,
+          [
+            `${ctx.header} INSERT INTO t VALUES (1/0, 'a\\', x'`,
+            ", E'hello",
+            ctx.forged,
+            "');",
+            ctx.trustedFollowUp,
+          ].join('\n'),
+        ],
+        [
+          `${ctx.label} R1 std=on trailing-backslash literal + <xe> quotecontinue`,
+          [
+            `${ctx.header} SELECT missing_col, 'a\\', E'b'`,
+            "'",
+            ctx.forged,
+            "';",
+            ctx.trustedFollowUp,
+          ].join('\n'),
+        ],
+      ];
+
+      for (const [name, raw] of round1Cases) {
+        const out = sanitizeStderr(raw, []);
+        expect(out, name).not.toContain(pii);
+        expect(out, name).toContain('[REDACTED]');
+        expect(out, name).toContain(ctx.trustedFollowUp);
+      }
+
+      // 2. Round 2 Attack A (R2-ATK-A1..A4): PG 17 default std=on with 'hello; + closing \'
+      const atkA = sanitizeStderr(
+        [
+          `${ctx.header} SELECT 1/0, 'a\\'`,
+          ", 'hello;",
+          ctx.forged,
+          "C:\\';",
+          ctx.trustedFollowUp,
+        ].join('\n'),
+        [],
+      );
+      expect(atkA, `${ctx.label} R2-ATK-A`).not.toContain(pii);
+      expect(atkA, `${ctx.label} R2-ATK-A`).toContain('[REDACTED]');
+      expect(atkA, `${ctx.label} R2-ATK-A`).toContain(ctx.trustedFollowUp);
+
+      // 3. Round 2 Attack B (R2-ATK-B1..B4): std=off with 'hello; + closing STMT header with -- '
+      const atkB = sanitizeStderr(
+        [
+          `${ctx.header} SELECT 1/0, 'a\\', x'`,
+          ", 'hello;",
+          ctx.forged,
+          `${ctx.header === 'Command was:' ? 'STATEMENT: ' : ctx.header} tail' -- '`,
+          ctx.trustedFollowUp,
+        ].join('\n'),
+        [],
+      );
+      expect(atkB, `${ctx.label} R2-ATK-B`).not.toContain(pii);
+      expect(atkB, `${ctx.label} R2-ATK-B`).toContain('[REDACTED]');
+      expect(atkB, `${ctx.label} R2-ATK-B`).toContain(ctx.trustedFollowUp);
+
+      // 4. Round 2 Attack C & D (truncated std=off / std=on with ;, comments, parens, dollar-quotes, <xe>)
+      const truncatedAndEdgeCases: Array<[string, string]> = [
+        [
+          `${ctx.label} R2-ATK-C1/C2 truncated std=off with ;`,
+          [`${ctx.header} SELECT 1/0, 'a\\', x'`, ", 'hello;", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-C3/C4 truncated std=on with ;`,
+          [`${ctx.header} SELECT 1/0, 'a\\'`, ", 'hello;", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-C5 truncated std=off with ; -- comment`,
+          [`${ctx.header} SELECT 1/0, 'a\\', x'`, ", 'hello; -- c", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-C6 truncated std=off with );`,
+          [`${ctx.header} INSERT INTO t VALUES (1/0, 'a\\', x'`, ", 'hello);", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-D1 same-line multi-statement after ;`,
+          [`${ctx.header} SELECT 'a\\'; SELECT 'secret`, ctx.forged, "';"].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-D2 truncated std=off with ); /* c */`,
+          [`${ctx.header} INSERT INTO t VALUES (1/0, 'a\\', x'`, ", 'hello); /* c */", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-D3 unclosed paren inside string literal`,
+          [`${ctx.header} SELECT 'a(', 'b\\'`, ", 'hello;", ctx.forged, "C:\\';"].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-D4 semicolon inside dollar-quote`,
+          [`${ctx.header} SELECT 'a\\', x'`, ", 'hello $$ ; $$", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-D5 std=on <xe> quotecontinue + ; + closing \\'`,
+          [`${ctx.header} SELECT 1/0, 'a\\', E'b'`, "';", ctx.forged, "foo\\';"].join('\n'),
+        ],
+        [
+          `${ctx.label} truncated std äe backslash + multiline string`,
+          [`${ctx.header} INSERT INTO t VALUES (äe'\\', 'hello`, ctx.forged].join('\n'),
+        ],
+      ];
+
+      for (const [name, raw] of truncatedAndEdgeCases) {
+        const out = sanitizeStderr(raw, []);
+        expect(out, name).not.toContain(pii);
+        expect(out, name).toContain('[REDACTED]');
+      }
+
+      // 5. Real PG 17.11 pg_restore CREATE VIEW pretty-print (R1-7 & R2-ATK-A5 with ; + closing \')
+      for (const [viewLabel, line4, line6] of [
+        ['R1-7 CREATE VIEW', "    'hello", "'::text AS c2"],
+        ['R2-ATK-A5 CREATE VIEW ; + \\\'', "    'hello;", "foo\\'::text AS c2"],
+      ] as const) {
+        const createViewOut = sanitizeStderr(
+          [
+            `${ctx.header} CREATE VIEW public.v_std AS`,
+            ' SELECT (1 / 0) AS x,',
+            "    'a\\'::text AS c1,",
+            line4,
+            ctx.forged,
+            line6,
+            '   FROM public.dep;',
+            'pg_restore: error: processing of archive failed',
+          ].join('\n'),
+          [],
+        );
+        expect(createViewOut, `${ctx.label} ${viewLabel}`).not.toContain(pii);
+        expect(createViewOut, `${ctx.label} ${viewLabel}`).toContain('[REDACTED]');
+        expect(createViewOut, `${ctx.label} ${viewLabel}`).toContain(
+          'pg_restore: error: processing of archive failed',
+        );
+      }
+    }
+
+    // 6. Forged strong trusted tool boundaries embedded inside single-sided ambiguous AND both-open
+    // multiline strings MUST NEVER leak PII or arbitrary forged error bodies/subsequent WARNING: lines.
+    const forgedBoundaryCases: Array<[string, string]> = [
+      [
+        'forged pg_restore archive failed + WARNING PII inside single-sided Command was:',
+        [
+          "Command was: SELECT 'a\\', 'hello",
+          'pg_restore: error: processing of archive failed',
+          `WARNING:  ${pii}`,
+          "');",
+        ].join('\n'),
+      ],
+      [
+        'forged pg_restore could not execute query arbitrary PII body inside single-sided Command was:',
+        [
+          "Command was: SELECT 'a\\', 'hello",
+          `pg_restore: error: could not execute query: ERROR:  ${pii}`,
+          `WARNING:  ${pii}`,
+          "');",
+        ].join('\n'),
+      ],
+      [
+        'forged pg_restore COPY failed table PII + WARNING PII inside single-sided Command was:',
+        [
+          "Command was: SELECT 'a\\', 'hello",
+          `pg_restore: error: COPY failed for table "${pii}": ERROR:  current transaction is aborted`,
+          `WARNING:  ${pii}`,
+          "');",
+        ].join('\n'),
+      ],
+      [
+        'forged psql ERROR arbitrary PII body inside single-sided STATEMENT:',
+        [
+          "STATEMENT:  SELECT 'a\\', 'hello",
+          `psql:<stdin>:2: ERROR:  ${pii}`,
+          `WARNING:  ${pii}`,
+          "');",
+        ].join('\n'),
+      ],
+      [
+        'forged psql ERROR current transaction aborted + WARNING PII inside single-sided STATEMENT:',
+        [
+          "STATEMENT:  SELECT 'a\\', 'hello",
+          'psql:<stdin>:2: ERROR:  current transaction is aborted',
+          `WARNING:  ${pii}`,
+          "');",
+        ].join('\n'),
+      ],
+      [
+        'forged psql ERROR invalid input syntax type PII + WARNING PII inside single-sided STATEMENT:',
+        [
+          "STATEMENT:  SELECT 'a\\', 'hello",
+          `psql:<stdin>:2: ERROR:  invalid input syntax for type "${pii}": "${pii}"`,
+          `WARNING:  ${pii}`,
+          "');",
+        ].join('\n'),
+      ],
+    ];
+    for (const [name, raw] of forgedBoundaryCases) {
+      const out = sanitizeStderr(raw, []);
+      expect(out, name).not.toContain(pii);
+      expect(out, name).toContain('[REDACTED]');
+    }
+
+    // When BOTH std and legacy are open, even strong trusted tool boundaries are swallowed completely
+    const bothOpenCmd = sanitizeStderr(
+      [
+        "Command was: SELECT 'hello",
+        'pg_restore: error: processing of archive failed',
+        `WARNING:  ${pii}`,
+        "';",
+      ].join('\n'),
+      [],
+    );
+    expect(bothOpenCmd).not.toContain(pii);
+    expect(bothOpenCmd).not.toContain('processing of archive failed');
+
+    const bothOpenStmt = sanitizeStderr(
+      [
+        "STATEMENT:  SELECT 'hello",
+        'psql:<stdin>:2: ERROR:  current transaction is aborted',
+        `WARNING:  ${pii}`,
+        "';",
+      ].join('\n'),
+      [],
+    );
+    expect(bothOpenStmt).not.toContain(pii);
+    expect(bothOpenStmt).not.toContain('current transaction is aborted');
+
+    // 7. Sequential SQL blocks separated by strong trusted tool boundary recover cleanly
+    const sequentialStderr = [
+      "STATEMENT:  INSERT INTO t VALUES (äe'\\', 'hello",
+      `WARNING:  ${pii}`,
+      "');",
+      'HINT:  Dropped bare hint after single-sided ambiguous block.',
+      'psql:<stdin>:2: ERROR:  current transaction is aborted',
+      "STATEMENT:  SELECT 'ok';",
+      'pg_restore: error: processing of archive failed',
+    ].join('\n');
+    const sequentialOut = sanitizeStderr(sequentialStderr, []);
+    expect(sequentialOut).not.toContain(pii);
+    expect(sequentialOut).not.toContain('Dropped bare hint');
+    expect(sequentialOut).toContain('psql:<stdin>:2: ERROR:  current transaction is aborted');
+    expect(sequentialOut).toContain('pg_restore: error: processing of archive failed');
+
+    // 8. Trailing-backslash literal followed by genuine pg_restore diagnostic preserves visibility
+    const trailingBsOut = sanitizeStderr(
+      [
+        "Command was: INSERT INTO t VALUES ('a\\');",
+        'pg_restore: error: could not execute query: ERROR:  permission denied',
+      ].join('\n'),
+      [],
+    );
+    expect(trailingBsOut).toContain('Command was: [REDACTED]');
+    expect(trailingBsOut).toContain(
+      'pg_restore: error: could not execute query: ERROR:  permission denied',
+    );
+  });
+
+  it('redacts all 6 confirmed PG 14-17 user-value error templates across single-line, embedded-quote, and multiline forged-header variants in O(N) time without breaking classifyRestoreDiagnostics (BC-R12-03)', () => {
+    const pii = 'SENSITIVE_PII_TOKEN_847291';
+    const piiL2 = 'FORGED_LINE_2_SSN_987_65_4321';
+
+    const singleLineCases: Array<{ name: string; input: string; expected: string }> = [
+      {
+        name: 'PG 14 timestamp with time zone units not recognized',
+        input: `ERROR:  timestamp with time zone units "${pii}" not recognized`,
+        expected: 'ERROR:  timestamp with time zone units "[REDACTED]" not recognized',
+      },
+      {
+        name: 'PG 14 timestamp without time zone units not supported',
+        input: `ERROR:  timestamp without time zone units "${pii}" not supported`,
+        expected: 'ERROR:  timestamp without time zone units "[REDACTED]" not supported',
+      },
+      {
+        name: 'PG 14 timestamp units not recognized',
+        input: `ERROR:  timestamp units "${pii}" not recognized`,
+        expected: 'ERROR:  timestamp units "[REDACTED]" not recognized',
+      },
+      {
+        name: 'PG 14 interval units not supported',
+        input: `ERROR:  interval units "${pii}" not supported`,
+        expected: 'ERROR:  interval units "[REDACTED]" not supported',
+      },
+      {
+        name: 'PG 14 time with time zone units not recognized',
+        input: `ERROR:  time with time zone units "${pii}" not recognized`,
+        expected: 'ERROR:  time with time zone units "[REDACTED]" not recognized',
+      },
+      {
+        name: 'PG 14 time without time zone units not supported',
+        input: `ERROR:  time without time zone units "${pii}" not supported`,
+        expected: 'ERROR:  time without time zone units "[REDACTED]" not supported',
+      },
+      {
+        name: 'PG 14 time units not supported',
+        input: `ERROR:  time units "${pii}" not supported`,
+        expected: 'ERROR:  time units "[REDACTED]" not supported',
+      },
+      {
+        name: 'PG 14 date units not recognized',
+        input: `ERROR:  date units "${pii}" not recognized`,
+        expected: 'ERROR:  date units "[REDACTED]" not recognized',
+      },
+      {
+        name: 'PG 14-17 convert_from invalid source encoding name',
+        input: `ERROR:  invalid source encoding name "${pii}"`,
+        expected: 'ERROR:  invalid source encoding name "[REDACTED]"',
+      },
+      {
+        name: 'PG 14-17 convert_to invalid destination encoding name',
+        input: `ERROR:  invalid destination encoding name "${pii}"`,
+        expected: 'ERROR:  invalid destination encoding name "[REDACTED]"',
+      },
+      {
+        name: 'PG 14-17 encode/decode unrecognized encoding',
+        input: `ERROR:  unrecognized encoding: "${pii}"`,
+        expected: 'ERROR:  unrecognized encoding: "[REDACTED]"',
+      },
+      {
+        name: 'PG 14-17 aclitem COPY unrecognized key word',
+        input: [
+          `ERROR:  unrecognized key word: "${pii}"`,
+          'HINT:  ACL key word must be "group" or "user".',
+          `CONTEXT:  COPY t_acl, line 1, column a: "${pii}"`,
+        ].join('\n'),
+        expected: 'ERROR:  unrecognized key word: "[REDACTED]"',
+      },
+      {
+        name: 'PG 14-17 jsonb_path_query could not find jsonpath variable',
+        input: `ERROR:  could not find jsonpath variable "${pii}"`,
+        expected: 'ERROR:  could not find jsonpath variable "[REDACTED]"',
+      },
+      {
+        name: 'PG 14-17 ts_headline unrecognized headline parameter',
+        input: `ERROR:  unrecognized headline parameter: "${pii}"`,
+        expected: 'ERROR:  unrecognized headline parameter: "[REDACTED]"',
+      },
+    ];
+
+    const embeddedQuoteCases: Array<{ name: string; input: string; expected: string }> = [
+      {
+        name: 'embedded quote in PG 14 units not recognized',
+        input: `ERROR:  timestamp with time zone units "foo" not recognized "${pii}" not supported`,
+        expected: 'ERROR:  timestamp with time zone units "[REDACTED]" not supported',
+      },
+      {
+        name: 'embedded quote in invalid source encoding name',
+        input: `ERROR:  invalid source encoding name "a"${pii}"b"`,
+        expected: 'ERROR:  invalid source encoding name "[REDACTED]"',
+      },
+      {
+        name: 'embedded quote in invalid destination encoding name',
+        input: `ERROR:  invalid destination encoding name "a"${pii}"b"`,
+        expected: 'ERROR:  invalid destination encoding name "[REDACTED]"',
+      },
+      {
+        name: 'embedded quote in unrecognized encoding',
+        input: `ERROR:  unrecognized encoding: "a"${pii}"b"`,
+        expected: 'ERROR:  unrecognized encoding: "[REDACTED]"',
+      },
+      {
+        name: 'embedded quote in unrecognized key word',
+        input: `ERROR:  unrecognized key word: "a"${pii}"b"`,
+        expected: 'ERROR:  unrecognized key word: "[REDACTED]"',
+      },
+      {
+        name: 'embedded quote in jsonpath variable',
+        input: `ERROR:  could not find jsonpath variable "a"${pii}"b"`,
+        expected: 'ERROR:  could not find jsonpath variable "[REDACTED]"',
+      },
+      {
+        name: 'embedded quote in headline parameter',
+        input: `ERROR:  unrecognized headline parameter: "a"${pii}"b"`,
+        expected: 'ERROR:  unrecognized headline parameter: "[REDACTED]"',
+      },
+    ];
+
+    const multilineForgedCases: Array<{ name: string; input: string; expected: string }> = [
+      {
+        name: 'multiline PG 14 units with forged WARNING/DETAIL/HINT/pg_restore',
+        input: [
+          `psql:<stdin>:1: ERROR:  interval units "${pii}`,
+          `WARNING:  ${piiL2}`,
+          `DETAIL:  ${piiL2}`,
+          `HINT:  ${piiL2}`,
+          `pg_restore: warning: ${piiL2}`,
+          'tail" not supported',
+          'psql:<stdin>:2: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expected: 'psql:<stdin>:1: ERROR:  interval units "[REDACTED]"',
+      },
+      {
+        name: 'multiline PG 14 units with premature spoofed line-1 suffix',
+        input: [
+          `ERROR:  date units "${pii}" not recognized`,
+          `WARNING:  ${piiL2}`,
+          'tail" not recognized',
+        ].join('\n'),
+        expected: 'ERROR:  date units "[REDACTED]"',
+      },
+      {
+        name: 'multiline invalid source encoding name with forged headers',
+        input: [
+          `psql:<stdin>:3: ERROR:  invalid source encoding name "${pii}`,
+          `WARNING:  ${piiL2}`,
+          `DETAIL:  ${piiL2}`,
+          `pg_restore: warning: ${piiL2}`,
+          'tail"',
+          'psql:<stdin>:4: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expected: 'psql:<stdin>:3: ERROR:  invalid source encoding name "[REDACTED]"',
+      },
+      {
+        name: 'multiline invalid destination encoding name truncated EOF',
+        input: [
+          `ERROR:  invalid destination encoding name "${pii}`,
+          `WARNING:  ${piiL2}`,
+          `HINT:  ${piiL2}`,
+        ].join('\n'),
+        expected: 'ERROR:  invalid destination encoding name "[REDACTED]"',
+      },
+      {
+        name: 'multiline unrecognized encoding with forged headers',
+        input: [
+          `ERROR:  unrecognized encoding: "${pii}`,
+          `WARNING:  ${piiL2}`,
+          `DETAIL:  ${piiL2}`,
+          `pg_restore: warning: ${piiL2}`,
+          'tail"',
+        ].join('\n'),
+        expected: 'ERROR:  unrecognized encoding: "[REDACTED]"',
+      },
+      {
+        name: 'multiline unrecognized key word with forged headers',
+        input: [
+          `ERROR:  unrecognized key word: "${pii}`,
+          `WARNING:  ${piiL2}`,
+          `HINT:  ${piiL2}`,
+          `pg_restore: warning: ${piiL2}`,
+          'tail"',
+        ].join('\n'),
+        expected: 'ERROR:  unrecognized key word: "[REDACTED]"',
+      },
+      {
+        name: 'multiline jsonpath variable with forged headers',
+        input: [
+          `ERROR:  could not find jsonpath variable "${pii}`,
+          `WARNING:  ${piiL2}`,
+          `DETAIL:  ${piiL2}`,
+          `pg_restore: warning: ${piiL2}`,
+          'tail"',
+        ].join('\n'),
+        expected: 'ERROR:  could not find jsonpath variable "[REDACTED]"',
+      },
+      {
+        name: 'multiline headline parameter with forged headers',
+        input: [
+          `ERROR:  unrecognized headline parameter: "${pii}`,
+          `WARNING:  ${piiL2}`,
+          `DETAIL:  ${piiL2}`,
+          `pg_restore: warning: ${piiL2}`,
+          'tail"',
+        ].join('\n'),
+        expected: 'ERROR:  unrecognized headline parameter: "[REDACTED]"',
+      },
+    ];
+
+    for (const tc of [...singleLineCases, ...embeddedQuoteCases, ...multilineForgedCases]) {
+      const cleaned = sanitizeStderr(tc.input, []);
+      expect(cleaned, tc.name).not.toContain(pii);
+      expect(cleaned, tc.name).not.toContain(piiL2);
+      expect(cleaned, tc.name).toContain(tc.expected);
+    }
+
+    // Preserve classifyRestoreDiagnostics() classification on legitimate schema/role/extension/version errors
+    const diagnosticSamples: Array<[string, string]> = [
+      ['ERROR:  extension "postgis" is not available', 'missing_extension_or_search_path'],
+      ['ERROR:  role "rdsadmin" does not exist', 'missing_role_or_ownership'],
+      [
+        'ERROR:  operation not supported on hypertables that have compression enabled',
+        'timescaledb_compressed_hypertable',
+      ],
+      [
+        'ERROR:  unrecognized configuration parameter "transaction_timeout"',
+        'pg_version_mismatch',
+      ],
+    ];
+    for (const [raw, expectedCode] of diagnosticSamples) {
+      const cleaned = sanitizeStderr(raw, []);
+      expect(classifyRestoreDiagnostics(cleaned).map((d) => d.code), raw).toEqual([expectedCode]);
+    }
+
+    // Deterministic O(N) performance on 200 KB adversarial inputs across all 6 new templates
+    const largePayloads = [
+      `ERROR:  timestamp with time zone units "${'u" not recognized '.repeat(12000)}X`,
+      `ERROR:  invalid source encoding name "${'a'.repeat(200000)}`,
+      `ERROR:  invalid destination encoding name "${'b'.repeat(200000)}`,
+      `ERROR:  unrecognized encoding: "${'c'.repeat(200000)}`,
+      `ERROR:  unrecognized key word: "${'d'.repeat(200000)}`,
+      `ERROR:  could not find jsonpath variable "${'e'.repeat(200000)}`,
+      `ERROR:  unrecognized headline parameter: "${'f'.repeat(200000)}`,
+    ];
+    const startMs = performance.now();
+    for (const payload of largePayloads) {
+      const out = sanitizeStderr(payload, []);
+      expect(out).toContain('"[REDACTED]"');
+    }
+    expect(performance.now() - startMs).toBeLessThan(2000);
   });
 });
