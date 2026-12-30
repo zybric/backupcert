@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -519,7 +520,8 @@ describe('CLI commands: keygen and verify-sig', () => {
         '    case "$*" in',
         '      *pg_isready*) exit 0 ;;',
         '      *"SELECT 1"*) echo "1"; exit 0 ;;',
-        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.10"; exit 0 ;;',
+        '      *"-X -q"*) awk \'/^\\\\echo bc_ack_/ { print $2 }\'; exit 0 ;;',
         '      *ON_ERROR_STOP=1*) cat >/dev/null; exit 0 ;;',
         '      *) exit 0 ;;',
         '    esac',
@@ -763,7 +765,8 @@ describe('CLI commands: keygen and verify-sig', () => {
         '    case "$*" in',
         '      *pg_isready*) exit 0 ;;',
         '      *"SELECT 1"*) echo "1"; exit 0 ;;',
-        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.10"; exit 0 ;;',
+        '      *"-X -q"*) awk \'/^\\\\echo bc_ack_/ { print $2 }\'; exit 0 ;;',
         '      *ON_ERROR_STOP=1*)',
         '        cat >/dev/null',
         '        printf "%s\\n" \'DETAIL:  Failing row contains (1, ok)).\' \'psql:stdin:1: NOTICE: PII_SSN_999_88_7777_L1\' \'MORE_PII_SSN_999_88_7777_L2\' \').\' >&2',
@@ -931,7 +934,8 @@ describe('CLI commands: keygen and verify-sig', () => {
         '    case "$*" in',
         '      *pg_isready*) exit 0 ;;',
         '      *"SELECT 1"*) echo "1"; exit 0 ;;',
-        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.10"; exit 0 ;;',
+        '      *"-X -q"*) awk \'/^\\\\echo bc_ack_/ { print $2 }\'; exit 0 ;;',
         '      *ON_ERROR_STOP=1*)',
         '        cat >/dev/null',
         '        printf "%s\\n" \'ERROR:  invalid XML content\' \'DETAIL:  line 1: StartTag: invalid element name\' \'<record>\' \'Command was: SELECT 1;\' \'pg_restore: warning: alice@corp.example\' \'raw_customer_ssn=SSN-123-45-6789\' \'</record>\' >&2',
@@ -1029,7 +1033,8 @@ describe('CLI commands: keygen and verify-sig', () => {
           '    case "$*" in',
           '      *pg_isready*) exit 0 ;;',
           '      *"SELECT 1"*) echo "1"; exit 0 ;;',
-          '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+          '      *"version()"*) echo "PostgreSQL 16.10"; exit 0 ;;',
+          '      *"-X -q"*) awk \'/^\\\\echo bc_ack_/ { print $2 }\'; exit 0 ;;',
           '      *ON_ERROR_STOP=1*)',
           '        cat >/dev/null',
           '        printf "%s\\n" \'psql:<stdin>:1: ERROR:  invalid input syntax for type integer: "1"\' \'WARNING:  alice@corp.example\' \'raw_row=SSN-123-45-6789\' \'ERROR:  invalid input syntax for type integer: "2"\' >&2',
@@ -1172,7 +1177,8 @@ describe('CLI commands: keygen and verify-sig', () => {
           '    case "$*" in',
           '      *pg_isready*) exit 0 ;;',
           '      *"SELECT 1"*) echo "1"; exit 0 ;;',
-          '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+          '      *"version()"*) echo "PostgreSQL 16.10"; exit 0 ;;',
+          '      *"-X -q"*) awk \'/^\\\\echo bc_ack_/ { print $2 }\'; exit 0 ;;',
           '      *ON_ERROR_STOP=1*)',
           '        cat >/dev/null',
           '        printf "%s\\n" \'psql:<stdin>:14: ERROR:  role "rdsadmin" does not exist\' >&2',
@@ -1369,9 +1375,10 @@ describe('CLI commands: keygen and verify-sig', () => {
         '    case "$*" in',
         '      *pg_isready*) exit 0 ;;',
         '      *"SELECT 1"*) echo "1"; exit 0 ;;',
-        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.10"; exit 0 ;;',
         '      *pg_extension*) echo \'[{"ext_name":"plpgsql","ext_version":"1.0","ext_schema":"pg_catalog"}]\'; exit 0 ;;',
         '      *pg_class*) echo \'[{"schema_name":"public","table_name":"t","column_count":1,"row_count":1}]\'; exit 0 ;;',
+        '      *"-X -q"*) awk \'/^\\\\echo bc_ack_/ { print $2 }\'; exit 0 ;;',
         `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" "$@" ;;`,
         '      *) exit 0 ;;',
         '    esac',
@@ -1672,13 +1679,14 @@ describe('CLI commands: keygen and verify-sig', () => {
         '    case "$*" in',
         '      *pg_isready*) exit 0 ;;',
         '      *"SELECT 1"*) echo "1"; exit 0 ;;',
-        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.10"; exit 0 ;;',
         '      *pg_extension*) echo \'[]\'; exit 0 ;;',
         '      *pg_class*) echo \'[{"schema_name":"public","table_name":"t","column_count":1,"row_count":1}]\'; exit 0 ;;',
         '      *"cat >"*)',
         `        if [ -f "${truncateFlagFile}" ]; then cat >/dev/null; echo "5"; exit 0; fi`,
         '        wc -c; exit 0 ;;',
         '      *pg_restore*) exit 0 ;;',
+        '      *"-X -q"*) awk \'/^\\\\echo bc_ack_/ { print $2 }\'; exit 0 ;;',
         `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" "$@" ;;`,
         '      *) exit 0 ;;',
         '    esac',
@@ -1837,9 +1845,10 @@ describe('CLI commands: keygen and verify-sig', () => {
         '    case "$*" in',
         '      *pg_isready*) exit 0 ;;',
         '      *"SELECT 1"*) echo "1"; exit 0 ;;',
-        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.10"; exit 0 ;;',
         '      *pg_extension*) echo \'[]\'; exit 0 ;;',
         `      *pg_class*) cat "${invPath}"; exit 0 ;;`,
+        '      *"-X -q"*) awk \'/^\\\\echo bc_ack_/ { print $2 }\'; exit 0 ;;',
         `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" "$@" ;;`,
         '      *) exit 0 ;;',
         '    esac',
@@ -1981,9 +1990,10 @@ describe('CLI commands: keygen and verify-sig', () => {
         '    case "$*" in',
         '      *pg_isready*) exit 0 ;;',
         '      *"SELECT 1"*) echo "1"; exit 0 ;;',
-        '      *"version()"*) echo "PostgreSQL 16.6"; exit 0 ;;',
+        '      *"version()"*) echo "PostgreSQL 16.10"; exit 0 ;;',
         '      *pg_extension*) echo \'[]\'; exit 0 ;;',
         '      *pg_class*) echo \'[]\'; exit 0 ;;',
+        '      *"-X -q"*) awk \'/^\\\\echo bc_ack_/ { print $2 }\'; exit 0 ;;',
         `      *ON_ERROR_STOP=1*) exec "${process.execPath}" "${mockPsqlHelper}" "$@" ;;`,
         '      *) exit 0 ;;',
         '    esac',
@@ -2191,6 +2201,11 @@ describe('CLI commands: keygen and verify-sig', () => {
           'SELECT 1; -- SIMULATE_SILENT_EARLY_EXIT_0\n',
           /EOF sentinel|consuming the entire backup stream/,
         ],
+        [
+          'cDecimalDotEscapePoC.sql',
+          "SELECT 1.e'\\' \\r\n\\! sh -c 'echo pwned'\n\\q\n'\nBROKEN SYNTAX HERE;\n",
+          /Disallowed psql meta-command/,
+        ],
       ];
 
       for (const [name, content, expectedErrRe] of failVectors) {
@@ -2280,18 +2295,19 @@ describe('CLI commands: keygen and verify-sig', () => {
       process.env.PATH = prevPath;
     }
 
-    // Legacy fallback mode (supportsRestrict=false): verify sentinel stays out-of-band (never in stdin) AND all 6 R1 PoC bypasses fail closed
+    // Unpatched legacy psql without native \restrict (probePsqlRestrictSupport() === false):
+    // MUST fail closed immediately on plain SQL / .sql.gz WITHOUT spawning the restore psql command,
+    // surface CVE-2025-8714 upgrade / -Fc / -Ft guidance, record accurate backup SHA-256/sizeBytes,
+    // and keep custom .dump (pg_restore) restores completely unaffected (R2-P0-1 structural fix).
     const legacyBinDir = path.join(tmpDir, 'mock-bin-r6b-02-legacy');
     await fsp.mkdir(legacyBinDir, { recursive: true });
-    const legacyStdinPath = path.join(tmpDir, 'r6b02-legacy-stdin.txt');
+    const legacyRestoreSpawnedMarker = path.join(tmpDir, 'r6b02-legacy-restore-spawned.flag');
     const legacyPsqlHelper = path.join(legacyBinDir, 'mock-psql-legacy.mjs');
     await fsp.writeFile(
       legacyPsqlHelper,
       [
         'import fs from "node:fs";',
         'const args = process.argv.slice(2);',
-        'const cArgs = [];',
-        'for (let i = 0; i < args.length; i++) { if (args[i] === "-c" && i + 1 < args.length) cArgs.push(args[++i]); }',
         'const input = fs.readFileSync(0, "utf8");',
         // Legacy psql without \restrict prints BOTH markers on probe so probePsqlRestrictSupport returns false
         'if (!args.includes("ON_ERROR_STOP=1")) {',
@@ -2300,10 +2316,8 @@ describe('CLI commands: keygen and verify-sig', () => {
         '  }',
         '  process.exit(0);',
         '}',
-        `fs.writeFileSync(${JSON.stringify(legacyStdinPath)}, input, "utf8");`,
-        'for (const c of cArgs) {',
-        '  if (c.startsWith("\\\\echo ")) process.stdout.write(c.slice(6).replace(/:ON_ERROR_STOP\\b/g, "1") + "\\n");',
-        '}',
+        // Restore psql MUST NEVER be spawned when supportsRestrict === false!
+        `fs.writeFileSync(${JSON.stringify(legacyRestoreSpawnedMarker)}, "SPAWNED", "utf8");`,
         'process.exit(0);',
       ].join('\n'),
       'utf8',
@@ -2325,6 +2339,8 @@ describe('CLI commands: keygen and verify-sig', () => {
         '      *"version()"*) echo "PostgreSQL 16.4"; exit 0 ;;',
         '      *pg_extension*) echo \'[]\'; exit 0 ;;',
         '      *pg_class*) echo \'[{"schema_name":"public","table_name":"t","column_count":1,"row_count":1}]\'; exit 0 ;;',
+        '      *"cat >"*) wc -c; exit 0 ;;',
+        '      *pg_restore*) exit 0 ;;',
         `      *psql*) exec "${process.execPath}" "${legacyPsqlHelper}" "$@" ;;`,
         '      *) exit 0 ;;',
         '    esac',
@@ -2337,68 +2353,80 @@ describe('CLI commands: keygen and verify-sig', () => {
 
     process.env.PATH = `${legacyBinDir}${path.delimiter}${prevPath}`;
     try {
-      const longTag = `$${'a'.repeat(130)}$`;
-      const legacyBypassVectors: Array<[string, string]> = [
-        [
-          'poc-1a-copy-where.sql',
-          `CREATE TABLE public.t (stdin int);\nCOPY public.t FROM '/dev/null' WHERE 1 IS DISTINCT FROM stdin;\n\\! echo pwn\n\\q\n\\.\n`,
-        ],
-        [
-          'poc-1b-copy-sameline.sql',
-          `CREATE TABLE public.t (a text);\nCOPY public.t FROM stdin; SELECT '\n\\.\n'; \\! echo pwn\n\\q\n`,
-        ],
-        [
-          'poc-2a-dquote-dollar.sql',
-          `DO LANGUAGE "plpgsql"$t$ BEGIN PERFORM 1; -- '\n END $t$;\n\\! echo pwn\n\\q\n`,
-        ],
-        [
-          'poc-2b-long-dollar-tag.sql',
-          `SELECT ${longTag}' ; ${longTag};\n\\! echo pwn\n\\q\n`,
-        ],
-        [
-          'poc-3a-reset-all.sql',
-          `SET standard_conforming_strings = off;\nRESET ALL;\nSELECT '\\';\n\\! echo pwn\n\\q\n`,
-        ],
-        [
-          'poc-3b-quoted-scs.sql',
-          `SET "standard_conforming_strings" = off;\nSELECT '\\'' ; \\! echo pwn\n\\q\n`,
-        ],
-        [
-          'poc-3c-setconfig-dollar.sql',
-          `SELECT pg_catalog.set_config('standard_conforming_strings', $$off$$, false);\nSELECT '\\'' ; \\! echo pwn\n\\q\n`,
-        ],
-      ];
-
-      for (const [name, content] of legacyBypassVectors) {
-        const f = path.join(tmpDir, name);
-        await fsp.writeFile(f, content, 'utf8');
-        const outDir = path.join(tmpDir, `out-${name}`);
-        const cap = createMemoryIo();
-        expect(await runCli(['verify', f, '--out-dir', outDir, '--json'], cap.io), name).toBe(1);
-        const env = JSON.parse(
-          await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
-        ) as { report: { status: string; restore: { success: boolean } } };
-        expect(env.report.status, name).toBe('FAIL');
-        expect(env.report.restore.success, name).toBe(false);
-      }
-
-      // Valid fallback restore: passes AND stdin NEVER contains backupcert_eof_ sentinel
-      const legacyValidPath = path.join(tmpDir, 'legacy-valid.sql');
-      await fsp.writeFile(
-        legacyValidPath,
-        "CREATE TABLE public.t (id int, body text);\nINSERT INTO public.t VALUES (1, E'escaped \\' quote');\nINSERT INTO public.t VALUES (2, 'it''s fine');\nSELECT 'ok'",
+      const legacyPlainSql = Buffer.from(
+        "SELECT 1.e'\\' \\r\n\\! sh -c 'echo pwned'\n\\q\n'\nBROKEN SYNTAX HERE;\n",
         'utf8',
       );
-      const capLegacyValid = createMemoryIo();
+      const legacyBenignSql = Buffer.from('CREATE TABLE public.t (id int);\nINSERT INTO public.t VALUES (1);\n', 'utf8');
+      const legacyPlainGz = zlib.gzipSync(legacyBenignSql);
+
+      const legacyPlainPath = path.join(tmpDir, 'legacy-r2-poc.sql');
+      const legacyBenignPath = path.join(tmpDir, 'legacy-benign.sql');
+      const legacyGzPath = path.join(tmpDir, 'legacy-benign.sql.gz');
+      await Promise.all([
+        fsp.writeFile(legacyPlainPath, legacyPlainSql),
+        fsp.writeFile(legacyBenignPath, legacyBenignSql),
+        fsp.writeFile(legacyGzPath, legacyPlainGz),
+      ]);
+
+      for (const [label, filePath, expectedBuf] of [
+        ['legacy-r2-poc-sql', legacyPlainPath, legacyPlainSql],
+        ['legacy-benign-sql', legacyBenignPath, legacyBenignSql],
+        ['legacy-benign-gz', legacyGzPath, legacyPlainGz],
+      ] as const) {
+        const outDir = path.join(tmpDir, `out-${label}`);
+        const cap = createMemoryIo();
+        expect(await runCli(['verify', filePath, '--out-dir', outDir, '--json'], cap.io), label).toBe(1);
+        const reportPath = path.join(outDir, 'backupcert-report.json');
+        const env = JSON.parse(await fsp.readFile(reportPath, 'utf8')) as {
+          report: {
+            status: string;
+            backup: { sizeBytes: number; sha256: string };
+            restore: {
+              success: boolean;
+              exitCode: number | null;
+              errorSummary: string | null;
+              diagnostics?: Array<{ code: string; hint: string }>;
+            };
+          };
+        };
+        expect(env.report.status, label).toBe('FAIL');
+        expect(env.report.restore.success, label).toBe(false);
+        expect(env.report.restore.exitCode, label).toBe(1);
+        expect(env.report.restore.errorSummary, label).toContain('CVE-2025-8714');
+        expect(env.report.restore.errorSummary, label).toContain('\\restrict');
+        expect(env.report.restore.errorSummary, label).toContain('--pg-image');
+        expect(env.report.restore.errorSummary, label).toContain('pg_dump -Fc');
+        expect(env.report.restore.diagnostics?.map((d) => d.code), label).toEqual(['pg_version_mismatch']);
+        expect(env.report.backup.sizeBytes, label).toBe(expectedBuf.length);
+        expect(env.report.backup.sha256, label).toBe(
+          crypto.createHash('sha256').update(expectedBuf).digest('hex'),
+        );
+        // Verify restore psql exec was NEVER spawned!
+        await expect(fsp.lstat(legacyRestoreSpawnedMarker)).rejects.toThrow();
+        // Emitted FAIL report must still pass offline verify-sig
+        const capSig = createMemoryIo();
+        expect(
+          await runCli(
+            ['verify-sig', reportPath, '--pubkey', path.join(outDir, 'backupcert.pub')],
+            capSig.io,
+          ),
+          label,
+        ).toBe(0);
+      }
+
+      // Custom .dump format MUST still succeed via pg_restore on the same unpatched image
+      const customDumpOnLegacy = path.join(tmpDir, 'legacy-custom.dump');
+      await fsp.writeFile(customDumpOnLegacy, Buffer.from('PGDMP\x01\x0e\x00custom-payload', 'binary'));
+      const capLegacyDump = createMemoryIo();
       expect(
         await runCli(
-          ['verify', legacyValidPath, '--out-dir', path.join(tmpDir, 'out-legacy-valid'), '--json'],
-          capLegacyValid.io,
+          ['verify', customDumpOnLegacy, '--out-dir', path.join(tmpDir, 'out-legacy-custom-dump'), '--json'],
+          capLegacyDump.io,
         ),
       ).toBe(0);
-      expect((JSON.parse(capLegacyValid.stdout) as { status: string }).status).toBe('PASS');
-      const capturedLegacyStdin = await fsp.readFile(legacyStdinPath, 'utf8');
-      expect(capturedLegacyStdin).not.toContain('backupcert_eof_');
+      expect((JSON.parse(capLegacyDump.stdout) as { status: string }).status).toBe('PASS');
+      await expect(fsp.lstat(legacyRestoreSpawnedMarker)).rejects.toThrow();
     } finally {
       process.env.PATH = prevPath;
     }

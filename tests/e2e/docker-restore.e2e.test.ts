@@ -933,6 +933,10 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
         'poc-3c-setconfig-dollar',
         `SELECT pg_catalog.set_config('standard_conforming_strings', $$off$$, false);\nSELECT '\\'' ; \\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
       ],
+      [
+        'poc-r2-decimal-e',
+        `SELECT 1.e'\\' \\r\n\\! sh -c 'echo pwned'\n\\q\n'\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
     ];
     for (const [label, content] of r1AttackCases) {
       const f = path.join(workDir, `${label}.sql`);

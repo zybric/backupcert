@@ -3715,6 +3715,42 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
         "SELECT '\\\\\\';\n",
         false,
       ],
+      // Round 2 R2-P0-1 regression vectors: numeric literals with decimal point / separator / hex before e'/E'
+      [
+        'poc-r2-1-dot-e-fallback',
+        "SELECT 1.e'\\' \\r\n\\! sh -c 'echo pwned'\n\\q\n'\nBROKEN SYNTAX HERE;\n",
+        false,
+      ],
+      [
+        'poc-r2-1-dot-e-modern',
+        "SELECT 1.e'\\' \\r\n\\! sh -c 'echo pwned'\n\\q\n'\nBROKEN SYNTAX HERE;\n",
+        true,
+      ],
+      [
+        'poc-r2-1-dot-upper-E',
+        "SELECT 1.E'\\' \\r\n\\! echo pwn\n\\q\n'\n",
+        true,
+      ],
+      [
+        'poc-r2-1-5-e',
+        "SELECT 1.5e'\\' \\r\n\\! echo pwn\n\\q\n'\n",
+        true,
+      ],
+      [
+        'poc-r2-1-underscore-dot-e',
+        "SELECT 1_0.e'\\' \\r\n\\! echo pwn\n\\q\n'\n",
+        true,
+      ],
+      [
+        'poc-r2-leading-dot-5-e',
+        "SELECT .5e'\\' \\r\n\\! echo pwn\n\\q\n'\n",
+        true,
+      ],
+      [
+        'poc-r2-hex-0xe',
+        "SELECT 0xe'\\' \\r\n\\! echo pwn\n\\q\n'\n",
+        true,
+      ],
       // Unclosed lexical states at EOF must all fail closed
       ['unclosed-single-quote-eof', "SELECT 'unclosed", false],
       ['unclosed-double-quote-eof', 'SELECT "unclosed', false],
@@ -3746,6 +3782,7 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
       "INSERT INTO public.t VALUES (2, E'escaped \\' quote');",
       "INSERT INTO public.t VALUES (3, 'it''s fine');",
       "INSERT INTO public.t VALUES (4, 'even\\\\');",
+      "SELECT 1. + E'ok\\'';",
       "SELECT 'ok'",
       '\\unrestrict LegitKeyR1',
     ].join('\n');

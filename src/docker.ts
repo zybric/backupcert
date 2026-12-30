@@ -3206,8 +3206,14 @@ export function createPlainSqlRestoreGuard(options: {
           if (isAsciiDigit) {
             inNumericLiteral = true;
             resolveNonStdinCopySource();
+          } else if (inNumericLiteral) {
+            // Preserve inNumericLiteral across trailing numeric chars (e.g. `1_0`, `1e5`,
+            // `1.e'...'`, `0xe'...'`) so PostgreSQL `numeric` / `numeric_fail` tokens never
+            // activate `E'...'` escape-string mode while keeping `inUnquotedIdent = false`
+            // so `1e5$tag$` still opens dollar-quotes accurately.
+            resolveNonStdinCopySource();
           } else if (isSqlIdentStartChar(ch)) {
-            if (!inNumericLiteral && (ch === 'E' || ch === 'e')) {
+            if (ch === 'E' || ch === 'e') {
               pendingEscapeE = true;
             }
             inUnquotedIdent = true;
@@ -3218,6 +3224,17 @@ export function createPlainSqlRestoreGuard(options: {
           currentWord += ch;
         }
         atLineStart = false;
+        continue;
+      }
+
+      if (ch === '.') {
+        finishWord();
+        hasPendingSqlStatement = true;
+        resolveNonStdinCopySource();
+        atLineStart = false;
+        inUnquotedIdent = false;
+        // Preserve inNumericLiteral across decimal point (`1.e'...'`, `1.E'...'`, `1_0.e'...'`)
+        // so trailing-dot numeric literals never trigger `E'...'` escape-string parsing.
         continue;
       }
 
@@ -4349,6 +4366,12 @@ export interface RestoreBackupResult {
   sizeBytes: number;
 }
 
+export const PSQL_RESTRICT_REQUIRED_ERROR_SUMMARY =
+  'Plain SQL / .sql.gz restore refused (fail-closed): target --pg-image psql does not support native \\restrict meta-command locking (CVE-2025-8714). Upgrade --pg-image to a patched PostgreSQL release (13.22+, 14.19+, 15.14+, 16.10+, 17.6+, 18+) or use custom/tar dump format (pg_dump -Fc or -Ft) to restore via pg_restore.';
+
+export const PSQL_RESTRICT_REQUIRED_DIAGNOSTIC_HINT =
+  'Plain SQL / .sql.gz restores require a patched PostgreSQL --pg-image whose psql binary enforces native \\restrict meta-command locking (CVE-2025-8714: PostgreSQL 13.22+, 14.19+, 15.14+, 16.10+, 17.6+, or 18+). Upgrade --pg-image or switch to custom/tar backup format (pg_dump -Fc or -Ft) so BackupCert restores via pg_restore.';
+
 /**
  * Probes whether the container's `psql` binary enforces native `\restrict` / `\unrestrict`
  * meta-command locking (PostgreSQL 13.22+, 14.19+, 15.14+, 16.10+, 17.6+, 18+, 19+).
@@ -4432,21 +4455,44 @@ export async function restoreBackupIntoContainer(
     const restoreDeadlineMs = performance.now() + timeoutMs;
 
     if (format === 'plain' || format === 'plain-gz') {
-      const eofSentinel = `backupcert_eof_${crypto.randomBytes(16).toString('hex')}`;
-      const expectedEofLine = formatExpectedEofSentinelLine(eofSentinel);
       const supportsRestrict = await probePsqlRestrictSupport(
         container,
         remainingTimeoutMs(restoreDeadlineMs),
       );
+      if (!supportsRestrict) {
+        // Fail closed on unpatched PostgreSQL images lacking native psql \restrict
+        // protection (CVE-2025-8714). Never spawn psql against untrusted plain SQL
+        // without kernel/client-enforced \restrict locking; still hash the already-open
+        // handle so the signed failure report records the exact backup SHA-256 and size.
+        const digest = await finishHashFromHandle(fh, crypto.createHash('sha256'), 0);
+        return {
+          success: false,
+          exitCode: 1,
+          errorSummary: PSQL_RESTRICT_REQUIRED_ERROR_SUMMARY,
+          ...provenance,
+          diagnostics: [
+            {
+              code: 'pg_version_mismatch',
+              hint: PSQL_RESTRICT_REQUIRED_DIAGNOSTIC_HINT,
+            },
+          ],
+          sha256: digest.sha256,
+          sizeBytes: digest.sizeBytes,
+        };
+      }
 
-      let eofPrefix: Buffer | undefined;
-      let eofTrailer: Buffer | undefined;
-
-      // Always deliver DISCARD ALL; and the EOF sentinel out-of-band via `-f - -c ...`
-      // (supported since PostgreSQL 9.6) so the sentinel NEVER enters untrusted stdin in
-      // either native \restrict mode or legacy fallback mode. `-f -` flushes any pending
-      // trailing SQL statement automatically at EOF without emitting a bare `;` (which
-      // would otherwise make psql re-execute a preceding COPY ... FROM stdin; statement).
+      const eofSentinel = `backupcert_eof_${crypto.randomBytes(16).toString('hex')}`;
+      const expectedEofLine = formatExpectedEofSentinelLine(eofSentinel);
+      // Native psql \restrict locks out all backslash meta-commands inside the untrusted stream,
+      // and DISCARD ALL; + EOF sentinel are delivered out-of-band via `-f - -c ...` so the
+      // sentinel NEVER enters untrusted stdin. `-f -` flushes any pending trailing SQL statement
+      // automatically at EOF without emitting a bare `;` (which would otherwise make psql
+      // re-execute a preceding COPY ... FROM stdin; statement). Unterminated COPY/quotes/comments
+      // leave \restrict active so the trailing `-c \echo` fails closed, and `-c DISCARD ALL;`
+      // fails inside any open transaction.
+      const restrictKey = crypto.randomBytes(16).toString('hex');
+      const eofPrefix = Buffer.from(`\\restrict ${restrictKey}\n`, 'utf8');
+      const eofTrailer = Buffer.from(`\n\\unrestrict ${restrictKey}\n`, 'utf8');
       const dockerArgs: string[] = [
         'exec',
         '-i',
@@ -4471,22 +4517,13 @@ export async function restoreBackupIntoContainer(
         `\\echo ${eofSentinel} :ON_ERROR_STOP`,
       ];
 
-      if (supportsRestrict) {
-        // Native psql \restrict locks out all backslash meta-commands inside the untrusted stream.
-        // Unterminated COPY/quotes/comments leave \restrict active so the trailing `-c \echo`
-        // fails closed, and `-c DISCARD ALL;` fails inside any open transaction.
-        const restrictKey = crypto.randomBytes(16).toString('hex');
-        eofPrefix = Buffer.from(`\\restrict ${restrictKey}\n`, 'utf8');
-        eofTrailer = Buffer.from(`\n\\unrestrict ${restrictKey}\n`, 'utf8');
-      }
-
       const res = await streamHandleToDocker(fh, dockerArgs, {
         env: { PGPASSWORD: container.password },
         gzipped: format === 'plain-gz',
         eofPrefix,
         eofTrailer,
         expectedEofLine,
-        plainSqlGuard: { supersedePgDumpRestrict: supportsRestrict },
+        plainSqlGuard: { supersedePgDumpRestrict: true },
         failOnStderrPgError: true,
         timeoutMs: remainingTimeoutMs(restoreDeadlineMs),
         timeoutLabel: 'Database restore',
