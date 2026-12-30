@@ -486,6 +486,12 @@ function matchDollarQuoteTag(
   return { tag: null, advanceTo: start + 1 };
 }
 
+interface SqlAdvanceResult {
+  closedAmbiguousBsQuote: boolean;
+  sawOddBackslashQuoteClose: boolean;
+  endedWithTopLevelSemicolon: boolean;
+}
+
 /**
  * Linear O(line.length) tracker for PostgreSQL SQL string literals ('...', E'...', $tag$...$tag$),
  * double-quoted identifiers ("..." with "" escaping), and nested block comments inside
@@ -494,15 +500,12 @@ function matchDollarQuoteTag(
  *
  * When `legacyEscapeStrings` is true (modeling `standard_conforming_strings = off`), backslashes
  * inside plain `'...'` literals escape the following character (e.g. `\'`).
- * Returns true in standard mode when a plain `'...'` literal closed on an odd-backslash `\'`
- * and the line did NOT finish with a complete top-level statement terminator `;` at `parenDepth === 0`
- * (signaling an ambiguous legacy multiline or truncated continuation).
  */
 function advanceSqlLiteralState(
   line: string,
   state: SqlLiteralState,
   legacyEscapeStrings = false,
-): boolean {
+): SqlAdvanceResult {
   const len = line.length;
   let i = 0;
   let sawOddBackslashQuoteClose = false;
@@ -600,7 +603,12 @@ function advanceSqlLiteralState(
       // Single-line SQL comment runs to end of line and is part of PG horiz_whitespace
       state.pendingEscapeQuoteContinue =
         !isInsideSqlLiteralOrComment(state) && xeContinue !== 'none';
-      return sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon);
+      return {
+        closedAmbiguousBsQuote:
+          sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon),
+        sawOddBackslashQuoteClose,
+        endedWithTopLevelSemicolon,
+      };
     }
     if (ch === '/' && line[i + 1] === '*') {
       xeContinue = 'none';
@@ -773,7 +781,12 @@ function advanceSqlLiteralState(
 
   state.pendingEscapeQuoteContinue =
     !isInsideSqlLiteralOrComment(state) && xeContinue !== 'none';
-  return sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon);
+  return {
+    closedAmbiguousBsQuote:
+      sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon),
+    sawOddBackslashQuoteClose,
+    endedWithTopLevelSemicolon,
+  };
 }
 
 function countUnescapedSingleQuotes(line: string): number {
@@ -808,52 +821,71 @@ function isDualSqlStateLocked(
   return false;
 }
 
-function advanceDualSqlState(line: string, dual: DualSqlLiteralState, locked: boolean): void {
-  const stdInside = isInsideSqlLiteralOrComment(dual.std);
-  const legacyInside = isInsideSqlLiteralOrComment(dual.legacy);
+function advanceDualSqlState(
+  line: string,
+  dual: DualSqlLiteralState,
+  hasLaterSingleQuoteAfterLine: boolean,
+): void {
+  const prevStdInside = isInsideSqlLiteralOrComment(dual.std);
+  const prevLegacyInside = isInsideSqlLiteralOrComment(dual.legacy);
 
-  // If we are locked solely due to legacy `standard_conforming_strings = off` `\'` escaping,
-  // advance only the legacy state until the legacy string closes, then resync standard state
-  // so the closing `'` does not falsely open a new quote in standard mode.
-  if (locked && !stdInside && legacyInside) {
-    advanceSqlLiteralState(line, dual.legacy, true);
-    if (!isInsideSqlLiteralOrComment(dual.legacy)) {
+  // Always advance BOTH standard (`standard_conforming_strings = on`) and legacy
+  // (`standard_conforming_strings = off`) state machines independently on every line.
+  // Never skip advancing or overwrite the opposite side mid-statement while later
+  // single quotes exist, so neither newly opened multiline strings nor `<xe>`
+  // `pendingEscapeQuoteContinue` state can be lost on either side.
+  const stdRes = advanceSqlLiteralState(line, dual.std, false);
+  const legacyRes = advanceSqlLiteralState(line, dual.legacy, true);
+
+  const nextStdInside = isInsideSqlLiteralOrComment(dual.std);
+  const nextLegacyInside = isInsideSqlLiteralOrComment(dual.legacy);
+
+  if (!nextLegacyInside) {
+    dual.ambiguousBackslashQuote = false;
+  } else if (stdRes.closedAmbiguousBsQuote) {
+    dual.ambiguousBackslashQuote = true;
+  }
+
+  // Only when NO later closing `'` exists in the remainder of stderr and the active side
+  // just closed its literal and finished a complete top-level statement (`;` at parenDepth 0)
+  // on this line, resync a phantom single-quote-only open on the opposite side so genuine
+  // trailing diagnostics (e.g. `HINT:`) remain visible without leaking truncated/mid-statement PII.
+  if (!hasLaterSingleQuoteAfterLine) {
+    const stdCompleteClose =
+      !nextStdInside &&
+      dual.std.parenDepth === 0 &&
+      stdRes.endedWithTopLevelSemicolon &&
+      !stdRes.sawOddBackslashQuoteClose;
+    const legacyCompleteClose =
+      !nextLegacyInside &&
+      dual.legacy.parenDepth === 0 &&
+      legacyRes.endedWithTopLevelSemicolon;
+
+    if (
+      prevLegacyInside &&
+      !prevStdInside &&
+      legacyCompleteClose &&
+      dual.std.inSingleQuote &&
+      !dual.std.inEscapeString &&
+      !dual.std.inDoubleQuote &&
+      dual.std.dollarTag === null &&
+      dual.std.blockCommentDepth === 0
+    ) {
       dual.std = cloneSqlLiteralState(dual.legacy);
       dual.ambiguousBackslashQuote = false;
-    }
-    return;
-  }
-
-  // Symmetric resync: if we are locked solely in standard mode while legacy already closed
-  // (e.g. `äe'\', 'hello\n...\n');`), advance only the standard state until it closes, then
-  // resync legacy so the closing `'` does not falsely open a new quote in legacy mode.
-  if (locked && stdInside && !legacyInside) {
-    const closedAmbiguousBsQuote = advanceSqlLiteralState(line, dual.std, false);
-    if (!isInsideSqlLiteralOrComment(dual.std)) {
+    } else if (
+      prevStdInside &&
+      !prevLegacyInside &&
+      stdCompleteClose &&
+      dual.legacy.inSingleQuote &&
+      !dual.legacy.inEscapeString &&
+      !dual.legacy.inDoubleQuote &&
+      dual.legacy.dollarTag === null &&
+      dual.legacy.blockCommentDepth === 0
+    ) {
       dual.legacy = cloneSqlLiteralState(dual.std);
-      if (closedAmbiguousBsQuote) {
-        dual.legacy.inSingleQuote = true;
-        dual.ambiguousBackslashQuote = true;
-      } else {
-        dual.ambiguousBackslashQuote = false;
-      }
+      dual.ambiguousBackslashQuote = false;
     }
-    return;
-  }
-
-  // If we are unlocked (standard mode closed cleanly on a literal trailing backslash like
-  // `'C:\path\');` with no later closing quote), resync legacy state to standard before advancing.
-  if (!locked && !stdInside && legacyInside) {
-    dual.legacy = cloneSqlLiteralState(dual.std);
-    dual.ambiguousBackslashQuote = false;
-  }
-
-  const closedAmbiguousBsQuote = advanceSqlLiteralState(line, dual.std, false);
-  advanceSqlLiteralState(line, dual.legacy, true);
-  if (!isInsideSqlLiteralOrComment(dual.legacy)) {
-    dual.ambiguousBackslashQuote = false;
-  } else if (closedAmbiguousBsQuote) {
-    dual.ambiguousBackslashQuote = true;
   }
 }
 
@@ -2088,6 +2120,8 @@ export function sanitizeStderr(
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const originalLine = lines[lineIdx] ?? '';
     const hasLaterQuote = hasClosingSingleQuoteFrom[lineIdx] === 1;
+    const hasLaterQuoteAfter =
+      lineIdx + 1 < lines.length && hasClosingSingleQuoteFrom[lineIdx + 1] === 1;
 
     // Once inside a pg_restore `Command was:` multiline SQL block, never exit while inside an
     // unclosed SQL string literal (standard OR legacy `standard_conforming_strings = off`),
@@ -2098,7 +2132,7 @@ export function sanitizeStderr(
     if (inCommandBlock) {
       const cmdLocked = isDualSqlStateLocked(commandSqlState, hasLaterQuote);
       if (cmdLocked) {
-        advanceDualSqlState(originalLine, commandSqlState, true);
+        advanceDualSqlState(originalLine, commandSqlState, hasLaterQuoteAfter);
         continue;
       }
       const head = originalLine.slice(0, MAX_HEADER_SCAN_CHARS);
@@ -2110,7 +2144,7 @@ export function sanitizeStderr(
             (commandReturnBlockKind !== 'none' && PG_STRICT_PSQL_ERROR_RE.test(head))
           : PG_STRICT_PG_RESTORE_RE.test(head);
       if (!canExitCommand) {
-        advanceDualSqlState(originalLine, commandSqlState, legacyStillOpen);
+        advanceDualSqlState(originalLine, commandSqlState, hasLaterQuoteAfter);
         continue;
       }
       inCommandBlock = false;
@@ -2125,7 +2159,7 @@ export function sanitizeStderr(
     if (stmtSqlState !== null) {
       const stmtLocked = isDualSqlStateLocked(stmtSqlState, hasLaterQuote);
       if (stmtLocked) {
-        advanceDualSqlState(originalLine, stmtSqlState, true);
+        advanceDualSqlState(originalLine, stmtSqlState, hasLaterQuoteAfter);
         continue;
       }
       if (isInsideSqlLiteralOrComment(stmtSqlState.legacy)) {
@@ -2135,7 +2169,7 @@ export function sanitizeStderr(
           PG_STRICT_PG_RESTORE_QUERY_ERROR_RE.test(head) ||
           PG_STRICT_PSQL_ERROR_RE.test(head);
         if (!canExitAmbiguousStmt) {
-          advanceDualSqlState(originalLine, stmtSqlState, true);
+          advanceDualSqlState(originalLine, stmtSqlState, hasLaterQuoteAfter);
           continue;
         }
       }
@@ -2201,10 +2235,10 @@ export function sanitizeStderr(
             : 'none';
         stmtSqlState = null;
         commandSqlState = createDualSqlLiteralState();
-        advanceDualSqlState(parsed.remainder, commandSqlState, false);
+        advanceDualSqlState(parsed.remainder, commandSqlState, hasLaterQuoteAfter);
       } else {
         stmtSqlState = createDualSqlLiteralState();
-        advanceDualSqlState(parsed.remainder, stmtSqlState, false);
+        advanceDualSqlState(parsed.remainder, stmtSqlState, hasLaterQuoteAfter);
       }
       continue;
     }
@@ -2313,7 +2347,7 @@ export function sanitizeStderr(
     // Drop continuation lines belonging to a redacted DETAIL / CONTEXT / STATEMENT / LINE / Command / literal block
     if (redactedBlockKind !== 'none') {
       if (stmtSqlState !== null) {
-        advanceDualSqlState(originalLine, stmtSqlState, false);
+        advanceDualSqlState(originalLine, stmtSqlState, hasLaterQuoteAfter);
       }
       continue;
     }
@@ -2330,10 +2364,10 @@ export function sanitizeStderr(
           commandReturnBlockKind = isTruncated ? 'fail-closed-detail' : 'none';
           stmtSqlState = null;
           commandSqlState = createDualSqlLiteralState();
-          advanceDualSqlState(inlineSplit.remainder, commandSqlState, false);
+          advanceDualSqlState(inlineSplit.remainder, commandSqlState, hasLaterQuoteAfter);
         } else {
           stmtSqlState = createDualSqlLiteralState();
-          advanceDualSqlState(inlineSplit.remainder, stmtSqlState, false);
+          advanceDualSqlState(inlineSplit.remainder, stmtSqlState, hasLaterQuoteAfter);
         }
         continue;
       }

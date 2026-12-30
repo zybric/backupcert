@@ -4205,6 +4205,149 @@ describe('Security Audit Run 12 regressions (BC-R12-01, BC-R12-02, BC-R12-03)', 
     );
   });
 
+  it('advances std and legacy dual SQL state machines independently without mid-statement overwrite across Command was/LINE/STATEMENT/QUERY (BC-R12-02 Round 2)', () => {
+    const pii = 'SENSITIVE_PII_TOKEN_847291';
+
+    const headers: Array<{ label: string; header: string; forged: string; followUp: string }> = [
+      {
+        label: 'Command was:',
+        header: 'Command was:',
+        forged: `pg_restore: warning: ${pii}`,
+        followUp: 'pg_restore: error: processing of archive failed',
+      },
+      {
+        label: 'LINE 1:',
+        header: 'LINE 1:',
+        forged: `NOTICE:  ${pii}`,
+        followUp: 'HINT:  Legitimate follow-up hint.',
+      },
+      {
+        label: 'STATEMENT:',
+        header: 'STATEMENT: ',
+        forged: `WARNING:  ${pii}`,
+        followUp: 'HINT:  Legitimate follow-up hint.',
+      },
+      {
+        label: 'QUERY:',
+        header: 'QUERY: ',
+        forged: `WARNING:  ${pii}`,
+        followUp: 'HINT:  Legitimate follow-up hint.',
+      },
+    ];
+
+    for (const ctx of headers) {
+      // 1. standard_conforming_strings = off: line 0 closes legacy & opens std; line 1 closes std & opens legacy
+      const legacyCases: Array<[string, string]> = [
+        [
+          `${ctx.label} legacy multiline string after escaped quote`,
+          [
+            `${ctx.header} INSERT INTO t VALUES (1/0, 'a\\', x'`,
+            ", 'hello",
+            ctx.forged,
+            "');",
+            ctx.followUp,
+          ].join('\n'),
+        ],
+        [
+          `${ctx.label} legacy multiline E'' string after escaped quote`,
+          [
+            `${ctx.header} INSERT INTO t VALUES (1/0, 'a\\', x'`,
+            ", E'hello",
+            ctx.forged,
+            "');",
+            ctx.followUp,
+          ].join('\n'),
+        ],
+        [
+          `${ctx.label} standard_conforming_strings = on: trailing-backslash literal + <xe> quotecontinue`,
+          [
+            `${ctx.header} SELECT missing_col, 'a\\', E'b'`,
+            "'",
+            ctx.forged,
+            "';",
+            ctx.followUp,
+          ].join('\n'),
+        ],
+      ];
+
+      for (const [name, raw] of legacyCases) {
+        const out = sanitizeStderr(raw, []);
+        expect(out, name).not.toContain(pii);
+        expect(out, name).toContain('[REDACTED]');
+        expect(out, name).toContain(ctx.followUp);
+      }
+
+      // 2. Truncated mid-statement variants (no closing quote at EOF) MUST stay fail-closed
+      const truncatedCases: Array<[string, string]> = [
+        [
+          `${ctx.label} truncated legacy multiline string after escaped quote`,
+          [`${ctx.header} INSERT INTO t VALUES (1/0, 'a\\', x'`, ", 'hello", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} truncated std <xe> quotecontinue after trailing-backslash literal`,
+          [`${ctx.header} SELECT missing_col, 'a\\', E'b'`, "'", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} truncated std äe backslash + multiline string`,
+          [`${ctx.header} INSERT INTO t VALUES (äe'\\', 'hello`, ctx.forged].join('\n'),
+        ],
+      ];
+
+      for (const [name, raw] of truncatedCases) {
+        const out = sanitizeStderr(raw, []);
+        expect(out, name).not.toContain(pii);
+        expect(out, name).toContain('[REDACTED]');
+      }
+
+      // 3. Real PG 17.11 pg_restore CREATE VIEW pretty-print output
+      const createViewOut = sanitizeStderr(
+        [
+          `${ctx.header} CREATE VIEW public.v_std AS`,
+          ' SELECT (1 / 0) AS x,',
+          "    'a\\'::text AS c1,",
+          "    'hello",
+          ctx.forged,
+          "'::text AS c2",
+          '   FROM public.dep;',
+          'pg_restore: error: processing of archive failed',
+        ].join('\n'),
+        [],
+      );
+      expect(createViewOut, `${ctx.label} CREATE VIEW pretty-print`).not.toContain(pii);
+      expect(createViewOut, `${ctx.label} CREATE VIEW pretty-print`).toContain('[REDACTED]');
+      expect(createViewOut, `${ctx.label} CREATE VIEW pretty-print`).toContain(
+        'pg_restore: error: processing of archive failed',
+      );
+    }
+
+    // 4. Sequential SQL blocks in the same stderr preserve genuine trailing diagnostics & reset cleanly
+    const sequentialStderr = [
+      "STATEMENT:  INSERT INTO t VALUES (äe'\\', 'hello",
+      `WARNING:  ${pii}`,
+      "');",
+      'HINT:  First legitimate hint.',
+      "STATEMENT:  SELECT 'ok';",
+      'HINT:  Second legitimate hint.',
+    ].join('\n');
+    const sequentialOut = sanitizeStderr(sequentialStderr, []);
+    expect(sequentialOut).not.toContain(pii);
+    expect(sequentialOut).toContain('HINT:  First legitimate hint.');
+    expect(sequentialOut).toContain('HINT:  Second legitimate hint.');
+
+    // 5. Trailing-backslash literal followed by genuine pg_restore diagnostic preserves visibility
+    const trailingBsOut = sanitizeStderr(
+      [
+        "Command was: INSERT INTO t VALUES ('a\\');",
+        'pg_restore: error: could not execute query: ERROR:  permission denied',
+      ].join('\n'),
+      [],
+    );
+    expect(trailingBsOut).toContain('Command was: [REDACTED]');
+    expect(trailingBsOut).toContain(
+      'pg_restore: error: could not execute query: ERROR:  permission denied',
+    );
+  });
+
   it('redacts all 6 confirmed PG 14-17 user-value error templates across single-line, embedded-quote, and multiline forged-header variants in O(N) time without breaking classifyRestoreDiagnostics (BC-R12-03)', () => {
     const pii = 'SENSITIVE_PII_TOKEN_847291';
     const piiL2 = 'FORGED_LINE_2_SSN_987_65_4321';
