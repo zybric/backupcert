@@ -326,7 +326,11 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         return await handleVerifySig(parsed, io);
 
       case 'verify': {
-        const result = await runVerifyWorkflow(parsed);
+        const result = await runVerifyWorkflow(parsed, {
+          onWarning: (warning) => {
+            io.stderr(`Warning: ${stripUnsafeControlAndBidi(warning)}`);
+          },
+        });
         const { report, signature } = result.envelope;
         const safeOutputFiles = {
           reportJsonPath: stripUnsafeControlAndBidi(result.outputFiles.reportJsonPath),
