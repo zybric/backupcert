@@ -1326,6 +1326,78 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     const passEnv = JSON.parse(await fsp.readFile(passReportPath, 'utf8')) as SignedReportEnvelope;
     expect(passEnv.report.status).toBe('PASS');
     expect((await runBin(['verify-sig', passReportPath, '--pubkey', pubKeyPath])).code).toBe(0);
+
+    // PR20-R1-01: Isolated single-privilege third-party WITH GRANT OPTION objects
+    // (each object has ONLY one single-privilege third-party grant so bulk pushdown
+    // to system column "tableoid" or table-level REVOKE for attacl-only grantors
+    // cannot be masked by bundled grants on the same object).
+    const isolatedAclSqlPath = path.join(workDir, 'r4-isolated-single-priv.sql');
+    await fsp.writeFile(
+      isolatedAclSqlPath,
+      [
+        'CREATE ROLE iso_owner NOLOGIN;',
+        'CREATE ROLE iso_grantor NOLOGIN;',
+        'CREATE SCHEMA iso_s AUTHORIZATION iso_owner;',
+        'GRANT USAGE ON SCHEMA iso_s TO iso_grantor;',
+        'SET ROLE iso_owner;',
+        'CREATE SEQUENCE iso_s.seq_usage_only;',
+        'CREATE TABLE iso_s.t_delete_only (id INT PRIMARY KEY, body TEXT);',
+        'CREATE TABLE iso_s.t_truncate_only (id INT PRIMARY KEY, body TEXT);',
+        'CREATE TABLE iso_s.t_trigger_only (id INT PRIMARY KEY, body TEXT);',
+        'CREATE TABLE iso_s.t_col_update_only (id INT PRIMARY KEY, "weird ""col"", name" TEXT);',
+        'CREATE TABLE iso_s.t_col_insert_only (id INT PRIMARY KEY, note TEXT);',
+        'CREATE TABLE iso_s.t_col_refs_only (id INT PRIMARY KEY, ref_code INT);',
+        'GRANT USAGE ON SEQUENCE iso_s.seq_usage_only TO iso_grantor WITH GRANT OPTION;',
+        'GRANT DELETE ON TABLE iso_s.t_delete_only TO iso_grantor WITH GRANT OPTION;',
+        'GRANT TRUNCATE ON TABLE iso_s.t_truncate_only TO iso_grantor WITH GRANT OPTION;',
+        'GRANT TRIGGER ON TABLE iso_s.t_trigger_only TO iso_grantor WITH GRANT OPTION;',
+        'GRANT UPDATE ("weird ""col"", name") ON TABLE iso_s.t_col_update_only TO iso_grantor WITH GRANT OPTION;',
+        'GRANT INSERT (note) ON TABLE iso_s.t_col_insert_only TO iso_grantor WITH GRANT OPTION;',
+        'GRANT REFERENCES (ref_code) ON TABLE iso_s.t_col_refs_only TO iso_grantor WITH GRANT OPTION;',
+        'RESET ROLE;',
+        'SET ROLE iso_grantor;',
+        'GRANT USAGE ON SEQUENCE iso_s.seq_usage_only TO PUBLIC;',
+        'GRANT DELETE ON TABLE iso_s.t_delete_only TO PUBLIC;',
+        'GRANT TRUNCATE ON TABLE iso_s.t_truncate_only TO PUBLIC;',
+        'GRANT TRIGGER ON TABLE iso_s.t_trigger_only TO PUBLIC;',
+        'GRANT UPDATE ("weird ""col"", name") ON TABLE iso_s.t_col_update_only TO PUBLIC;',
+        'GRANT INSERT (note) ON TABLE iso_s.t_col_insert_only TO PUBLIC;',
+        'GRANT REFERENCES (ref_code) ON TABLE iso_s.t_col_refs_only TO PUBLIC;',
+        'RESET ROLE;',
+        'REVOKE USAGE ON SCHEMA iso_s FROM iso_grantor;',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const isoOutDir = path.join(workDir, 'out-r4-isolated-single-priv');
+    const isoRes = await runBin([
+      'verify',
+      isolatedAclSqlPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      isoOutDir,
+      '--assert-sql',
+      [
+        'verify_isolated_revoked=SELECT',
+        "NOT pg_catalog.has_sequence_privilege(current_user, 'iso_s.seq_usage_only', 'USAGE')",
+        "AND NOT pg_catalog.has_table_privilege(current_user, 'iso_s.t_delete_only', 'DELETE')",
+        "AND NOT pg_catalog.has_table_privilege(current_user, 'iso_s.t_truncate_only', 'TRUNCATE')",
+        "AND NOT pg_catalog.has_table_privilege(current_user, 'iso_s.t_trigger_only', 'TRIGGER')",
+        `AND NOT pg_catalog.has_column_privilege(current_user, 'iso_s.t_col_update_only', 'weird "col", name', 'UPDATE')`,
+        "AND NOT pg_catalog.has_column_privilege(current_user, 'iso_s.t_col_insert_only', 'note', 'INSERT')",
+        "AND NOT pg_catalog.has_column_privilege(current_user, 'iso_s.t_col_refs_only', 'ref_code', 'REFERENCES')",
+        "AND NOT pg_catalog.has_schema_privilege('iso_grantor', 'iso_s', 'USAGE')",
+      ].join(' '),
+      '--json',
+    ]);
+    expect(isoRes.code).toBe(0);
+    const isoReportPath = path.join(isoOutDir, 'backupcert-report.json');
+    const isoEnv = JSON.parse(await fsp.readFile(isoReportPath, 'utf8')) as SignedReportEnvelope;
+    expect(isoEnv.report.status).toBe('PASS');
+    expect((await runBin(['verify-sig', isoReportPath, '--pubkey', pubKeyPath])).code).toBe(0);
     expect(await listManagedContainers()).toEqual([]);
-  }, 180000);
+  }, 240000);
 });

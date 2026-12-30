@@ -4313,14 +4313,29 @@ describe('Security Audit Run 2 regressions (BC-30R2-02, BC-30R2-03, BC-30R2-04)'
     expect(setupSql).toContain('pr.oid >= 16384');
     expect(setupSql).toContain("'lo_create'");
     expect(setupSql).toContain("'set_config'");
-    // Part B: third-party grantor revocation for datacl, nspacl, relacl, and attacl
+    // Part B: third-party grantor revocation for datacl, nspacl, and split relacl + attacl loops (PR20-R1-01)
     expect(setupSql).toContain('pg_catalog.aclexplode(d.datacl)');
     expect(setupSql).toContain("a.privilege_type IN ('CREATE', 'TEMPORARY', 'TEMP')");
+    expect(setupSql).toContain('REVOKE %s ON DATABASE %I FROM PUBLIC CASCADE');
     expect(setupSql).toContain('pg_catalog.aclexplode(n2.nspacl)');
     expect(setupSql).toContain('pg_catalog.aclexplode(cl.relacl)');
+    expect(setupSql).toContain(
+      "pg_catalog.string_agg(DISTINCT a.privilege_type, ', ' ORDER BY a.privilege_type) AS privs",
+    );
+    expect(setupSql).toContain('REVOKE %s ON SEQUENCE %I.%I FROM PUBLIC CASCADE');
+    expect(setupSql).toContain('REVOKE %s ON TABLE %I.%I FROM PUBLIC CASCADE');
     expect(setupSql).toContain('pg_catalog.aclexplode(att.attacl)');
+    expect(setupSql).toContain('pg_catalog.quote_ident(att.attname)');
+    expect(setupSql).toContain('REVOKE %s (%s) ON TABLE %I.%I FROM PUBLIC CASCADE');
     expect(setupSql).toContain("cl.relkind IN ('r', 'p', 'v', 'm', 'f')");
     expect(setupSql).toContain("cl.relkind = 'S'");
+    // Ensure bulk non-column-pushdown REVOKEs are never executed as third-party grantors
+    expect(setupSql).not.toContain(
+      'REVOKE USAGE, UPDATE ON SEQUENCE %I.%I FROM PUBLIC CASCADE',
+    );
+    expect(setupSql).not.toContain(
+      'REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE %I.%I FROM PUBLIC CASCADE',
+    );
     // BC-30R4B-03 Part A: cross-schema parameter/return/element type USAGE tracking & cleanup
     expect(setupSql).toContain('pr.proargtypes::pg_catalog.oid[]');
     expect(setupSql).toContain('pr.proallargtypes');

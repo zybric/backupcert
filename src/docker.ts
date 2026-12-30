@@ -3627,10 +3627,18 @@ BEGIN
   );
 
   -- Revoke CREATE/TEMP on current database from PUBLIC directly and via every
-  -- third-party grantor recorded in pg_database.datacl.
+  -- third-party grantor recorded in pg_database.datacl, revoking only the exact
+  -- whitelisted privileges granted by each grantor.
   EXECUTE pg_catalog.format('REVOKE CREATE, TEMP ON DATABASE %I FROM PUBLIC CASCADE', pg_catalog.current_database());
   FOR g IN
-    SELECT DISTINCT r.oid AS role_oid, r.rolname
+    SELECT
+      r.oid AS role_oid,
+      r.rolname,
+      pg_catalog.string_agg(
+        DISTINCT CASE WHEN a.privilege_type = 'TEMP' THEN 'TEMPORARY' ELSE a.privilege_type END,
+        ', '
+        ORDER BY CASE WHEN a.privilege_type = 'TEMP' THEN 'TEMPORARY' ELSE a.privilege_type END
+      ) AS privs
     FROM pg_catalog.pg_database d
     CROSS JOIN LATERAL pg_catalog.aclexplode(d.datacl) a
     JOIN pg_catalog.pg_roles r ON r.oid = a.grantor
@@ -3638,10 +3646,11 @@ BEGIN
       AND d.datacl IS NOT NULL
       AND a.grantee = 0
       AND a.privilege_type IN ('CREATE', 'TEMPORARY', 'TEMP')
+    GROUP BY r.oid, r.rolname
   LOOP
     BEGIN
       EXECUTE pg_catalog.format('SET LOCAL ROLE %I', g.rolname);
-      EXECUTE pg_catalog.format('REVOKE CREATE, TEMP ON DATABASE %I FROM PUBLIC CASCADE', pg_catalog.current_database());
+      EXECUTE pg_catalog.format('REVOKE %s ON DATABASE %I FROM PUBLIC CASCADE', g.privs, pg_catalog.current_database());
       EXECUTE 'RESET ROLE';
     EXCEPTION WHEN OTHERS THEN
       EXECUTE 'RESET ROLE';
@@ -3689,104 +3698,104 @@ BEGIN
     EXECUTE pg_catalog.format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA %I FROM PUBLIC CASCADE', s.nspname);
     EXECUTE pg_catalog.format('REVOKE USAGE, UPDATE ON ALL SEQUENCES IN SCHEMA %I FROM PUBLIC CASCADE', s.nspname);
 
-    -- Revoke any surviving third-party WITH GRANT OPTION grants to PUBLIC on tables,
-    -- partitioned tables, views, matviews, foreign tables (including column-level attacl
-    -- grants), and sequences inside this schema.
+    -- Loop 1 (pg_class.relacl): Revoke any surviving third-party WITH GRANT OPTION
+    -- relation-level grants to PUBLIC, revoking ONLY the exact whitelisted privileges
+    -- actually granted by each grantor so non-column privileges (e.g. sequence USAGE,
+    -- table DELETE/TRUNCATE/TRIGGER) never push down to system column "tableoid".
     FOR c IN
       SELECT
         cl.oid AS rel_oid,
         cl.relname,
-        cl.relkind
+        cl.relkind,
+        r.oid AS role_oid,
+        r.rolname,
+        pg_catalog.string_agg(DISTINCT a.privilege_type, ', ' ORDER BY a.privilege_type) AS privs
       FROM pg_catalog.pg_class cl
+      CROSS JOIN LATERAL pg_catalog.aclexplode(cl.relacl) a
+      JOIN pg_catalog.pg_roles r ON r.oid = a.grantor
       WHERE cl.relnamespace = s.nsp_oid
+        AND cl.relacl IS NOT NULL
+        AND a.grantee = 0
         AND (
-          (
-            cl.relkind IN ('r', 'p', 'v', 'm', 'f')
-            AND (
-              (
-                cl.relacl IS NOT NULL
-                AND EXISTS (
-                  SELECT 1
-                  FROM pg_catalog.aclexplode(cl.relacl) a
-                  WHERE a.grantee = 0
-                    AND a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER')
-                )
-              )
-              OR EXISTS (
-                SELECT 1
-                FROM pg_catalog.pg_attribute att
-                CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) a
-                WHERE att.attrelid = cl.oid
-                  AND att.attnum > 0
-                  AND NOT att.attisdropped
-                  AND att.attacl IS NOT NULL
-                  AND a.grantee = 0
-                  AND a.privilege_type IN ('INSERT', 'UPDATE', 'REFERENCES')
-              )
-            )
-          )
+          (cl.relkind = 'S' AND a.privilege_type IN ('USAGE', 'UPDATE'))
           OR (
-            cl.relkind = 'S'
-            AND cl.relacl IS NOT NULL
-            AND EXISTS (
-              SELECT 1
-              FROM pg_catalog.aclexplode(cl.relacl) a
-              WHERE a.grantee = 0
-                AND a.privilege_type IN ('USAGE', 'UPDATE')
-            )
+            cl.relkind IN ('r', 'p', 'v', 'm', 'f')
+            AND a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER')
           )
         )
+      GROUP BY cl.oid, cl.relname, cl.relkind, r.oid, r.rolname
     LOOP
-      FOR g IN
-        SELECT DISTINCT r.oid AS role_oid, r.rolname
-        FROM (
-          SELECT a.grantor
-          FROM pg_catalog.pg_class cl2
-          CROSS JOIN LATERAL pg_catalog.aclexplode(cl2.relacl) a
-          WHERE cl2.oid = c.rel_oid
-            AND cl2.relacl IS NOT NULL
-            AND a.grantee = 0
-            AND (
-              (c.relkind = 'S' AND a.privilege_type IN ('USAGE', 'UPDATE'))
-              OR (c.relkind <> 'S' AND a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER'))
-            )
-          UNION
-          SELECT a.grantor
-          FROM pg_catalog.pg_attribute att
-          CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) a
-          WHERE c.relkind <> 'S'
-            AND att.attrelid = c.rel_oid
-            AND att.attnum > 0
-            AND NOT att.attisdropped
-            AND att.attacl IS NOT NULL
-            AND a.grantee = 0
-            AND a.privilege_type IN ('INSERT', 'UPDATE', 'REFERENCES')
-        ) grantors
-        JOIN pg_catalog.pg_roles r ON r.oid = grantors.grantor
-      LOOP
-        had_usage := pg_catalog.has_schema_privilege(g.role_oid, s.nsp_oid, 'USAGE');
-        IF NOT had_usage THEN
-          EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, g.rolname);
+      had_usage := pg_catalog.has_schema_privilege(c.role_oid, s.nsp_oid, 'USAGE');
+      IF NOT had_usage THEN
+        EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, c.rolname);
+      END IF;
+      BEGIN
+        EXECUTE pg_catalog.format('SET LOCAL ROLE %I', c.rolname);
+        IF c.relkind = 'S' THEN
+          EXECUTE pg_catalog.format('REVOKE %s ON SEQUENCE %I.%I FROM PUBLIC CASCADE', c.privs, s.nspname, c.relname);
+        ELSE
+          EXECUTE pg_catalog.format('REVOKE %s ON TABLE %I.%I FROM PUBLIC CASCADE', c.privs, s.nspname, c.relname);
         END IF;
-        BEGIN
-          EXECUTE pg_catalog.format('SET LOCAL ROLE %I', g.rolname);
-          IF c.relkind = 'S' THEN
-            EXECUTE pg_catalog.format('REVOKE USAGE, UPDATE ON SEQUENCE %I.%I FROM PUBLIC CASCADE', s.nspname, c.relname);
-          ELSE
-            EXECUTE pg_catalog.format('REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER ON TABLE %I.%I FROM PUBLIC CASCADE', s.nspname, c.relname);
-          END IF;
-          EXECUTE 'RESET ROLE';
-        EXCEPTION WHEN OTHERS THEN
-          EXECUTE 'RESET ROLE';
-          IF NOT had_usage THEN
-            EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', s.nspname, g.rolname);
-          END IF;
-          RAISE;
-        END;
+        EXECUTE 'RESET ROLE';
+      EXCEPTION WHEN OTHERS THEN
+        EXECUTE 'RESET ROLE';
         IF NOT had_usage THEN
-          EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', s.nspname, g.rolname);
+          EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', s.nspname, c.rolname);
         END IF;
-      END LOOP;
+        RAISE;
+      END;
+      IF NOT had_usage THEN
+        EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', s.nspname, c.rolname);
+      END IF;
+    END LOOP;
+
+    -- Loop 2 (pg_attribute.attacl): Revoke any surviving third-party column-level
+    -- WITH GRANT OPTION grants to PUBLIC (INSERT/UPDATE/REFERENCES on non-sequence
+    -- relations) at column granularity so grantors lacking table-level privileges
+    -- never trigger "permission denied for table ...".
+    FOR c IN
+      SELECT
+        cl.oid AS rel_oid,
+        cl.relname,
+        r.oid AS role_oid,
+        r.rolname,
+        a.privilege_type,
+        pg_catalog.string_agg(
+          DISTINCT pg_catalog.quote_ident(att.attname),
+          ', '
+          ORDER BY pg_catalog.quote_ident(att.attname)
+        ) AS cols
+      FROM pg_catalog.pg_class cl
+      JOIN pg_catalog.pg_attribute att ON att.attrelid = cl.oid
+      CROSS JOIN LATERAL pg_catalog.aclexplode(att.attacl) a
+      JOIN pg_catalog.pg_roles r ON r.oid = a.grantor
+      WHERE cl.relnamespace = s.nsp_oid
+        AND cl.relkind IN ('r', 'p', 'v', 'm', 'f')
+        AND att.attnum > 0
+        AND NOT att.attisdropped
+        AND att.attacl IS NOT NULL
+        AND a.grantee = 0
+        AND a.privilege_type IN ('INSERT', 'UPDATE', 'REFERENCES')
+      GROUP BY cl.oid, cl.relname, r.oid, r.rolname, a.privilege_type
+    LOOP
+      had_usage := pg_catalog.has_schema_privilege(c.role_oid, s.nsp_oid, 'USAGE');
+      IF NOT had_usage THEN
+        EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, c.rolname);
+      END IF;
+      BEGIN
+        EXECUTE pg_catalog.format('SET LOCAL ROLE %I', c.rolname);
+        EXECUTE pg_catalog.format('REVOKE %s (%s) ON TABLE %I.%I FROM PUBLIC CASCADE', c.privilege_type, c.cols, s.nspname, c.relname);
+        EXECUTE 'RESET ROLE';
+      EXCEPTION WHEN OTHERS THEN
+        EXECUTE 'RESET ROLE';
+        IF NOT had_usage THEN
+          EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', s.nspname, c.rolname);
+        END IF;
+        RAISE;
+      END;
+      IF NOT had_usage THEN
+        EXECUTE pg_catalog.format('REVOKE USAGE ON SCHEMA %I FROM %I', s.nspname, c.rolname);
+      END IF;
     END LOOP;
 
     EXECUTE pg_catalog.format('GRANT USAGE ON SCHEMA %I TO %I', s.nspname, '${roUser}');
