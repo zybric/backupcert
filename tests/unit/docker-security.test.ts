@@ -3925,3 +3925,461 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
     expect(classifyRestoreDiagnostics('psql:<stdin>:1: error: invalid command \\restrict [REDACTED]')).toEqual([]);
   });
 });
+
+describe('Security Audit Run 2 regressions (BC-30R2-02, BC-30R2-03, BC-30R2-04)', () => {
+  it('fails closed on multi-member .sql.gz member-2 0x1f->0x00 corruption and trailing 0x00 bytes while passing valid single & large multi-member .sql.gz (BC-30R2-02)', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-30r2-02-'));
+    try {
+      // Build realistic large member 1 (>419 KiB compressed to reproduce the audit report scale)
+      const randomHex = Buffer.allocUnsafe(450 * 1024);
+      let lcg = 0x12345678;
+      for (let i = 0; i < randomHex.length; i++) {
+        lcg = (Math.imul(lcg, 1664525) + 1013904223) >>> 0;
+        randomHex[i] = (lcg >>> 24) & 0xff;
+      }
+      const largePart1Sql = Buffer.from(
+        `CREATE TABLE public.users(id INT); INSERT INTO public.users VALUES (1);\n-- ${randomHex.toString('base64')}\n`,
+        'utf8',
+      );
+      const smallPart1Sql = Buffer.from('CREATE TABLE public.users(id INT); INSERT INTO public.users VALUES (1);\n', 'utf8');
+      const part2Sql = Buffer.from('CREATE TABLE public.orders(id INT); INSERT INTO public.orders VALUES (42);\n', 'utf8');
+
+      const gzSmall1 = zlib.gzipSync(smallPart1Sql);
+      const gzLarge1 = zlib.gzipSync(largePart1Sql);
+      const gzPart2 = zlib.gzipSync(part2Sql);
+
+      // Ensure large member 1 exceeds 419 KiB compressed to reproduce the audit report scale
+      expect(gzLarge1.length).toBeGreaterThan(419 * 1024);
+
+      const validSingleSmall = gzSmall1;
+      const validMultiSmall = Buffer.concat([gzSmall1, gzPart2]);
+      const validMultiLarge = Buffer.concat([gzLarge1, gzPart2]);
+
+      const corruptPart2 = Buffer.from(gzPart2);
+      expect(corruptPart2[0]).toBe(0x1f);
+      corruptPart2[0] = 0x00;
+
+      const corruptMultiSmall = Buffer.concat([gzSmall1, corruptPart2]);
+      const corruptMultiLarge = Buffer.concat([gzLarge1, corruptPart2]);
+      const trailingSingleZero = Buffer.concat([gzSmall1, Buffer.from([0x00])]);
+      const trailing128kZero = Buffer.concat([gzSmall1, Buffer.alloc(128 * 1024, 0)]);
+      const trailingNonZero = Buffer.concat([gzSmall1, Buffer.from('NONZERO_GARBAGE', 'ascii')]);
+      const truncatedGz = gzSmall1.subarray(0, gzSmall1.length - 6);
+
+      // Valid single-member & multi-member (small + large) MUST succeed
+      for (const [name, buf, expectedOut] of [
+        ['valid-single-small.sql.gz', validSingleSmall, smallPart1Sql],
+        ['valid-multi-small.sql.gz', validMultiSmall, Buffer.concat([smallPart1Sql, part2Sql])],
+        ['valid-multi-large.sql.gz', validMultiLarge, Buffer.concat([largePart1Sql, part2Sql])],
+      ] as const) {
+        const p = path.join(tmpDir, name);
+        await fsp.writeFile(p, buf);
+        const expectedDigest = await sha256File(p);
+        const fh = await fsp.open(p, 'r');
+        try {
+          const outChunks: Buffer[] = [];
+          let err: Error | null = null;
+          const sink = new Writable({
+            write(c: Buffer, _e, cb) {
+              outChunks.push(Buffer.from(c));
+              cb();
+            },
+          });
+          const done = new Promise<void>((resolve) => sink.on('finish', resolve));
+          const streamer = await streamHandleWithSha256(fh, sink, {
+            gzipped: true,
+            onError: (e) => {
+              err = e;
+            },
+          });
+          await done;
+          expect(err, name).toBeNull();
+          expect(streamer.isCompleted(), name).toBe(true);
+          expect(await streamer.finalize(), name).toEqual(expectedDigest);
+          expect(Buffer.concat(outChunks).equals(expectedOut), name).toBe(true);
+        } finally {
+          await fh.close();
+        }
+      }
+
+      // All corrupted / trailing-zero / trailing-garbage / truncated variants MUST fail closed without hanging
+      for (const [name, buf] of [
+        ['corrupt-multi-small.sql.gz', corruptMultiSmall],
+        ['corrupt-multi-large.sql.gz', corruptMultiLarge],
+        ['trailing-1-zero.sql.gz', trailingSingleZero],
+        ['trailing-128k-zero.sql.gz', trailing128kZero],
+        ['trailing-nonzero.sql.gz', trailingNonZero],
+        ['truncated.sql.gz', truncatedGz],
+      ] as const) {
+        const p = path.join(tmpDir, name);
+        await fsp.writeFile(p, buf);
+        const expectedDigest = await sha256File(p);
+        const fh = await fsp.open(p, 'r');
+        try {
+          let capturedErr: Error | null = null;
+          let streamerRef: Awaited<ReturnType<typeof streamHandleWithSha256>> | null = null;
+          const sink = new Writable({
+            write(_c: Buffer, _e, cb) {
+              cb();
+            },
+          });
+          await new Promise<void>((resolve) => {
+            void streamHandleWithSha256(fh, sink, {
+              gzipped: true,
+              onError: (e) => {
+                capturedErr = e;
+                resolve();
+              },
+            }).then((s) => {
+              streamerRef = s;
+            });
+          });
+          expect(capturedErr, name).not.toBeNull();
+          expect(streamerRef!.isCompleted(), name).toBe(false);
+          expect(await streamerRef!.finalize(), name).toEqual(expectedDigest);
+        } finally {
+          await fh.close();
+        }
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('redacts all 15+ PostgreSQL 17 error families, embedded double quotes, and multiline values with zero PII leakage across JSON/MD/HTML reports (BC-30R2-03)', () => {
+    const pii = 'alice.secret.ssn.123-45-6789@corp.example';
+    const piiLine2 = 'SECOND_LINE_SECRET_BOB_987-65-4321';
+    const piiLine3 = 'THIRD_LINE_SECRET_CAROL_555-12-3456';
+
+    const singleLineCases: Array<{ name: string; input: string; expectedSubstring: string }> = [
+      {
+        name: 'tsquery no operand',
+        input: `ERROR:  no operand in tsquery: "${pii} &"`,
+        expectedSubstring: 'ERROR:  no operand in tsquery: "[REDACTED]"',
+      },
+      {
+        name: 'tsquery no escaped character',
+        input: `ERROR:  there is no escaped character: "${pii}\\"`,
+        expectedSubstring: 'ERROR:  there is no escaped character: "[REDACTED]"',
+      },
+      {
+        name: 'tsquery word too long',
+        input: `ERROR:  word is too long in tsquery: "${pii}"`,
+        expectedSubstring: 'ERROR:  word is too long in tsquery: "[REDACTED]"',
+      },
+      {
+        name: 'tsvector word too long',
+        input: `ERROR:  word is too long in tsvector: "${pii}"`,
+        expectedSubstring: 'ERROR:  word is too long in tsvector: "[REDACTED]"',
+      },
+      {
+        name: 'tsquery value too big',
+        input: `ERROR:  value is too big in tsquery: "${pii}"`,
+        expectedSubstring: 'ERROR:  value is too big in tsquery: "[REDACTED]"',
+      },
+      {
+        name: 'tsvector wrong position info',
+        input: `ERROR:  wrong position info in tsvector: "${pii}"`,
+        expectedSubstring: 'ERROR:  wrong position info in tsvector: "[REDACTED]"',
+      },
+      {
+        name: 'tsvector syntax error',
+        input: `ERROR:  syntax error in tsvector: "${pii}:badpos"`,
+        expectedSubstring: 'ERROR:  syntax error in tsvector: "[REDACTED]"',
+      },
+      {
+        name: 'COPY HEADER MATCH mismatch',
+        input: `ERROR:  column name mismatch in header line field 1: got "${pii}", expected "email"`,
+        expectedSubstring:
+          'ERROR:  column name mismatch in header line field 1: got "[REDACTED]", expected "email"',
+      },
+      {
+        name: 'COPY HEADER MATCH mismatch with embedded quotes and spoofed suffix',
+        input: `ERROR:  column name mismatch in header line field 2: got "${pii}", expected "fake" ${piiLine2}", expected "real_col"`,
+        expectedSubstring:
+          'ERROR:  column name mismatch in header line field 2: got "[REDACTED]", expected "real_col"',
+      },
+      {
+        name: 'COPY HEADER MATCH got null value',
+        input: `ERROR:  column name mismatch in header line field 1: got null value ("${pii}"), expected "col_a"`,
+        expectedSubstring:
+          'ERROR:  column name mismatch in header line field 1: got null value ("[REDACTED]"), expected "col_a"',
+      },
+      {
+        name: 'jsonpath item method .bigint()',
+        input: `ERROR:  argument "${pii}" of jsonpath item method .bigint() is invalid for type bigint`,
+        expectedSubstring:
+          'ERROR:  argument "[REDACTED]" of jsonpath item method .bigint() is invalid for type bigint',
+      },
+      {
+        name: 'jsonpath item method .double() multi-word type with embedded quote',
+        input: `ERROR:  argument "quoted "${pii}" val" of jsonpath item method .double() is invalid for type double precision`,
+        expectedSubstring:
+          'ERROR:  argument "[REDACTED]" of jsonpath item method .double() is invalid for type double precision',
+      },
+      {
+        name: 'jsonpath .datetime() unrecognized format',
+        input: `ERROR:  datetime format is not recognized: "${pii}"`,
+        expectedSubstring: 'ERROR:  datetime format is not recognized: "[REDACTED]"',
+      },
+      {
+        name: 'jsonpath .date() unrecognized format',
+        input: `ERROR:  date format is not recognized: "${pii}"`,
+        expectedSubstring: 'ERROR:  date format is not recognized: "[REDACTED]"',
+      },
+      {
+        name: 'jsonpath .time() unrecognized format',
+        input: `ERROR:  time format is not recognized: "${pii}"`,
+        expectedSubstring: 'ERROR:  time format is not recognized: "[REDACTED]"',
+      },
+      {
+        name: 'jsonpath .time_tz() unrecognized format',
+        input: `ERROR:  time_tz format is not recognized: "${pii}"`,
+        expectedSubstring: 'ERROR:  time_tz format is not recognized: "[REDACTED]"',
+      },
+      {
+        name: 'jsonpath .timestamp() unrecognized format',
+        input: `ERROR:  timestamp format is not recognized: "${pii}"`,
+        expectedSubstring: 'ERROR:  timestamp format is not recognized: "[REDACTED]"',
+      },
+      {
+        name: 'jsonpath .timestamp_tz() unrecognized format',
+        input: `ERROR:  timestamp_tz format is not recognized: "${pii}"`,
+        expectedSubstring: 'ERROR:  timestamp_tz format is not recognized: "[REDACTED]"',
+      },
+      {
+        name: 'jsonb_set path element not integer',
+        input: `ERROR:  path element at position 1 is not an integer: "${pii}"`,
+        expectedSubstring: 'ERROR:  path element at position 1 is not an integer: "[REDACTED]"',
+      },
+      {
+        name: 'jsonpath missing key',
+        input: `ERROR:  JSON object does not contain key "${pii}"`,
+        expectedSubstring: 'ERROR:  JSON object does not contain key "[REDACTED]"',
+      },
+      {
+        name: 'date_trunc unit not recognized',
+        input: `ERROR:  unit "${pii}" not recognized for type timestamp with time zone`,
+        expectedSubstring:
+          'ERROR:  unit "[REDACTED]" not recognized for type timestamp with time zone',
+      },
+      {
+        name: 'date_trunc unit not supported',
+        input: `ERROR:  unit "${pii}" not supported for type interval`,
+        expectedSubstring: 'ERROR:  unit "[REDACTED]" not supported for type interval',
+      },
+      {
+        name: 'numeric time zone out of range',
+        input: `ERROR:  numeric time zone "${pii}" out of range`,
+        expectedSubstring: 'ERROR:  numeric time zone "[REDACTED]" out of range',
+      },
+      {
+        name: 'interval time zone must be finite',
+        input: `ERROR:  interval time zone "${pii}" must be finite`,
+        expectedSubstring: 'ERROR:  interval time zone "[REDACTED]" must be finite',
+      },
+      {
+        name: 'interval time zone must not include months or days',
+        input: `ERROR:  interval time zone "${pii}" must not include months or days`,
+        expectedSubstring:
+          'ERROR:  interval time zone "[REDACTED]" must not include months or days',
+      },
+      {
+        name: 'invalid datetime format separator',
+        input: `ERROR:  invalid datetime format separator: "${pii}"`,
+        expectedSubstring: 'ERROR:  invalid datetime format separator: "[REDACTED]"',
+      },
+      {
+        name: 'host name and CIDR mask invalid',
+        input: `ERROR:  specifying both host name and CIDR mask is invalid: "${pii}/24"`,
+        expectedSubstring:
+          'ERROR:  specifying both host name and CIDR mask is invalid: "[REDACTED]"',
+      },
+      {
+        name: 'invalid octet value in macaddr',
+        input: `ERROR:  invalid octet value in "macaddr" value: "${pii}"`,
+        expectedSubstring: 'ERROR:  invalid octet value in "macaddr" value: "[REDACTED]"',
+      },
+      {
+        name: 'invalid octet value in macaddr8',
+        input: `ERROR:  invalid octet value in "macaddr8" value: "${pii}"`,
+        expectedSubstring: 'ERROR:  invalid octet value in "macaddr8" value: "[REDACTED]"',
+      },
+    ];
+
+    const multilineCases: Array<{ name: string; input: string; expectedSubstring: string }> = [
+      {
+        name: 'multiline jsonpath argument spanning 3 lines',
+        input: [
+          `psql:<stdin>:10: ERROR:  argument "${pii}`,
+          piiLine2,
+          `${piiLine3}" of jsonpath item method .integer() is invalid for type integer`,
+          'psql:<stdin>:11: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expectedSubstring: 'psql:<stdin>:10: ERROR:  argument "[REDACTED]"',
+      },
+      {
+        name: 'multiline tsquery no operand spanning 3 lines',
+        input: [
+          `psql:<stdin>:12: ERROR:  no operand in tsquery: "${pii}`,
+          piiLine2,
+          `${piiLine3} &"`,
+          'psql:<stdin>:13: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expectedSubstring: 'psql:<stdin>:12: ERROR:  no operand in tsquery: "[REDACTED]"',
+      },
+      {
+        name: 'multiline COPY HEADER MATCH spanning 3 lines',
+        input: [
+          `psql:<stdin>:14: ERROR:  column name mismatch in header line field 1: got "${pii}`,
+          piiLine2,
+          `${piiLine3}", expected "email"`,
+          'psql:<stdin>:15: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expectedSubstring:
+          'psql:<stdin>:14: ERROR:  column name mismatch in header line field 1: got "[REDACTED]"',
+      },
+      {
+        name: 'multiline date_trunc unit spanning 3 lines with truncated EOF (no closing suffix)',
+        input: [
+          `psql:<stdin>:16: ERROR:  unit "${pii}`,
+          piiLine2,
+          piiLine3,
+        ].join('\n'),
+        expectedSubstring: 'psql:<stdin>:16: ERROR:  unit "[REDACTED]"',
+      },
+      {
+        name: 'multiline jsonpath .timestamp_tz() unrecognized format spanning 3 lines',
+        input: [
+          `psql:<stdin>:17: ERROR:  timestamp_tz format is not recognized: "${pii}`,
+          piiLine2,
+          `${piiLine3}"`,
+          'psql:<stdin>:18: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expectedSubstring: 'psql:<stdin>:17: ERROR:  timestamp_tz format is not recognized: "[REDACTED]"',
+      },
+    ];
+
+    const sanitizedParts: string[] = [];
+    for (const tc of [...singleLineCases, ...multilineCases]) {
+      const cleaned = sanitizeStderr(tc.input, []);
+      sanitizedParts.push(cleaned);
+      expect(cleaned, tc.name).not.toContain(pii);
+      expect(cleaned, tc.name).not.toContain(piiLine2);
+      expect(cleaned, tc.name).not.toContain(piiLine3);
+      expect(cleaned, tc.name).toContain(tc.expectedSubstring);
+    }
+
+    // Confirm zero PII leaks into rendered signed JSON, Markdown, and HTML compliance reports
+    const pair = generateEd25519KeyPair();
+    const envelope = buildAndSignVerificationReport({
+      label: 'bc-30r2-03-pii-check',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'pg17-errors.sql',
+        sizeBytes: 512,
+        sha256: '3'.repeat(64),
+        detectedFormat: 'plain',
+        formatUsed: 'plain',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 17.11',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 200,
+        restoreDurationMs: 100,
+        verificationDurationMs: 10,
+        rtoMs: 310,
+        rtoTargetSeconds: null,
+      },
+      restore: {
+        success: false,
+        exitCode: 3,
+        errorSummary: sanitizedParts.join('\n'),
+      },
+      tables: [],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+
+    for (const rendered of [
+      JSON.stringify(envelope),
+      renderMarkdownReport(envelope),
+      renderHtmlReport(envelope),
+    ]) {
+      expect(rendered).not.toContain(pii);
+      expect(rendered).not.toContain(piiLine2);
+      expect(rendered).not.toContain(piiLine3);
+      expect(rendered).toContain('[REDACTED]');
+    }
+
+    // Linear O(N) ReDoS check on 100 KB adversarial inputs for all new patterns
+    const redosStart = performance.now();
+    for (const payload of [
+      `ERROR:  argument "${'a" of jsonpath item method .'.repeat(3500)}X`,
+      `ERROR:  column name mismatch in header line field 1: got "${'x", expected "'.repeat(6000)}X`,
+      `ERROR:  unit "${'u" not recognized for type '.repeat(3500)}X`,
+      `ERROR:  no operand in tsquery: "${'a'.repeat(100000)}`,
+    ]) {
+      sanitizeStderr(payload, []);
+    }
+    expect(performance.now() - redosStart).toBeLessThan(1500);
+  });
+
+  it('rejects multi-statement and non-read-only SQL directly in buildReadOnlyPsqlArgs and restricts event_triggers=off to superuser only (BC-30R2-04)', () => {
+    const blockedQueries = [
+      'ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT pg_catalog.lo_create(0); COMMIT;',
+      'ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT public.promote_admin(); COMMIT;',
+      'ROLLBACK; SET statement_timeout = 0; SHOW statement_timeout;',
+      'SELECT 1 -- bypass\r; ROLLBACK; BEGIN TRANSACTION READ WRITE; SET statement_timeout = 0; SELECT 1',
+      'SELECT 1 -- bypass\r\\! id',
+      'DELETE FROM public.users',
+      'SET statement_timeout = 0',
+      '\\! echo pwned',
+      "SELECT 1.e'\\''; ROLLBACK;",
+    ];
+    for (const sql of blockedQueries) {
+      expect(
+        () =>
+          buildReadOnlyPsqlArgs({
+            containerId: 'cid-ro',
+            user: 'backupcert_ro_1234',
+            sql,
+            statementTimeoutMs: 5000,
+          }),
+        sql,
+      ).toThrow();
+    }
+
+    // Superuser inspection queries may pass disableEventTriggers=true (-c event_triggers=off)
+    const suArgs = buildReadOnlyPsqlArgs({
+      containerId: 'cid-su',
+      user: 'postgres',
+      sql: 'SELECT pg_catalog.version()',
+      statementTimeoutMs: 10000,
+      searchPath: 'pg_catalog',
+      disableEventTriggers: true,
+    });
+    expect(suArgs).toContain(
+      'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=10000 -c search_path=pg_catalog -c event_triggers=off',
+    );
+
+    // Unprivileged read-only assertion role MUST NEVER be allowed to set event_triggers=off
+    expect(() =>
+      buildReadOnlyPsqlArgs({
+        containerId: 'cid-ro',
+        user: 'backupcert_ro_1234',
+        sql: 'SELECT 1',
+        statementTimeoutMs: 5000,
+        disableEventTriggers: true,
+      }),
+    ).toThrow(/superuser/i);
+  });
+});
