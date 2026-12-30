@@ -511,12 +511,6 @@ function advanceSqlLiteralState(
     ? 'ready'
     : 'none';
 
-  const finalize = (): boolean => {
-    state.pendingEscapeQuoteContinue =
-      !isInsideSqlLiteralOrComment(state) && xeContinue !== 'none';
-    return sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon);
-  };
-
   while (i < len) {
     if (state.blockCommentDepth > 0) {
       if (line[i] === '/' && line[i + 1] === '*') {
@@ -604,7 +598,9 @@ function advanceSqlLiteralState(
     }
     if (ch === '-' && line[i + 1] === '-') {
       // Single-line SQL comment runs to end of line and is part of PG horiz_whitespace
-      return finalize();
+      state.pendingEscapeQuoteContinue =
+        !isInsideSqlLiteralOrComment(state) && xeContinue !== 'none';
+      return sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon);
     }
     if (ch === '/' && line[i + 1] === '*') {
       xeContinue = 'none';
@@ -775,7 +771,9 @@ function advanceSqlLiteralState(
     i++;
   }
 
-  return finalize();
+  state.pendingEscapeQuoteContinue =
+    !isInsideSqlLiteralOrComment(state) && xeContinue !== 'none';
+  return sawOddBackslashQuoteClose && !(state.parenDepth === 0 && endedWithTopLevelSemicolon);
 }
 
 function countUnescapedSingleQuotes(line: string): number {
@@ -889,12 +887,16 @@ function countChar(text: string, target: string): number {
   return count;
 }
 
-function matchesInlinePatternClosingLine(line: string, pattern: InlineQuotedPattern): boolean {
+function matchesInlinePatternClosingLine(
+  line: string,
+  pattern: InlineQuotedPattern,
+  lowerLine?: string,
+): boolean {
   const quoteChar = pattern.quoteChar ?? '"';
   if (!line.includes(quoteChar)) {
     return false;
   }
-  const lower = line.toLowerCase();
+  const lower = lowerLine ?? line.toLowerCase();
   let suffixStartIdx = -1;
   for (const needle of pattern.suffixNeedles) {
     const idx = lower.lastIndexOf(needle);
@@ -1864,23 +1866,34 @@ export function sanitizeStderr(
       }
     }
 
-    for (let p = 0; p < patternCount; p++) {
-      if (seenInlineClose[p] !== -1) {
-        continue;
-      }
-      const pat = PG_INLINE_QUOTED_PATTERNS[p];
-      if (!pat) {
-        continue;
-      }
-      if (
-        ownInlinePattern &&
-        opener !== null &&
-        (p === opener.inlineIdx || pat.validSuffixRe === ownInlinePattern.validSuffixRe)
-      ) {
-        continue;
-      }
-      if (matchesInlinePatternClosingLine(line, pat)) {
-        seenInlineClose[p] = lineIdx;
+    const hasAnyInlineQuote = doubleQuoteCount > 0 || line.includes("'");
+    if (hasAnyInlineQuote) {
+      let lowerLine: string | undefined;
+      for (let p = 0; p < patternCount; p++) {
+        if (seenInlineClose[p] !== -1) {
+          continue;
+        }
+        const pat = PG_INLINE_QUOTED_PATTERNS[p];
+        if (!pat) {
+          continue;
+        }
+        if (
+          ownInlinePattern &&
+          opener !== null &&
+          (p === opener.inlineIdx || pat.validSuffixRe === ownInlinePattern.validSuffixRe)
+        ) {
+          continue;
+        }
+        const quoteChar = pat.quoteChar ?? '"';
+        if (quoteChar === '"' ? doubleQuoteCount === 0 : !line.includes(quoteChar)) {
+          continue;
+        }
+        if (lowerLine === undefined) {
+          lowerLine = line.toLowerCase();
+        }
+        if (matchesInlinePatternClosingLine(line, pat, lowerLine)) {
+          seenInlineClose[p] = lineIdx;
+        }
       }
     }
   };
@@ -1938,8 +1951,9 @@ export function sanitizeStderr(
       if (seenDetailKeyClose === -1 && isDetailKeyClosingLine(line)) {
         seenDetailKeyClose = i;
       }
+      const stmtDoubleQuoteCount = countChar(trimmedEnd, '"');
       if (
-        countChar(trimmedEnd, '"') % 2 === 1 &&
+        stmtDoubleQuoteCount % 2 === 1 &&
         (trimmedEnd.endsWith('"') || trimmedEnd.endsWith('".'))
       ) {
         if (seenCopyQuoteClose === -1 && trimmedEnd.endsWith('"')) {
@@ -1949,13 +1963,26 @@ export function sanitizeStderr(
           seenTrailingQuoteClose = i;
         }
       }
-      for (let p = 0; p < patternCount; p++) {
-        if (seenInlineClose[p] !== -1) {
-          continue;
-        }
-        const pat = PG_INLINE_QUOTED_PATTERNS[p];
-        if (pat && matchesInlinePatternClosingLine(line, pat)) {
-          seenInlineClose[p] = i;
+      if (stmtDoubleQuoteCount > 0 || line.includes("'")) {
+        let lowerLine: string | undefined;
+        for (let p = 0; p < patternCount; p++) {
+          if (seenInlineClose[p] !== -1) {
+            continue;
+          }
+          const pat = PG_INLINE_QUOTED_PATTERNS[p];
+          if (!pat) {
+            continue;
+          }
+          const quoteChar = pat.quoteChar ?? '"';
+          if (quoteChar === '"' ? stmtDoubleQuoteCount === 0 : !line.includes(quoteChar)) {
+            continue;
+          }
+          if (lowerLine === undefined) {
+            lowerLine = line.toLowerCase();
+          }
+          if (matchesInlinePatternClosingLine(line, pat, lowerLine)) {
+            seenInlineClose[p] = i;
+          }
         }
       }
       continue;
