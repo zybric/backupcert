@@ -353,6 +353,69 @@ describe('RTO target threshold (--rto-target-seconds)', () => {
     // Failure report is still cryptographically valid
     expect(verifySignedReport(failEnvelope, pair.publicKeyPem).valid).toBe(true);
   });
+
+  it('guards totalRows against MAX_SAFE_INTEGER overflow and requires restore.exitCode === 0 for PASS in buildAndSignVerificationReport (P2 #1)', () => {
+    const pair = generateEd25519KeyPair();
+    const baseInput = {
+      drillId: '33333333-3333-3333-3333-333333333333',
+      timestampUtc: '2026-12-30T00:00:00.000Z',
+      label: 'p2-guard',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'prod.dump',
+        sizeBytes: 1024,
+        sha256: 'e'.repeat(64),
+        detectedFormat: 'custom' as const,
+        formatUsed: 'custom' as const,
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 500,
+        restoreDurationMs: 250,
+        verificationDurationMs: 50,
+        rtoMs: 800,
+        rtoTargetSeconds: null,
+      },
+      restore: {
+        success: true,
+        exitCode: 0 as number | null,
+        errorSummary: null,
+      },
+      tables: [{ schema: 'public', table: 'a', columnCount: 1, rowCount: 10 }],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided' as const,
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    };
+
+    // Overflowing totalRows (> Number.MAX_SAFE_INTEGER) throws RangeError
+    expect(() =>
+      buildAndSignVerificationReport({
+        ...baseInput,
+        tables: [
+          { schema: 'public', table: 'a', columnCount: 1, rowCount: Number.MAX_SAFE_INTEGER },
+          { schema: 'public', table: 'b', columnCount: 1, rowCount: 1 },
+        ],
+      }),
+    ).toThrow(RangeError);
+
+    // restore.success === true with exitCode !== 0 (3 or null) must produce FAIL, never contradictory PASS
+    for (const badExitCode of [3, null] as const) {
+      const env = buildAndSignVerificationReport({
+        ...baseInput,
+        restore: { success: true, exitCode: badExitCode, errorSummary: null },
+      });
+      expect(env.report.status).toBe('FAIL');
+      expect(verifySignedReport(env, pair.publicKeyPem).valid).toBe(true);
+    }
+  });
 });
 
 describe('validateReadOnlyAssertionSql (BC-30R2-04)', () => {
@@ -458,6 +521,71 @@ describe('validateReadOnlyAssertionSql (BC-30R2-04)', () => {
 
     for (const sql of invalidQueries) {
       expect(() => validateReadOnlyAssertionSql(sql), sql).toThrow(AssertionValidationError);
+    }
+  });
+
+  it('tracks PostgreSQL <xe> quotecontinue across all 7 whitespace_with_newline variants, multi-segment chains, backtracking, and non-ASCII/$ identifier boundaries (BC-R12-01)', () => {
+    const separators: Array<[string, string]> = [
+      ['LF', '\n'],
+      ['CR', '\r'],
+      ['CRLF', '\r\n'],
+      ['SPACE+LF+TAB', '  \n\t'],
+      ['VTAB+LF+FF', '\x0b\n\x0c'],
+      ['COMMENT+LF', ' -- comment\n'],
+      ['COMMENT+CR', ' -- comment\r'],
+    ];
+
+    for (const [label, sep] of separators) {
+      const breakoutSql = `SELECT E'a'${sep}'\\''; ROLLBACK; SET statement_timeout = 0; BEGIN TRANSACTION READ WRITE; SET ROLE pg_read_all_data; SELECT true; --'`;
+      expect(() => validateReadOnlyAssertionSql(breakoutSql), `E' ${label}`).toThrow(
+        AssertionValidationError,
+      );
+
+      const lowerBreakoutSql = `SELECT e'a'${sep}'\\''; ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT true; --'`;
+      expect(() => validateReadOnlyAssertionSql(lowerBreakoutSql), `e' ${label}`).toThrow(
+        AssertionValidationError,
+      );
+    }
+
+    // Multi-segment chained continuations attempting multi-statement escape
+    const chainedBreakouts = [
+      "SELECT E'a'\n'b'\n'\\''; ROLLBACK; BEGIN TRANSACTION READ WRITE; SELECT true; --'",
+      "SELECT E'a' -- c1\n -- c2\r\n'b'\r'\\''; ROLLBACK; --'",
+      "SELECT E'a'\n''\n'\\''; ROLLBACK; --'",
+      // quotecontinuefail backtracking: trailing -- comment followed by newline + semicolon must NOT swallow `; ROLLBACK`
+      "SELECT E'a' -- comment\n; ROLLBACK;",
+      "SELECT E'a' -- comment\r; ROLLBACK;",
+      // Block comments are NOT part of PG whitespace_with_newline: `'\'` closes standard string, exposing `; ROLLBACK`
+      "SELECT E'a' /*\n*/ '\\'; ROLLBACK; --'",
+      // Unterminated continued <xe> segment
+      "SELECT E'a'\n'unterminated",
+      "SELECT E'a'\n'unterminated\\'",
+      // Non-ASCII and `$` unquoted identifiers ending in `e`/`E` must NOT be mistaken for `<xe>`
+      "SELECT äe'\\'; ROLLBACK; --'",
+      "SELECT a$e'\\'; ROLLBACK; --'",
+      "SELECT a$E'\\'; ROLLBACK; --'",
+      "SELECT _E'\\'; ROLLBACK; --'",
+      "SELECT a$$; ROLLBACK; --$$",
+    ];
+
+    for (const sql of chainedBreakouts) {
+      expect(() => validateReadOnlyAssertionSql(sql), sql).toThrow(AssertionValidationError);
+    }
+
+    // Legitimate <xe> escape continuations and quotecontinuefail non-continuations MUST pass
+    const validContinuations = [
+      "SELECT E'hello\\n'\n'world\\''",
+      "SELECT e'hello\\n'\r\n'world\\''",
+      "SELECT E'part1' -- inline comment\n'part2\\''",
+      "SELECT E'a'\n'b'\n'c\\''",
+      "SELECT E'a'\n''",
+      "SELECT E'a'\n''''",
+      "SELECT E'a' -- trailing comment\nFROM public.users",
+      "SELECT E'a' /*\n*/ 'standard'",
+    ];
+
+    for (const sql of validContinuations) {
+      expect(() => validateReadOnlyAssertionSql(sql), sql).not.toThrow();
     }
   });
 });

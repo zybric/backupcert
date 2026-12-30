@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
-import { stripUnsafeControlAndBidi } from './sanitize.js';
+import { isValidDockerImageRef, stripUnsafeControlAndBidi } from './sanitize.js';
 import {
   BackupCertReport,
   SCHEMA_VERSION,
@@ -360,12 +360,42 @@ export async function sha256File(filePath: string): Promise<{ sha256: string; si
   }
 }
 
-const STRICT_SPKI_PEM_RE =
-  /^\s*-----BEGIN PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END PUBLIC KEY-----\s*$/;
-const STRICT_PKCS8_PRIVATE_KEY_PEM_RE =
-  /^\s*-----BEGIN PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END PRIVATE KEY-----\s*$/;
+// Strict canonical single-line Ed25519 PEM framing:
+// - Ed25519 SPKI DER is always 44 bytes (60 Base64 chars)
+// - Ed25519 PKCS#8 v1 DER is always 48 bytes (64 Base64 chars)
+// Rejects leading/trailing whitespace smuggling, mixed CRLF/LF newlines, arbitrary line wrapping,
+// double trailing newlines, UTF-8 BOM, NBSP, U+2028/U+2029, and multiple PEM blocks.
+const STRICT_SPKI_PEM_CAPTURE_RE =
+  /^-----BEGIN PUBLIC KEY-----(\r?\n)([A-Za-z0-9+/=]{60})\1-----END PUBLIC KEY-----(?:\1)?$/;
+const STRICT_PKCS8_PRIVATE_KEY_PEM_CAPTURE_RE =
+  /^-----BEGIN PRIVATE KEY-----(\r?\n)([A-Za-z0-9+/=]{64})\1-----END PRIVATE KEY-----(?:\1)?$/;
 const PRIVATE_KEY_PEM_HEADER_RE = /-----BEGIN\b[^-]*PRIVATE KEY-----/i;
 const STRICT_CANONICAL_BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function decodeStrictPemDer(
+  pem: string,
+  captureRe: RegExp,
+  expectedHeaderLabel: string,
+  contextLabel: string,
+): Buffer {
+  const match = captureRe.exec(pem);
+  if (!match) {
+    throw new KeyError(
+      `${contextLabel} must contain a single canonical ${expectedHeaderLabel} PEM block`,
+    );
+  }
+  const b64 = match[2] ?? '';
+  if (b64.length === 0 || b64.length % 4 !== 0 || !STRICT_CANONICAL_BASE64_RE.test(b64)) {
+    throw new KeyError(`${contextLabel} contains non-canonical Base64 PEM body`);
+  }
+  const rawDer = Buffer.from(b64, 'base64');
+  if (rawDer.length === 0 || rawDer.toString('base64') !== b64) {
+    throw new KeyError(
+      `${contextLabel} contains non-canonical Base64 encoding or trailing padding bits`,
+    );
+  }
+  return rawDer;
+}
 
 function parseStrictEd25519PublicKeyPem(pem: string, contextLabel: string): crypto.KeyObject {
   if (PRIVATE_KEY_PEM_HEADER_RE.test(pem)) {
@@ -373,15 +403,16 @@ function parseStrictEd25519PublicKeyPem(pem: string, contextLabel: string): cryp
       `${contextLabel} must be an SPKI PUBLIC KEY PEM, not a PRIVATE KEY`,
     );
   }
-  if (!STRICT_SPKI_PEM_RE.test(pem)) {
-    throw new KeyError(
-      `${contextLabel} must contain a single SPKI -----BEGIN PUBLIC KEY----- PEM block`,
-    );
-  }
+  const rawDer = decodeStrictPemDer(
+    pem,
+    STRICT_SPKI_PEM_CAPTURE_RE,
+    'SPKI -----BEGIN PUBLIC KEY-----',
+    contextLabel,
+  );
 
   let keyObj: crypto.KeyObject;
   try {
-    keyObj = crypto.createPublicKey({ key: pem, format: 'pem', type: 'spki' });
+    keyObj = crypto.createPublicKey({ key: rawDer, format: 'der', type: 'spki' });
   } catch (err) {
     throw new KeyError(`Invalid public key PEM in ${contextLabel}: ${(err as Error).message}`);
   }
@@ -392,7 +423,45 @@ function parseStrictEd25519PublicKeyPem(pem: string, contextLabel: string): cryp
     );
   }
 
+  const canonicalDer = keyObj.export({ type: 'spki', format: 'der' });
+  if (!rawDer.equals(canonicalDer)) {
+    throw new KeyError(
+      `${contextLabel} DER encoding is non-canonical or contains trailing bytes`,
+    );
+  }
+
   return keyObj;
+}
+
+function parseStrictEd25519PrivateKeyPem(pem: string, contextLabel: string): crypto.KeyObject {
+  const rawDer = decodeStrictPemDer(
+    pem,
+    STRICT_PKCS8_PRIVATE_KEY_PEM_CAPTURE_RE,
+    'PKCS#8 -----BEGIN PRIVATE KEY-----',
+    contextLabel,
+  );
+
+  let privateKey: crypto.KeyObject;
+  try {
+    privateKey = crypto.createPrivateKey({ key: rawDer, format: 'der', type: 'pkcs8' });
+  } catch (err) {
+    throw new KeyError(`Invalid private key PEM in ${contextLabel}: ${(err as Error).message}`);
+  }
+
+  if (privateKey.type !== 'private' || privateKey.asymmetricKeyType !== 'ed25519') {
+    throw new KeyError(
+      `${contextLabel} must be an Ed25519 private key (found ${privateKey.asymmetricKeyType ?? 'unknown'})`,
+    );
+  }
+
+  const canonicalDer = privateKey.export({ type: 'pkcs8', format: 'der' });
+  if (!rawDer.equals(canonicalDer)) {
+    throw new KeyError(
+      `${contextLabel} DER encoding is non-canonical or contains trailing bytes`,
+    );
+  }
+
+  return privateKey;
 }
 
 export function computePublicKeyFingerprint(publicKey: crypto.KeyObject | string): string {
@@ -443,24 +512,7 @@ export async function loadPrivateKey(keyPath: string): Promise<{
     throw new KeyError(`Failed to read private key file "${keyPath}": ${(err as Error).message}`);
   }
 
-  if (!STRICT_PKCS8_PRIVATE_KEY_PEM_RE.test(pem)) {
-    throw new KeyError(
-      `Private key file "${keyPath}" must contain a single PKCS#8 -----BEGIN PRIVATE KEY----- PEM block`,
-    );
-  }
-
-  let privateKey: crypto.KeyObject;
-  try {
-    privateKey = crypto.createPrivateKey({ key: pem, format: 'pem', type: 'pkcs8' });
-  } catch (err) {
-    throw new KeyError(`Invalid private key PEM in "${keyPath}": ${(err as Error).message}`);
-  }
-
-  if (privateKey.asymmetricKeyType !== 'ed25519') {
-    throw new KeyError(
-      `Private key in "${keyPath}" must be Ed25519 (found ${privateKey.asymmetricKeyType ?? 'unknown'})`,
-    );
-  }
+  const privateKey = parseStrictEd25519PrivateKeyPem(pem, `Private key file "${keyPath}"`);
 
   const publicKey = crypto.createPublicKey(privateKey);
   const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
@@ -544,6 +596,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const FORBIDDEN_OWN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ALLOWED_ENVELOPE_KEYS = new Set(['schemaVersion', 'report', 'signature']);
 const ALLOWED_SIGNATURE_KEYS = new Set([
   'algorithm',
@@ -552,6 +605,79 @@ const ALLOWED_SIGNATURE_KEYS = new Set([
   'publicKeyFingerprintSha256',
   'payloadSha256',
   'valueBase64',
+]);
+const ALLOWED_REPORT_KEYS = new Set([
+  'tool',
+  'drillId',
+  'timestampUtc',
+  'label',
+  'status',
+  'frameworks',
+  'backup',
+  'environment',
+  'timing',
+  'restore',
+  'inventory',
+  'assertions',
+  'signing',
+]);
+const ALLOWED_TOOL_KEYS = new Set(['name', 'version']);
+const ALLOWED_BACKUP_KEYS = new Set([
+  'fileName',
+  'sizeBytes',
+  'sha256',
+  'detectedFormat',
+  'formatUsed',
+]);
+const ALLOWED_ENVIRONMENT_KEYS = new Set([
+  'pgImage',
+  'postgresVersion',
+  'networkMode',
+  'containerDestroyed',
+  'keepContainer',
+]);
+const ALLOWED_TIMING_KEYS = new Set([
+  'bootDurationMs',
+  'restoreDurationMs',
+  'verificationDurationMs',
+  'rtoMs',
+  'rtoTargetMs',
+  'rtoWithinTarget',
+]);
+const ALLOWED_RESTORE_KEYS = new Set([
+  'success',
+  'exitCode',
+  'errorSummary',
+  'tool',
+  'flags',
+  'exitOnError',
+  'noOwner',
+  'noPrivileges',
+  'diagnostics',
+]);
+const ALLOWED_DIAGNOSTIC_KEYS = new Set(['code', 'hint']);
+const ALLOWED_INVENTORY_KEYS = new Set([
+  'schemaCount',
+  'tableCount',
+  'emptyTableCount',
+  'totalRows',
+  'tables',
+  'extensions',
+]);
+const ALLOWED_TABLE_KEYS = new Set(['schema', 'table', 'columnCount', 'rowCount']);
+const ALLOWED_EXTENSION_KEYS = new Set(['name', 'version', 'schema']);
+const ALLOWED_ASSERTION_KEYS = new Set([
+  'type',
+  'name',
+  'passed',
+  'expected',
+  'actual',
+  'detail',
+]);
+const ALLOWED_SIGNING_KEYS = new Set([
+  'keyMode',
+  'algorithm',
+  'publicKeyFingerprintSha256',
 ]);
 const ALLOWED_BACKUP_FORMATS = new Set(['custom', 'tar', 'plain', 'plain-gz']);
 const ALLOWED_RESTORE_TOOLS = new Set(['pg_restore', 'psql']);
@@ -563,17 +689,96 @@ const ALLOWED_DIAGNOSTIC_CODES = new Set([
   'pg_version_mismatch',
 ]);
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const STRICT_ISO_UTC_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
+const ROW_ASSERTION_EXPECTED_RE = /^(>=|<=|==|>|<)\s+(\d+)$/;
+const RTO_ASSERTION_EXPECTED_RE = /^<=\s+(\d+)\s+ms$/;
+const SQL_FALSY_VALUES = new Set([
+  '',
+  'f',
+  'false',
+  '0',
+  'no',
+  'off',
+  'null',
+  'nan',
+  '+nan',
+  '-nan',
+  'infinity',
+  '+infinity',
+  '-infinity',
+]);
+const SQL_NUMERIC_LITERAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function isSqlNumericNonZero(value: string): boolean {
+  const expIdx = value.search(/[eE]/);
+  const mantissa = expIdx === -1 ? value : value.slice(0, expIdx);
+  return /[1-9]/.test(mantissa);
+}
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
-function isNonNegativeFiniteNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+function isNonEmptyTrimmedString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
 }
 
 function isNonNegativeSafeInt(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function isStrictIso8601UtcTimestamp(value: string): boolean {
+  const m = STRICT_ISO_UTC_RE.exec(value);
+  if (!m) {
+    return false;
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  return (
+    Number.isFinite(dt.getTime()) &&
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day &&
+    dt.getUTCHours() === hour &&
+    dt.getUTCMinutes() === minute &&
+    dt.getUTCSeconds() === second
+  );
+}
+
+function checkAllowedOwnKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  context: string,
+  errors: string[],
+): void {
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    if (FORBIDDEN_OWN_KEYS.has(key) || !allowed.has(key)) {
+      errors.push(`Unexpected property "${stripUnsafeControlAndBidi(key)}" in ${context}`);
+    }
+  }
 }
 
 function validateBackupCertReportSchemaAndInvariants(
@@ -581,10 +786,13 @@ function validateBackupCertReportSchemaAndInvariants(
   status: 'PASS' | 'FAIL' | null,
   errors: string[],
 ): void {
+  checkAllowedOwnKeys(report, ALLOWED_REPORT_KEYS, 'report', errors);
+
   // tool
   if (!isPlainObject(report.tool)) {
     errors.push('report.tool is missing or invalid');
   } else {
+    checkAllowedOwnKeys(report.tool, ALLOWED_TOOL_KEYS, 'report.tool', errors);
     if (!isNonEmptyString(report.tool.name)) {
       errors.push('report.tool.name must be a non-empty string');
     }
@@ -597,8 +805,8 @@ function validateBackupCertReportSchemaAndInvariants(
   if (!isNonEmptyString(report.drillId)) {
     errors.push('report.drillId must be a non-empty string');
   }
-  if (!isNonEmptyString(report.timestampUtc)) {
-    errors.push('report.timestampUtc must be a non-empty string');
+  if (typeof report.timestampUtc !== 'string' || !isStrictIso8601UtcTimestamp(report.timestampUtc)) {
+    errors.push('report.timestampUtc must be a valid ISO-8601 UTC timestamp');
   }
   if (report.label !== null && typeof report.label !== 'string') {
     errors.push('report.label must be a string or null');
@@ -617,14 +825,18 @@ function validateBackupCertReportSchemaAndInvariants(
   }
 
   // backup
+  let validBackupFormatUsed: string | null = null;
   if (!isPlainObject(report.backup)) {
     errors.push('report.backup is missing or invalid');
   } else {
+    checkAllowedOwnKeys(report.backup, ALLOWED_BACKUP_KEYS, 'report.backup', errors);
     if (!isNonEmptyString(report.backup.fileName)) {
       errors.push('report.backup.fileName must be a non-empty string');
     }
     if (!isNonNegativeSafeInt(report.backup.sizeBytes)) {
       errors.push('report.backup.sizeBytes must be a non-negative safe integer');
+    } else if (status === 'PASS' && report.backup.sizeBytes === 0) {
+      errors.push('Report status is "PASS" but report.backup.sizeBytes is 0');
     }
     if (typeof report.backup.sha256 !== 'string' || !SHA256_HEX_RE.test(report.backup.sha256)) {
       errors.push('report.backup.sha256 must be a 64-character lowercase hex SHA-256 digest');
@@ -640,6 +852,8 @@ function validateBackupCertReportSchemaAndInvariants(
       !ALLOWED_BACKUP_FORMATS.has(report.backup.formatUsed)
     ) {
       errors.push('report.backup.formatUsed must be a supported backup format');
+    } else {
+      validBackupFormatUsed = report.backup.formatUsed;
     }
   }
 
@@ -647,8 +861,12 @@ function validateBackupCertReportSchemaAndInvariants(
   if (!isPlainObject(report.environment)) {
     errors.push('report.environment is missing or invalid');
   } else {
-    if (!isNonEmptyString(report.environment.pgImage)) {
-      errors.push('report.environment.pgImage must be a non-empty string');
+    checkAllowedOwnKeys(report.environment, ALLOWED_ENVIRONMENT_KEYS, 'report.environment', errors);
+    if (
+      typeof report.environment.pgImage !== 'string' ||
+      !isValidDockerImageRef(report.environment.pgImage)
+    ) {
+      errors.push('report.environment.pgImage must be a valid Docker image reference');
     }
     if (
       report.environment.postgresVersion !== null &&
@@ -674,29 +892,34 @@ function validateBackupCertReportSchemaAndInvariants(
   }
 
   // timing
+  let validatedRtoMs: number | null = null;
+  let validatedRtoTargetMs: number | null | undefined = undefined;
   if (!isPlainObject(report.timing)) {
     errors.push('report.timing is missing or invalid');
   } else {
-    if (!isNonNegativeFiniteNumber(report.timing.bootDurationMs)) {
-      errors.push('report.timing.bootDurationMs must be a non-negative finite number');
+    checkAllowedOwnKeys(report.timing, ALLOWED_TIMING_KEYS, 'report.timing', errors);
+    if (!isNonNegativeSafeInt(report.timing.bootDurationMs)) {
+      errors.push('report.timing.bootDurationMs must be a non-negative safe integer');
     }
-    if (!isNonNegativeFiniteNumber(report.timing.restoreDurationMs)) {
-      errors.push('report.timing.restoreDurationMs must be a non-negative finite number');
+    if (!isNonNegativeSafeInt(report.timing.restoreDurationMs)) {
+      errors.push('report.timing.restoreDurationMs must be a non-negative safe integer');
     }
-    if (!isNonNegativeFiniteNumber(report.timing.verificationDurationMs)) {
-      errors.push('report.timing.verificationDurationMs must be a non-negative finite number');
+    if (!isNonNegativeSafeInt(report.timing.verificationDurationMs)) {
+      errors.push('report.timing.verificationDurationMs must be a non-negative safe integer');
     }
-    const rtoMsValid = isNonNegativeFiniteNumber(report.timing.rtoMs);
+    const rtoMsValid = isNonNegativeSafeInt(report.timing.rtoMs);
     if (!rtoMsValid) {
-      errors.push('report.timing.rtoMs must be a non-negative finite number');
+      errors.push('report.timing.rtoMs must be a non-negative safe integer');
+    } else {
+      validatedRtoMs = report.timing.rtoMs as number;
     }
     const rtoTargetMs = report.timing.rtoTargetMs;
     const rtoWithinTarget = report.timing.rtoWithinTarget;
-    const rtoTargetValid =
-      rtoTargetMs === null ||
-      (typeof rtoTargetMs === 'number' && Number.isFinite(rtoTargetMs) && rtoTargetMs > 0);
+    const rtoTargetValid = rtoTargetMs === null || isPositiveSafeInt(rtoTargetMs);
     if (!rtoTargetValid) {
-      errors.push('report.timing.rtoTargetMs must be a positive finite number or null');
+      errors.push('report.timing.rtoTargetMs must be a positive safe integer or null');
+    } else {
+      validatedRtoTargetMs = rtoTargetMs;
     }
     if (rtoWithinTarget !== null && typeof rtoWithinTarget !== 'boolean') {
       errors.push('report.timing.rtoWithinTarget must be a boolean or null');
@@ -729,6 +952,7 @@ function validateBackupCertReportSchemaAndInvariants(
   if (!isPlainObject(report.restore)) {
     errors.push('report.restore is missing or invalid');
   } else {
+    checkAllowedOwnKeys(report.restore, ALLOWED_RESTORE_KEYS, 'report.restore', errors);
     if (typeof report.restore.success !== 'boolean') {
       errors.push('report.restore.success must be a boolean');
     } else if (status === 'PASS' && report.restore.success !== true) {
@@ -744,12 +968,27 @@ function validateBackupCertReportSchemaAndInvariants(
     }
     if (report.restore.errorSummary !== null && typeof report.restore.errorSummary !== 'string') {
       errors.push('report.restore.errorSummary must be a string or null');
-    }
-    if (
-      report.restore.tool !== undefined &&
-      (typeof report.restore.tool !== 'string' || !ALLOWED_RESTORE_TOOLS.has(report.restore.tool))
+    } else if (
+      status === 'PASS' &&
+      typeof report.restore.errorSummary === 'string' &&
+      report.restore.errorSummary.length > 0
     ) {
-      errors.push('report.restore.tool must be "pg_restore" or "psql" when present');
+      errors.push('Report status is "PASS" but report.restore.errorSummary is non-empty');
+    }
+    if (report.restore.tool !== undefined) {
+      if (typeof report.restore.tool !== 'string' || !ALLOWED_RESTORE_TOOLS.has(report.restore.tool)) {
+        errors.push('report.restore.tool must be "pg_restore" or "psql" when present');
+      } else if (validBackupFormatUsed !== null) {
+        const expectedTool =
+          validBackupFormatUsed === 'plain' || validBackupFormatUsed === 'plain-gz'
+            ? 'psql'
+            : 'pg_restore';
+        if (report.restore.tool !== expectedTool) {
+          errors.push(
+            `report.restore.tool "${report.restore.tool}" is incompatible with report.backup.formatUsed "${validBackupFormatUsed}" (expected "${expectedTool}")`,
+          );
+        }
+      }
     }
     if (report.restore.flags !== undefined) {
       if (!Array.isArray(report.restore.flags)) {
@@ -763,8 +1002,12 @@ function validateBackupCertReportSchemaAndInvariants(
         }
       }
     }
-    if (report.restore.exitOnError !== undefined && typeof report.restore.exitOnError !== 'boolean') {
-      errors.push('report.restore.exitOnError must be a boolean when present');
+    if (report.restore.exitOnError !== undefined) {
+      if (typeof report.restore.exitOnError !== 'boolean') {
+        errors.push('report.restore.exitOnError must be a boolean when present');
+      } else if (status === 'PASS' && report.restore.exitOnError !== true) {
+        errors.push('Report status is "PASS" but report.restore.exitOnError is not true');
+      }
     }
     if (report.restore.noOwner !== undefined && typeof report.restore.noOwner !== 'boolean') {
       errors.push('report.restore.noOwner must be a boolean when present');
@@ -779,6 +1022,9 @@ function validateBackupCertReportSchemaAndInvariants(
       if (!Array.isArray(report.restore.diagnostics)) {
         errors.push('report.restore.diagnostics must be an array when present');
       } else {
+        if (status === 'PASS' && report.restore.diagnostics.length > 0) {
+          errors.push('Report status is "PASS" but report.restore.diagnostics is non-empty');
+        }
         for (let i = 0; i < report.restore.diagnostics.length; i++) {
           const diag = report.restore.diagnostics[i];
           if (
@@ -790,6 +1036,12 @@ function validateBackupCertReportSchemaAndInvariants(
             errors.push(`report.restore.diagnostics[${i}] is invalid`);
             break;
           }
+          checkAllowedOwnKeys(
+            diag,
+            ALLOWED_DIAGNOSTIC_KEYS,
+            `report.restore.diagnostics[${i}]`,
+            errors,
+          );
         }
       }
     }
@@ -799,6 +1051,7 @@ function validateBackupCertReportSchemaAndInvariants(
   if (!isPlainObject(report.inventory)) {
     errors.push('report.inventory is missing or invalid');
   } else {
+    checkAllowedOwnKeys(report.inventory, ALLOWED_INVENTORY_KEYS, 'report.inventory', errors);
     const schemaCountValid = isNonNegativeSafeInt(report.inventory.schemaCount);
     if (!schemaCountValid) {
       errors.push('report.inventory.schemaCount must be a non-negative safe integer');
@@ -830,8 +1083,8 @@ function validateBackupCertReportSchemaAndInvariants(
         const tbl = report.inventory.tables[i];
         if (
           !isPlainObject(tbl) ||
-          typeof tbl.schema !== 'string' ||
-          typeof tbl.table !== 'string' ||
+          !isNonEmptyTrimmedString(tbl.schema) ||
+          !isNonEmptyTrimmedString(tbl.table) ||
           !isNonNegativeSafeInt(tbl.columnCount) ||
           !isNonNegativeSafeInt(tbl.rowCount)
         ) {
@@ -839,6 +1092,7 @@ function validateBackupCertReportSchemaAndInvariants(
           tablesValid = false;
           break;
         }
+        checkAllowedOwnKeys(tbl, ALLOWED_TABLE_KEYS, `report.inventory.tables[${i}]`, errors);
         if (computedTotalRows > Number.MAX_SAFE_INTEGER - tbl.rowCount) {
           computedTotalRowsSafe = false;
         } else {
@@ -894,13 +1148,19 @@ function validateBackupCertReportSchemaAndInvariants(
           const ext = report.inventory.extensions[i];
           if (
             !isPlainObject(ext) ||
-            typeof ext.name !== 'string' ||
+            !isNonEmptyTrimmedString(ext.name) ||
             typeof ext.version !== 'string' ||
-            (ext.schema !== null && typeof ext.schema !== 'string')
+            (ext.schema !== null && !isNonEmptyTrimmedString(ext.schema))
           ) {
             errors.push(`report.inventory.extensions[${i}] is invalid`);
             break;
           }
+          checkAllowedOwnKeys(
+            ext,
+            ALLOWED_EXTENSION_KEYS,
+            `report.inventory.extensions[${i}]`,
+            errors,
+          );
         }
       }
     }
@@ -917,9 +1177,9 @@ function validateBackupCertReportSchemaAndInvariants(
         !isPlainObject(a) ||
         typeof a.type !== 'string' ||
         !ALLOWED_ASSERTION_TYPES.has(a.type) ||
-        typeof a.name !== 'string' ||
+        !isNonEmptyTrimmedString(a.name) ||
         typeof a.passed !== 'boolean' ||
-        typeof a.expected !== 'string' ||
+        !isNonEmptyTrimmedString(a.expected) ||
         !(
           a.actual === null ||
           typeof a.actual === 'string' ||
@@ -930,6 +1190,92 @@ function validateBackupCertReportSchemaAndInvariants(
         errors.push(`report.assertions[${i}] is invalid`);
         break;
       }
+      checkAllowedOwnKeys(a, ALLOWED_ASSERTION_KEYS, `report.assertions[${i}]`, errors);
+
+      if (a.type === 'rows') {
+        const expMatch = ROW_ASSERTION_EXPECTED_RE.exec(a.expected);
+        const expectedCount = expMatch ? Number(expMatch[2]) : NaN;
+        if (!expMatch || !isNonNegativeSafeInt(expectedCount)) {
+          errors.push(`report.assertions[${i}] has invalid rows expected specification`);
+        } else if (a.actual === null) {
+          if (a.passed) {
+            errors.push(`report.assertions[${i}] passed=true contradicts actual=null`);
+          }
+        } else if (!isNonNegativeSafeInt(a.actual)) {
+          errors.push(`report.assertions[${i}] rows actual must be a non-negative safe integer or null`);
+        } else {
+          const op = expMatch[1];
+          let evaluated = false;
+          switch (op) {
+            case '>=':
+              evaluated = a.actual >= expectedCount;
+              break;
+            case '==':
+              evaluated = a.actual === expectedCount;
+              break;
+            case '>':
+              evaluated = a.actual > expectedCount;
+              break;
+            case '<=':
+              evaluated = a.actual <= expectedCount;
+              break;
+            case '<':
+              evaluated = a.actual < expectedCount;
+              break;
+          }
+          if (evaluated !== a.passed) {
+            errors.push(
+              `report.assertions[${i}] passed=${a.passed} contradicts rows evaluation (${a.actual} ${op} ${expectedCount})`,
+            );
+          }
+        }
+      } else if (a.type === 'rto') {
+        const rtoMatch = RTO_ASSERTION_EXPECTED_RE.exec(a.expected);
+        const targetMs = rtoMatch ? Number(rtoMatch[1]) : NaN;
+        if (!rtoMatch || !isPositiveSafeInt(targetMs)) {
+          errors.push(`report.assertions[${i}] has invalid rto expected specification`);
+        } else if (!isNonNegativeSafeInt(a.actual)) {
+          errors.push(`report.assertions[${i}] rto actual must be a non-negative safe integer`);
+        } else {
+          if ((a.actual <= targetMs) !== a.passed) {
+            errors.push(
+              `report.assertions[${i}] passed=${a.passed} contradicts rto evaluation (${a.actual} <= ${targetMs})`,
+            );
+          }
+          if (
+            validatedRtoTargetMs !== undefined &&
+            (validatedRtoTargetMs === null ||
+              targetMs !== validatedRtoTargetMs ||
+              (validatedRtoMs !== null && a.actual !== validatedRtoMs))
+          ) {
+            errors.push(`report.assertions[${i}] is inconsistent with report.timing RTO values`);
+          }
+        }
+      } else if (a.type === 'sql') {
+        if (a.actual === null) {
+          if (a.passed) {
+            errors.push(`report.assertions[${i}] passed=true contradicts actual=null`);
+          }
+        } else if (typeof a.actual !== 'string') {
+          errors.push(`report.assertions[${i}] sql actual must be a string or null`);
+        } else {
+          const cleaned = a.actual.trim();
+          const lowered = cleaned.toLowerCase();
+          const isFalsy =
+            SQL_FALSY_VALUES.has(lowered) ||
+            (SQL_NUMERIC_LITERAL_RE.test(cleaned) && !isSqlNumericNonZero(cleaned));
+          if (isFalsy && a.passed) {
+            errors.push(
+              `report.assertions[${i}] passed=true contradicts falsy SQL actual value`,
+            );
+          } else if (!isFalsy && !a.actual.endsWith('...') && !a.passed) {
+            errors.push(
+              `report.assertions[${i}] passed=false contradicts truthy SQL actual value`,
+            );
+          }
+        }
+      }
+
       if (!a.passed) {
         hasFailedAssertion = true;
       }
@@ -984,17 +1330,8 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
     );
   }
 
-  for (const key of Object.keys(envelope)) {
-    if (!ALLOWED_ENVELOPE_KEYS.has(key)) {
-      errors.push(`Unexpected property "${stripUnsafeControlAndBidi(key)}" in report envelope`);
-    }
-  }
-
-  for (const key of Object.keys(signature)) {
-    if (!ALLOWED_SIGNATURE_KEYS.has(key)) {
-      errors.push(`Unexpected property "${stripUnsafeControlAndBidi(key)}" in signature block`);
-    }
-  }
+  checkAllowedOwnKeys(envelope, ALLOWED_ENVELOPE_KEYS, 'report envelope', errors);
+  checkAllowedOwnKeys(signature, ALLOWED_SIGNATURE_KEYS, 'signature block', errors);
 
   if (status === null) {
     const renderedStatus =
@@ -1037,6 +1374,7 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
   if (!isPlainObject(report.signing)) {
     errors.push('report.signing metadata block is missing or invalid');
   } else {
+    checkAllowedOwnKeys(report.signing, ALLOWED_SIGNING_KEYS, 'report.signing', errors);
     if (report.signing.algorithm !== 'Ed25519') {
       errors.push('report.signing.algorithm does not match "Ed25519"');
     }

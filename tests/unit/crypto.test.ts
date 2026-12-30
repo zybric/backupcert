@@ -19,6 +19,7 @@ import {
 } from '../../src/crypto.js';
 import { renderHtmlReport, renderMarkdownReport } from '../../src/renderers.js';
 import { BackupCertReport } from '../../src/types.js';
+import { buildAndSignVerificationReport } from '../../src/verify.js';
 
 function makeSampleReport(fingerprint: string): BackupCertReport {
   return {
@@ -719,10 +720,415 @@ describe('Ed25519 signing and verification', () => {
     failReport.restore.exitCode = 3;
     failReport.restore.errorSummary = 'ERROR: restore failed';
     failReport.assertions[0]!.passed = false;
+    failReport.assertions[0]!.actual = null;
     const validFail = signReport(failReport, pair.privateKey, 'provided');
     expect(verifySignedReport(validFail, pair.publicKeyPem).valid).toBe(true);
     expect(renderHtmlReport(validFail)).toContain('FAIL');
     expect(renderMarkdownReport(validFail)).toContain('`FAIL`');
+  });
+
+  it('rejects smuggled trailing DER, concatenated dual keys, non-canonical Base64 padding, and BOM/non-ASCII whitespace in Ed25519 PEMs (BC-R10-01)', async () => {
+    const kp1 = generateEd25519KeyPair();
+    const kp2 = generateEd25519KeyPair();
+    const report = makeSampleReport(kp1.publicKeyFingerprintSha256);
+    const envelope = signReport(report, kp1.privateKey, 'provided');
+
+    const spki1 = kp1.publicKey.export({ type: 'spki', format: 'der' });
+    const spki2 = kp2.publicKey.export({ type: 'spki', format: 'der' });
+    const pkcs8_1 = kp1.privateKey.export({ type: 'pkcs8', format: 'der' });
+    const pkcs8_2 = kp2.privateKey.export({ type: 'pkcs8', format: 'der' });
+
+    // Flip an unused trailing Base64 padding bit on canonical SPKI (44 bytes -> 60 b64 chars ending in '=')
+    const canonicalPubB64 = spki1.toString('base64');
+    expect(canonicalPubB64.endsWith('=')).toBe(true);
+    const b64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const lastDataIdx = canonicalPubB64.length - 2;
+    const origCharIdx = b64Alphabet.indexOf(canonicalPubB64[lastDataIdx]!);
+    const nonCanonicalPubB64 =
+      canonicalPubB64.slice(0, lastDataIdx) +
+      b64Alphabet[origCharIdx ^ 1]! +
+      canonicalPubB64.slice(lastDataIdx + 1);
+    expect(Buffer.from(nonCanonicalPubB64, 'base64').equals(spki1)).toBe(true);
+    expect(Buffer.from(nonCanonicalPubB64, 'base64').toString('base64')).not.toBe(nonCanonicalPubB64);
+
+    const wrapPub = (b64: string) =>
+      `-----BEGIN PUBLIC KEY-----\n${b64}\n-----END PUBLIC KEY-----\n`;
+    const wrapPriv = (b64: string) =>
+      `-----BEGIN PRIVATE KEY-----\n${b64}\n-----END PRIVATE KEY-----\n`;
+
+    const canonicalPrivB64 = pkcs8_1.toString('base64');
+    const wsPayload = ' \t\n'.repeat(1366); // > 4 KiB whitespace payload
+
+    const badPubPems: Array<[string, string]> = [
+      ['concatenated dual SPKI + trailing bytes', wrapPub(Buffer.concat([spki1, spki2, Buffer.from('SMUGGLED')]).toString('base64'))],
+      ['trailing DER garbage', wrapPub(Buffer.concat([spki1, Buffer.from([0x00, 0x01, 0x02])]).toString('base64'))],
+      ['non-canonical Base64 padding bit', wrapPub(nonCanonicalPubB64)],
+      ['leading UTF-8 BOM', `\ufeff${kp1.publicKeyPem}`],
+      ['trailing UTF-8 BOM', `${kp1.publicKeyPem}\ufeff`],
+      ['leading NBSP', `\u00a0${kp1.publicKeyPem}`],
+      ['leading U+2028 line separator', `\u2028${kp1.publicKeyPem}`],
+      ['trailing U+2029 paragraph separator', `${kp1.publicKeyPem}\u2029`],
+      ['blank line inside PEM body', `-----BEGIN PUBLIC KEY-----\n${canonicalPubB64.slice(0, 20)}\n\n${canonicalPubB64.slice(20)}\n-----END PUBLIC KEY-----\n`],
+      ['missing Base64 padding', wrapPub(canonicalPubB64.replace(/=+$/, ''))],
+      ['leading 4 KiB whitespace smuggling', `${wsPayload}${kp1.publicKeyPem}`],
+      ['trailing 4 KiB whitespace smuggling', `${kp1.publicKeyPem}${wsPayload}`],
+      ['mixed CRLF and LF newlines', `-----BEGIN PUBLIC KEY-----\r\n${canonicalPubB64}\n-----END PUBLIC KEY-----\r\n`],
+      ['mixed LF and CRLF trailing newline', `-----BEGIN PUBLIC KEY-----\n${canonicalPubB64}\n-----END PUBLIC KEY-----\r\n`],
+      ['double trailing LF newline', `${kp1.publicKeyPem}\n`],
+      ['double trailing CRLF newline', `${kp1.publicKeyPem.replace(/\r?\n/g, '\r\n')}\r\n`],
+      ['30+30 line-wrapped SPKI body', `-----BEGIN PUBLIC KEY-----\n${canonicalPubB64.slice(0, 30)}\n${canonicalPubB64.slice(30)}\n-----END PUBLIC KEY-----\n`],
+      ['60 single-char lines SPKI body', `-----BEGIN PUBLIC KEY-----\n${canonicalPubB64.split('').join('\n')}\n-----END PUBLIC KEY-----\n`],
+    ];
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-r10-01-'));
+    try {
+      for (const [label, badPem] of badPubPems) {
+        // 1. Embedded signature.publicKeyPem with pinned key and without pinned key
+        const tampered = structuredClone(envelope);
+        tampered.signature.publicKeyPem = badPem;
+        const pinnedRes = verifySignedReport(tampered, kp1.publicKeyPem);
+        expect(pinnedRes.valid, `pinned verifySignedReport: ${label}`).toBe(false);
+        const unpinnedRes = verifySignedReport(tampered);
+        expect(unpinnedRes.valid, `unpinned verifySignedReport: ${label}`).toBe(false);
+
+        // 2. Pinned key itself & computePublicKeyFingerprint
+        expect(() => verifySignedReport(envelope, badPem), `pinned arg: ${label}`).toThrow(KeyError);
+        expect(() => computePublicKeyFingerprint(badPem), `fingerprint: ${label}`).toThrow(KeyError);
+
+        // 3. loadPublicKey from disk
+        const pubFile = path.join(tmpDir, `${label.replace(/[^a-z0-9]/gi, '_')}.pub`);
+        await fsp.writeFile(pubFile, badPem, 'utf8');
+        await expect(loadPublicKey(pubFile), `loadPublicKey: ${label}`).rejects.toThrow(KeyError);
+      }
+
+      // Private key strict validation (trailing DER, dual PKCS#8, BOM, NBSP, whitespace/mixed EOL/wrapping)
+      const badPrivPems: Array<[string, string]> = [
+        ['concatenated dual PKCS#8', wrapPriv(Buffer.concat([pkcs8_1, pkcs8_2]).toString('base64'))],
+        ['trailing DER garbage', wrapPriv(Buffer.concat([pkcs8_1, Buffer.from('JUNK')]).toString('base64'))],
+        ['leading UTF-8 BOM', `\ufeff${kp1.privateKeyPem}`],
+        ['leading NBSP', `\u00a0${kp1.privateKeyPem}`],
+        ['leading 4 KiB whitespace smuggling', `${wsPayload}${kp1.privateKeyPem}`],
+        ['trailing 4 KiB whitespace smuggling', `${kp1.privateKeyPem}${wsPayload}`],
+        ['mixed CRLF and LF newlines', `-----BEGIN PRIVATE KEY-----\r\n${canonicalPrivB64}\n-----END PRIVATE KEY-----\r\n`],
+        ['double trailing LF newline', `${kp1.privateKeyPem}\n`],
+        ['32+32 line-wrapped PKCS#8 body', `-----BEGIN PRIVATE KEY-----\n${canonicalPrivB64.slice(0, 32)}\n${canonicalPrivB64.slice(32)}\n-----END PRIVATE KEY-----\n`],
+        ['64 single-char lines PKCS#8 body', `-----BEGIN PRIVATE KEY-----\n${canonicalPrivB64.split('').join('\n')}\n-----END PRIVATE KEY-----\n`],
+      ];
+      for (const [label, badPrivPem] of badPrivPems) {
+        const privFile = path.join(tmpDir, `priv_${label.replace(/[^a-z0-9]/gi, '_')}.key`);
+        await fsp.writeFile(privFile, badPrivPem, 'utf8');
+        await expect(loadPrivateKey(privFile), `loadPrivateKey: ${label}`).rejects.toThrow(KeyError);
+      }
+
+      // Positive: canonical LF, CRLF, and no-trailing-newline Ed25519 public and private PEMs continue to pass
+      const validPubVariants: Array<[string, string]> = [
+        ['valid-lf.pub', kp1.publicKeyPem],
+        ['valid-crlf.pub', kp1.publicKeyPem.replace(/\r?\n/g, '\r\n')],
+        ['valid-no-eol.pub', kp1.publicKeyPem.replace(/\r?\n$/, '')],
+        ['valid-crlf-no-eol.pub', kp1.publicKeyPem.replace(/\r?\n$/, '').replace(/\n/g, '\r\n')],
+      ];
+      for (const [name, pem] of validPubVariants) {
+        const pubFile = path.join(tmpDir, name);
+        await fsp.writeFile(pubFile, pem, 'utf8');
+        expect((await loadPublicKey(pubFile)).publicKeyFingerprintSha256, name).toBe(
+          kp1.publicKeyFingerprintSha256,
+        );
+        const variantEnv = structuredClone(envelope);
+        variantEnv.signature.publicKeyPem = pem;
+        expect(verifySignedReport(variantEnv, pem).valid, name).toBe(true);
+      }
+
+      const validPrivVariants: Array<[string, string]> = [
+        ['valid-lf.key', kp1.privateKeyPem],
+        ['valid-crlf.key', kp1.privateKeyPem.replace(/\r?\n/g, '\r\n')],
+        ['valid-no-eol.key', kp1.privateKeyPem.replace(/\r?\n$/, '')],
+        ['valid-crlf-no-eol.key', kp1.privateKeyPem.replace(/\r?\n$/, '').replace(/\n/g, '\r\n')],
+      ];
+      for (const [name, pem] of validPrivVariants) {
+        const privFile = path.join(tmpDir, name);
+        await fsp.writeFile(privFile, pem, 'utf8');
+        expect((await loadPrivateKey(privFile)).publicKeyFingerprintSha256, name).toBe(
+          kp1.publicKeyFingerprintSha256,
+        );
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects self-contradictory PASS invariants, unvalidated schema fields, assertion contradictions, and extra/__proto__ properties (BC-R10-02)', () => {
+    const pair = generateEd25519KeyPair();
+    const signAndVerify = (mutate: (r: BackupCertReport) => void) => {
+      const r = makeSampleReport(pair.publicKeyFingerprintSha256);
+      mutate(r);
+      return verifySignedReport(signReport(r, pair.privateKey, 'provided'), pair.publicKeyPem);
+    };
+
+    // 1. PASS invariants: sizeBytes === 0, exitOnError === false, non-empty errorSummary, non-empty diagnostics
+    expect(signAndVerify((r) => { r.backup.sizeBytes = 0; }).valid).toBe(false);
+    expect(signAndVerify((r) => { r.restore.exitOnError = false; }).valid).toBe(false);
+    expect(signAndVerify((r) => { r.restore.errorSummary = 'FATAL: restore aborted'; }).valid).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        r.restore.diagnostics = [{ code: 'pg_version_mismatch', hint: 'mismatch' }];
+      }).valid,
+    ).toBe(false);
+
+    // 2. Incompatible (restore.tool, backup.formatUsed) pairings
+    expect(
+      signAndVerify((r) => {
+        r.backup.formatUsed = 'custom';
+        r.restore.tool = 'psql';
+      }).valid,
+    ).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        r.backup.formatUsed = 'tar';
+        r.restore.tool = 'psql';
+      }).valid,
+    ).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        r.backup.formatUsed = 'plain';
+        r.restore.tool = 'pg_restore';
+      }).valid,
+    ).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        r.backup.formatUsed = 'plain-gz';
+        r.restore.tool = 'pg_restore';
+      }).valid,
+    ).toBe(false);
+
+    // 3. Invalid environment.pgImage (flag injection, ANSI, newlines, zero-width, BOM)
+    for (const badImg of [
+      '--privileged\x1b[31m\nfake',
+      'postgres:16\u200b',
+      'postgres:16\ufeff',
+      ' postgres:16 ',
+    ]) {
+      expect(signAndVerify((r) => { r.environment.pgImage = badImg; }).valid, badImg).toBe(false);
+    }
+
+    // 4. Invalid timestampUtc (garbage string, impossible calendar date Feb 30, month 13, Apr 31)
+    for (const badTs of [
+      'not-a-timestamp',
+      '2026-02-30T00:00:00.000Z',
+      '2026-04-31T00:00:00Z',
+      '2026-13-01T00:00:00Z',
+      '2026-01-01T25:00:00Z',
+      '2026-12-27',
+    ]) {
+      expect(signAndVerify((r) => { r.timestampUtc = badTs; }).valid, badTs).toBe(false);
+    }
+
+    // 5. Non-safe-integer timing values (floats and 1e308)
+    expect(signAndVerify((r) => { r.timing.bootDurationMs = 1.5; }).valid).toBe(false);
+    expect(signAndVerify((r) => { r.timing.restoreDurationMs = 1e308; }).valid).toBe(false);
+    expect(signAndVerify((r) => { r.timing.verificationDurationMs = 2.5; }).valid).toBe(false);
+    expect(signAndVerify((r) => { r.timing.rtoMs = 1800.5; }).valid).toBe(false);
+    expect(signAndVerify((r) => { r.timing.rtoTargetMs = 10000.5; }).valid).toBe(false);
+
+    // 6. Empty / whitespace-only inventory schema/table and extension name/schema
+    expect(signAndVerify((r) => { r.inventory.tables[0]!.schema = ''; }).valid).toBe(false);
+    expect(signAndVerify((r) => { r.inventory.tables[0]!.schema = '   '; }).valid).toBe(false);
+    expect(signAndVerify((r) => { r.inventory.tables[0]!.table = ''; }).valid).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        r.inventory.extensions = [{ name: '   ', version: '1.0', schema: 'public' }];
+      }).valid,
+    ).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        r.inventory.extensions = [{ name: 'pg_trgm', version: '1.0', schema: ' ' }];
+      }).valid,
+    ).toBe(false);
+
+    // 7. Contradictory assertions (rows, rto, sql)
+    expect(
+      signAndVerify((r) => {
+        r.assertions = [
+          { type: 'rows', name: 'public.users>=100', passed: true, expected: '>= 100', actual: 0, detail: 'ok' },
+        ];
+      }).valid,
+    ).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        r.assertions = [
+          { type: 'rows', name: 'public.users>=100', passed: true, expected: 'not-an-op', actual: 100, detail: 'ok' },
+        ];
+      }).valid,
+    ).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        r.assertions = [
+          { type: 'rows', name: 'public.users>=100', passed: true, expected: '>= 100', actual: null, detail: 'ok' },
+        ];
+      }).valid,
+    ).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        r.assertions = [
+          { type: 'rto', name: 'rto_target_seconds', passed: true, expected: '<= 1000 ms', actual: 1800, detail: 'ok' },
+        ];
+      }).valid,
+    ).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        r.assertions = [
+          { type: 'sql', name: 'chk', passed: true, expected: 'truthy or non-zero first column', actual: '0', detail: 'ok' },
+        ];
+      }).valid,
+    ).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        r.assertions = [
+          { type: 'sql', name: 'chk', passed: true, expected: 'truthy or non-zero first column', actual: null, detail: 'ok' },
+        ];
+      }).valid,
+    ).toBe(false);
+
+    // 8. Undeclared extra properties and own "__proto__" keys on report and nested sub-objects
+    expect(
+      signAndVerify((r) => {
+        (r as unknown as Record<string, unknown>).extraInjectedField = 'bad';
+      }).valid,
+    ).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        (r.backup as unknown as Record<string, unknown>).injected = 1;
+      }).valid,
+    ).toBe(false);
+    expect(
+      signAndVerify((r) => {
+        (r.inventory.tables[0] as unknown as Record<string, unknown>).rawTable = 'users';
+      }).valid,
+    ).toBe(false);
+
+    // Own "__proto__" key injected via JSON parsing on envelope and nested report sub-objects
+    const validEnv = signReport(
+      makeSampleReport(pair.publicKeyFingerprintSha256),
+      pair.privateKey,
+      'provided',
+    );
+    const protoInEnv = parseJsonNoDuplicateKeys(
+      JSON.stringify(validEnv).replace('{', '{"__proto__":{"polluted":true},'),
+    );
+    expect(verifySignedReport(protoInEnv, pair.publicKeyPem).valid).toBe(false);
+
+    const protoReport = parseJsonNoDuplicateKeys(
+      JSON.stringify(validEnv.report).replace('"backup":{', '"backup":{"__proto__":{"x":1},'),
+    ) as BackupCertReport;
+    const protoReportEnv = signReport(protoReport, pair.privateKey, 'provided');
+    expect(verifySignedReport(protoReportEnv, pair.publicKeyPem).valid).toBe(false);
+
+    // 9. Positive: legitimate PASS and FAIL reports from buildAndSignVerificationReport() continue to verify cleanly
+    const builtPass = buildAndSignVerificationReport({
+      label: 'prod-r10',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'prod.sql.gz',
+        sizeBytes: 2048,
+        sha256: 'b'.repeat(64),
+        detectedFormat: 'plain-gz',
+        formatUsed: 'plain-gz',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 1100,
+        restoreDurationMs: 420,
+        verificationDurationMs: 90,
+        rtoMs: 1610,
+        rtoTargetSeconds: 10,
+      },
+      restore: {
+        success: true,
+        exitCode: 0,
+        errorSummary: null,
+      },
+      tables: [{ schema: 'public', table: 'users', columnCount: 3, rowCount: 42 }],
+      extensions: [{ name: 'plpgsql', version: '1.0', schema: 'pg_catalog' }],
+      assertions: [
+        {
+          type: 'rows',
+          name: 'public.users>=10',
+          passed: true,
+          expected: '>= 10',
+          actual: 42,
+          detail: 'public.users has 42 rows (expected >= 10)',
+        },
+        {
+          type: 'sql',
+          name: 'has_users',
+          passed: true,
+          expected: 'truthy or non-zero first column',
+          actual: 't',
+          detail: 'Query returned truthy value: t',
+        },
+      ],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+    expect(builtPass.report.status).toBe('PASS');
+    expect(verifySignedReport(builtPass, pair.publicKeyPem).valid).toBe(true);
+
+    const builtFail = buildAndSignVerificationReport({
+      label: null,
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'empty.dump',
+        sizeBytes: 0,
+        sha256: 'c'.repeat(64),
+        detectedFormat: 'custom',
+        formatUsed: 'custom',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 900,
+        restoreDurationMs: 50,
+        verificationDurationMs: 10,
+        rtoMs: 960,
+        rtoTargetSeconds: null,
+      },
+      restore: {
+        success: false,
+        exitCode: 1,
+        errorSummary: 'Backup file is empty (0 bytes)',
+        diagnostics: [{ code: 'pg_version_mismatch', hint: 'upgrade image' }],
+      },
+      tables: [],
+      extensions: [],
+      assertions: [
+        {
+          type: 'rows',
+          name: 'public.users>=1',
+          passed: false,
+          expected: '>= 1',
+          actual: null,
+          detail: 'Skipped because database restore failed',
+        },
+      ],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+    expect(builtFail.report.status).toBe('FAIL');
+    expect(verifySignedReport(builtFail, pair.publicKeyPem).valid).toBe(true);
   });
 });
 
