@@ -315,7 +315,9 @@ export function createTarFrameValidatorTransform(options?: {
     const parsed = parsePaxExtendedHeaderSize(payload, currentPaxKind === 'g');
     if (currentPaxKind === 'x') {
       pendingPaxLocal = true;
-      pendingPaxLocalSize = parsed.hasSize ? parsed.size : null;
+      if (parsed.hasSize) {
+        pendingPaxLocalSize = parsed.size;
+      }
     } else if (parsed.hasSize) {
       paxGlobalSize = parsed.size;
     }
@@ -399,16 +401,9 @@ export function createTarFrameValidatorTransform(options?: {
       return;
     }
 
-    let effectiveSize: number;
-    if (pendingPaxLocal) {
-      effectiveSize = pendingPaxLocalSize !== null ? pendingPaxLocalSize : headerSize;
-      pendingPaxLocal = false;
-      pendingPaxLocalSize = null;
-    } else if (paxGlobalSize !== null) {
-      effectiveSize = paxGlobalSize;
-    } else {
-      effectiveSize = headerSize;
-    }
+    const effectiveSize = pendingPaxLocalSize ?? paxGlobalSize ?? headerSize;
+    pendingPaxLocal = false;
+    pendingPaxLocalSize = null;
 
     pendingGnuMeta = false;
     memberCount++;
