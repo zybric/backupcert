@@ -44,12 +44,12 @@ BackupCert runs 100% locally with **zero runtime dependencies** and **zero outbo
 
 ## Quickstart
 
-> **Supply-Chain Pinning:** For production and CI usage, pin `github:zybric/backupcert#<commit-sha>` to a verified 40-character commit SHA (or an immutable release tag such as `#v0.1.2`) rather than a floating branch. See [`examples/github-actions/postgres-restore-drill.yml`](examples/github-actions/postgres-restore-drill.yml) for the latest verified commit SHA.
+> **Supply-Chain Pinning:** For production and CI usage, pin an exact npm version with provenance (`npx --yes backupcert@0.1.2`) or a verified 40-character Git commit SHA. See [`examples/github-actions/postgres-restore-drill.yml`](examples/github-actions/postgres-restore-drill.yml) for the latest verified commit SHA.
 
 ### 1. Generate a long-lived Ed25519 signing keypair (recommended for CI & auditors)
 
 ```bash
-npx --yes github:zybric/backupcert#v0.1.2 keygen --out-dir ./keys --name prod-audit
+npx backupcert keygen --out-dir ./keys --name prod-audit
 ```
 
 This creates:
@@ -59,7 +59,7 @@ This creates:
 ### 2. Run a zero-egress restore verification drill
 
 ```bash
-npx --yes github:zybric/backupcert#v0.1.2 verify ./nightly.dump \
+npx backupcert verify ./nightly.dump \
   --pg-image postgres:16-alpine \
   --label prod-rds-primary \
   --assert-rows "public.users>=100" \
@@ -79,7 +79,7 @@ Compatible with `pg_dump` backups from **AWS RDS**, **Supabase**, **Neon**, and 
 ### 3. Verify evidence offline (no Docker or network required)
 
 ```bash
-npx --yes github:zybric/backupcert#v0.1.2 verify-sig ./backupcert-evidence/backupcert-report.json \
+npx backupcert verify-sig ./backupcert-evidence/backupcert-report.json \
   --pubkey ./keys/prod-audit.pub
 ```
 
