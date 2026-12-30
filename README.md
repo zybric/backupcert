@@ -44,7 +44,7 @@ BackupCert runs 100% locally with **zero runtime dependencies** and **zero outbo
 
 ## Quickstart
 
-> **Supply-Chain Pinning:** For production and CI usage, pin an exact npm version with provenance (`npx --yes backupcert@0.1.2`) or a verified 40-character Git commit SHA. See [`examples/github-actions/postgres-restore-drill.yml`](examples/github-actions/postgres-restore-drill.yml) for the latest verified commit SHA.
+> **Supply-Chain Pinning:** For production and CI usage, pin an exact npm version with provenance (`npx --yes backupcert@0.1.3`) or a verified 40-character Git commit SHA. See [`examples/github-actions/postgres-restore-drill.yml`](examples/github-actions/postgres-restore-drill.yml) for the latest verified commit SHA.
 
 ### 1. Generate a long-lived Ed25519 signing keypair (recommended for CI & auditors)
 
@@ -90,7 +90,7 @@ If you prefer a pinned local checkout (recommended for strict air-gapped environ
 ```bash
 git clone https://github.com/zybric/backupcert.git
 cd backupcert
-git checkout v0.1.2
+git checkout v0.1.3
 npm ci --ignore-scripts && npm run build
 node dist/cli.js --version
 ```

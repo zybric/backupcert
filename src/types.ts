@@ -1,5 +1,5 @@
 export const TOOL_NAME = 'backupcert';
-export const TOOL_VERSION = '0.1.2';
+export const TOOL_VERSION = '0.1.3';
 export const SCHEMA_VERSION = '1.0.0';
 export const DEFAULT_PG_IMAGE = 'postgres:16-alpine';
 export const DEFAULT_OUT_DIR = './backupcert-evidence';
