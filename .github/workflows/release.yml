@@ -1,0 +1,351 @@
+name: Release to npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git tag or ref to checkout and publish (defaults to workflow ref)'
+        required: false
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify and Publish to npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease)
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Validate workflow_dispatch ref input
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_REF:-}" ]; then
+            if [[ "$INPUT_REF" == *$'\n'* || "$INPUT_REF" == *$'\r'* ]]; then
+              echo "::error::Invalid ref input: control characters are not allowed"
+              exit 1
+            fi
+            LC_ALL=C
+            if [[ ! "$INPUT_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::Invalid ref input: contains disallowed characters"
+              exit 1
+            fi
+            case "$INPUT_REF" in
+              -*|/*|*/|*..*|*//*)
+                echo "::error::Invalid ref input: unsafe path or flag syntax"
+                exit 1
+                ;;
+            esac
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Verify npm >= 11.5.1
+        run: |
+          node --input-type=module <<'EOF'
+          import { execFileSync } from "node:child_process";
+
+          const raw = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
+          const match = /^(\d+)\.(\d+)\.(\d+)/.exec(raw);
+          if (!match) {
+            console.error(`Unable to parse npm version: "${raw}"`);
+            process.exit(1);
+          }
+          const major = Number(match[1]);
+          const minor = Number(match[2]);
+          const patch = Number(match[3]);
+          const ok = major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1)));
+          if (!ok) {
+            console.error(`npm >= 11.5.1 is required for OIDC Trusted Publishing and provenance; found ${raw}`);
+            process.exit(1);
+          }
+          console.log(`npm version check passed: ${raw} (>= 11.5.1)`);
+          EOF
+
+      - name: Verify tag and package.json version parity
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from "node:fs";
+
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const version = pkg.version;
+          const semverRe = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+          if (typeof version !== "string" || !semverRe.test(version)) {
+            console.error(`Invalid package.json version: ${String(version)}`);
+            process.exit(1);
+          }
+          const expectedTag = `v${version}`;
+          const eventName = process.env.EVENT_NAME ?? "";
+          const semverTagRe = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+          if (eventName === "release") {
+            const releaseTag = process.env.RELEASE_TAG ?? "";
+            if (releaseTag !== expectedTag) {
+              console.error(`Release tag mismatch: expected "${expectedTag}" from package.json, got "${releaseTag}"`);
+              process.exit(1);
+            }
+            console.log(`Tag/version parity verified (release): ${releaseTag}`);
+          } else if (eventName === "workflow_dispatch") {
+            const inputRef = (process.env.INPUT_REF ?? "").trim();
+            const refType = process.env.REF_TYPE ?? "";
+            const refName = (process.env.REF_NAME ?? "").trim();
+            const rawTarget = inputRef !== "" ? inputRef : (refType === "tag" ? refName : "");
+            const normalizedTarget = rawTarget.replace(/^refs\/tags\//, "");
+            if (semverTagRe.test(normalizedTarget)) {
+              if (normalizedTarget !== expectedTag) {
+                console.error(`Tag/version mismatch (workflow_dispatch): expected "${expectedTag}" from package.json, got "${normalizedTarget}"`);
+                process.exit(1);
+              }
+              console.log(`Tag/version parity verified (workflow_dispatch): ${normalizedTarget}`);
+            } else {
+              console.log(`Non-tag workflow_dispatch ref; package.json version is ${version}`);
+            }
+          } else {
+            console.error(`Unsupported event: ${eventName}`);
+            process.exit(1);
+          }
+          EOF
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Build CLI
+        run: npm run build
+
+      - name: Preview package contents (npm pack --dry-run)
+        run: npm pack --dry-run
+
+      - name: Audit npm tarball contents, metadata, and executable bits
+        run: |
+          set -euo pipefail
+          PACK_DIR="$(mktemp -d)"
+          trap 'rm -rf -- "$PACK_DIR"' EXIT
+          npm pack --pack-destination "$PACK_DIR" >/dev/null
+          PACK_DIR="$PACK_DIR" node --input-type=module <<'EOF'
+          import fs from "node:fs";
+          import path from "node:path";
+          import zlib from "node:zlib";
+
+          const packDir = process.env.PACK_DIR;
+          if (!packDir) {
+            console.error("PACK_DIR is unset");
+            process.exit(1);
+          }
+          const tarballs = fs.readdirSync(packDir).filter((f) => f.endsWith(".tgz"));
+          if (tarballs.length !== 1) {
+            console.error(`Expected exactly 1 tarball in PACK_DIR, found ${tarballs.length}`);
+            process.exit(1);
+          }
+          const tgzPath = path.join(packDir, tarballs[0]);
+          const tarBuf = zlib.gunzipSync(fs.readFileSync(tgzPath));
+
+          const readNullTermString = (buf, start, end) => {
+            const slice = buf.subarray(start, end);
+            const nul = slice.indexOf(0);
+            return slice.subarray(0, nul === -1 ? slice.length : nul).toString("utf8");
+          };
+
+          const parseOctal = (buf, start, end) => {
+            const str = readNullTermString(buf, start, end).trim();
+            if (!/^[0-7]+$/.test(str)) {
+              throw new Error(`Invalid octal tar header field: "${str}"`);
+            }
+            return parseInt(str, 8);
+          };
+
+          const parsePaxPath = (data) => {
+            let pos = 0;
+            while (pos < data.length) {
+              const sp = data.indexOf(0x20, pos);
+              if (sp === -1) break;
+              const recLen = Number(data.subarray(pos, sp).toString("utf8"));
+              if (!Number.isInteger(recLen) || recLen <= 0 || pos + recLen > data.length) break;
+              const record = data.subarray(sp + 1, pos + recLen - 1).toString("utf8");
+              if (record.startsWith("path=")) {
+                return record.slice(5);
+              }
+              pos += recLen;
+            }
+            return null;
+          };
+
+          const entries = new Map();
+          let offset = 0;
+          let nextPaxPath = null;
+          let nextGnuLongName = null;
+
+          while (offset + 512 <= tarBuf.length) {
+            const header = tarBuf.subarray(offset, offset + 512);
+            if (header.every((b) => b === 0)) {
+              break;
+            }
+            const nameField = readNullTermString(header, 0, 100);
+            const prefixField = readNullTermString(header, 345, 500);
+            const mode = parseOctal(header, 100, 108);
+            const size = parseOctal(header, 124, 136);
+            const typeflag = String.fromCharCode(header[156]);
+            const dataStart = offset + 512;
+            const dataEnd = dataStart + size;
+            if (dataEnd > tarBuf.length) {
+              throw new Error("Truncated tar archive");
+            }
+            const data = tarBuf.subarray(dataStart, dataEnd);
+            offset = dataStart + Math.ceil(size / 512) * 512;
+
+            if (typeflag === "x") {
+              nextPaxPath = parsePaxPath(data);
+              continue;
+            }
+            if (typeflag === "g") {
+              continue;
+            }
+            if (typeflag === "L") {
+              nextGnuLongName = readNullTermString(data, 0, data.length);
+              continue;
+            }
+
+            const rawName = nextPaxPath ?? nextGnuLongName ?? (prefixField ? `${prefixField}/${nameField}` : nameField);
+            nextPaxPath = null;
+            nextGnuLongName = null;
+
+            if (typeflag === "5") {
+              continue;
+            }
+            if (typeflag !== "0" && typeflag !== "\0") {
+              throw new Error(`Disallowed tar entry type "${typeflag}" for "${rawName}"`);
+            }
+            if (entries.has(rawName)) {
+              throw new Error(`Duplicate tar entry: "${rawName}"`);
+            }
+            entries.set(rawName, { mode, content: Buffer.from(data) });
+          }
+
+          const allowedExact = new Set([
+            "package/package.json",
+            "package/README.md",
+            "package/LICENSE",
+          ]);
+
+          const files = Array.from(entries.keys()).sort();
+          if (files.length === 0) {
+            throw new Error("Tarball contains no files");
+          }
+
+          for (const file of files) {
+            const segments = file.split("/");
+            if (file.startsWith("/") || segments.includes("..") || segments.includes(".")) {
+              throw new Error(`Unsafe tarball entry path: "${file}"`);
+            }
+            if (!allowedExact.has(file) && !file.startsWith("package/dist/")) {
+              throw new Error(`Unexpected file in npm tarball: "${file}"`);
+            }
+          }
+
+          for (const required of [...allowedExact, "package/dist/cli.js"]) {
+            if (!entries.has(required)) {
+              throw new Error(`Missing required file in npm tarball: "${required}"`);
+            }
+          }
+
+          const cliEntry = entries.get("package/dist/cli.js");
+          const cliText = cliEntry.content.toString("utf8");
+          const firstLine = cliText.split(/\r?\n/, 1)[0];
+          if (firstLine !== "#!/usr/bin/env node") {
+            throw new Error(`package/dist/cli.js missing expected shebang; got "${firstLine}"`);
+          }
+          if ((cliEntry.mode & 0o111) === 0) {
+            throw new Error(`package/dist/cli.js is not executable in tarball (mode 0${cliEntry.mode.toString(8)})`);
+          }
+          const diskMode = fs.statSync("dist/cli.js").mode & 0o777;
+          if ((diskMode & 0o111) === 0) {
+            throw new Error(`dist/cli.js is not executable on disk (mode 0${diskMode.toString(8)})`);
+          }
+
+          const pkg = JSON.parse(entries.get("package/package.json").content.toString("utf8"));
+          if (pkg.name !== "backupcert") {
+            throw new Error(`Expected package name "backupcert", got "${String(pkg.name)}"`);
+          }
+          if (pkg.private === true) {
+            throw new Error("package.json must not have private: true");
+          }
+          if (pkg.publishConfig?.access !== "public") {
+            throw new Error(`Expected publishConfig.access === "public", got "${String(pkg.publishConfig?.access)}"`);
+          }
+          const repoUrl = pkg.repository?.url ?? "";
+          if (repoUrl !== "git+https://github.com/zybric/backupcert.git") {
+            throw new Error(`Expected repository.url "git+https://github.com/zybric/backupcert.git", got "${String(repoUrl)}"`);
+          }
+          const binTarget = pkg.bin?.backupcert ?? "";
+          if (binTarget !== "./dist/cli.js" && binTarget !== "dist/cli.js") {
+            throw new Error(`Expected bin.backupcert to target dist/cli.js, got "${String(binTarget)}"`);
+          }
+
+          console.log(`Tarball audit passed (${files.length} files, cli tar mode 0${(cliEntry.mode & 0o777).toString(8)}, disk mode 0${diskMode.toString(8)})`);
+          EOF
+          if [ -n "$(find . -maxdepth 1 -name '*.tgz' -print -quit)" ]; then
+            echo "::error::Unexpected .tgz file left in working tree"
+            exit 1
+          fi
+
+      - name: Publish package to npm
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            echo "Publishing via NPM_TOKEN with provenance attestation"
+            OLD_UMASK="$(umask)"
+            umask 077
+            NPMRC_TMP="$(mktemp)"
+            umask "$OLD_UMASK"
+            trap 'rm -f -- "$NPMRC_TMP"' EXIT
+            chmod 600 "$NPMRC_TMP"
+            cat <<'EOF' > "$NPMRC_TMP"
+          //registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}
+          EOF
+            export NPM_CONFIG_USERCONFIG="$NPMRC_TMP"
+            export NODE_AUTH_TOKEN="$NPM_TOKEN"
+            npm publish --access public --provenance
+          else
+            echo "Publishing via npm OIDC Trusted Publishing"
+            unset NODE_AUTH_TOKEN NPM_TOKEN NPM_CONFIG_USERCONFIG
+            npm publish --access public
+          fi
