@@ -20,6 +20,7 @@ import { isValidDockerImageRef, stripUnsafeControlAndBidi } from './sanitize.js'
 import {
   AssertionResult,
   BackupFormat,
+  DEFAULT_PG_IMAGE,
   ExtensionInventoryEntry,
   RestoreDiagnosticCode,
   RestoreFailureDiagnostic,
@@ -2274,6 +2275,33 @@ interface ExecResult {
   stderrTruncated?: boolean;
 }
 
+/**
+ * Environment variables stripped from spawned Docker CLI subprocesses as defense-in-depth
+ * against glibc CVE-2026-136270 (`OUTPUT_CHARSET=UTF-7` + `LANGUAGE` setuid escalation).
+ * BackupCert also never passes `-e OUTPUT_CHARSET` or `-e LANGUAGE` into containers.
+ */
+export const STRIPPED_DOCKER_ENV_VARS = new Set(['OUTPUT_CHARSET', 'LANGUAGE']);
+
+export function buildSanitizedDockerEnv(
+  extraEnv?: NodeJS.ProcessEnv,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const envMap = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (!STRIPPED_DOCKER_ENV_VARS.has(key)) {
+      envMap.set(key, value);
+    }
+  }
+  if (extraEnv) {
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (!STRIPPED_DOCKER_ENV_VARS.has(key)) {
+        envMap.set(key, value);
+      }
+    }
+  }
+  return Object.fromEntries(envMap) as NodeJS.ProcessEnv;
+}
+
 async function runProcess(
   command: string,
   args: string[],
@@ -2293,7 +2321,7 @@ async function runProcess(
     const child = spawn(command, args, {
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: options.env ? { ...process.env, ...options.env } : process.env,
+      env: buildSanitizedDockerEnv(options.env),
     });
 
     const stdoutChunks: Buffer[] = [];
@@ -3871,7 +3899,7 @@ async function streamHandleToDocker(
     const child = spawn('docker', dockerArgs, {
       shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: options.env ? { ...process.env, ...options.env } : process.env,
+      env: buildSanitizedDockerEnv(options.env),
     });
 
     // Bounded rolling tail buffer so arbitrarily large psql stdout cannot OOM or drop the trailing EOF sentinel.
@@ -4095,6 +4123,7 @@ export async function checkDockerAvailable(): Promise<string> {
   try {
     const { stdout } = await execFileAsync('docker', ['info', '--format', '{{.ServerVersion}}'], {
       timeout: 15000,
+      env: buildSanitizedDockerEnv(),
     });
     return stdout.trim();
   } catch (err) {
@@ -4137,6 +4166,66 @@ export const CONTAINER_REQUIRED_CAPS = [
   'SETUID',
 ] as const;
 
+const ALPINE_IMAGE_TAG_RE = /(?:^|[-._])alpine(?:$|[-._0-9])/i;
+const NEGATED_ALPINE_TAG_RE = /(?:^|[-._])(?:non|not|no|without)[-._]alpine(?:$|[-._0-9])/i;
+const GLIBC_DISTRO_TAG_RE =
+  /(?:^|[-._])(?:bookworm|bullseye|trixie|buster|sid|debian|ubuntu|glibc|noble|jammy|focal|rhel|ubi\d*|centos|fedora|rocky|alma)(?:$|[-._0-9])/i;
+
+/**
+ * Returns true when a Docker image reference explicitly carries an Alpine/musl tag
+ * (e.g. `postgres:16-alpine`, `postgres:17-alpine3.21`, `postgis/postgis:16-3.4-alpine`),
+ * rejecting negated tags (`non-alpine`, `not-alpine`, `no-alpine`) and hybrid glibc tags
+ * (`alpine-bookworm`, `alpine-debian`, `alpine-ubuntu`, `alpine-glibc`, etc.).
+ * Alpine/musl images are unaffected by glibc CVE-2026-136270.
+ */
+export function isAlpinePostgresImage(pgImage: string): boolean {
+  if (!isValidDockerImageRef(pgImage)) {
+    return false;
+  }
+  const trimmed = pgImage.trim();
+  const withoutDigest = trimmed.split('@')[0] ?? '';
+  const lastSlash = withoutDigest.lastIndexOf('/');
+  const lastSegment = lastSlash === -1 ? withoutDigest : withoutDigest.slice(lastSlash + 1);
+  const colonIdx = lastSegment.indexOf(':');
+  if (colonIdx === -1) {
+    return false;
+  }
+  const tag = lastSegment.slice(colonIdx + 1);
+  if (tag.length === 0 || !ALPINE_IMAGE_TAG_RE.test(tag)) {
+    return false;
+  }
+  if (NEGATED_ALPINE_TAG_RE.test(tag) || GLIBC_DISTRO_TAG_RE.test(tag)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Returns a non-breaking security warning when a custom `--pg-image` does not use an
+ * Alpine/musl tag, alerting operators to glibc CVE-2026-136270 requirements for
+ * Debian-based `postgres` / `postgis` images.
+ */
+export function getNonAlpineImageWarning(pgImage: string): string | null {
+  if (isAlpinePostgresImage(pgImage)) {
+    return null;
+  }
+  const safeImage = stripUnsafeControlAndBidi(pgImage.trim());
+  return (
+    `Custom --pg-image "${safeImage}" does not use an Alpine/musl tag. ` +
+    'Debian/glibc-based PostgreSQL and PostGIS images are exposed to CVE-2026-136270 ' +
+    'unless built with glibc patched on or after 2026-12-08. BackupCert enforces ' +
+    '--security-opt=no-new-privileges:true and --cap-drop=ALL, and recommends using a ' +
+    `postgres:*-alpine image (default: ${DEFAULT_PG_IMAGE}).`
+  );
+}
+
+/**
+ * Builds hardened `docker run` arguments for ephemeral restore containers.
+ * Unconditionally enforces `--network none`, `--security-opt=no-new-privileges:true`
+ * (blocking setuid escalation such as `su` under CVE-2026-136270 even for custom glibc
+ * images), `--cap-drop=ALL`, resource limits, and minimal environment forwarding
+ * (never forwarding `OUTPUT_CHARSET` or `LANGUAGE`).
+ */
 export function buildDockerRunArgs(params: {
   pgImage: string;
   keepContainer: boolean;
@@ -5806,6 +5895,7 @@ export function destroyContainerSync(containerRef: string): void {
     execFileSync('docker', ['rm', '-f', containerRef], {
       stdio: 'ignore',
       timeout: 15000,
+      env: buildSanitizedDockerEnv(),
     });
   } catch {
     // Best-effort cleanup on signal termination

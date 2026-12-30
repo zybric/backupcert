@@ -17,6 +17,7 @@ import {
   destroyContainerSync,
   EphemeralContainer,
   generateContainerName,
+  getNonAlpineImageWarning,
   inspectRestoredExtensions,
   inspectRestoredInventory,
   queryPostgresVersion,
@@ -486,7 +487,14 @@ export async function writeOutputFileSafely(
   }
 }
 
-export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyWorkflowResult> {
+export interface VerifyWorkflowHooks {
+  onWarning?: (message: string) => void;
+}
+
+export async function runVerifyWorkflow(
+  options: VerifyOptions,
+  hooks?: VerifyWorkflowHooks,
+): Promise<VerifyWorkflowResult> {
   const backupAbsPath = path.resolve(options.backupFile);
 
   // 1. Verify target is a regular file without blocking on FIFOs/pipes, then open
@@ -554,6 +562,11 @@ export async function runVerifyWorkflow(options: VerifyOptions): Promise<VerifyW
 
     // 5. Check Docker daemon availability
     await checkDockerAvailable();
+
+    const nonAlpineWarning = getNonAlpineImageWarning(options.pgImage);
+    if (nonAlpineWarning) {
+      hooks?.onWarning?.(nonAlpineWarning);
+    }
 
     // 6. Ensure output directory exists and re-verify non-symlink realpath
     await fsp.mkdir(outDirAbs, { recursive: true });
