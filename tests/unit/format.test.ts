@@ -706,6 +706,59 @@ describe('createTarFrameValidatorTransform (BC-30R2-01)', () => {
       Buffer.alloc(1024, 0),
     ]);
 
+    // BC-30R4B-P2-01: PAX global ('g') size MUST be preserved when a local PAX ('x')
+    // header omits `size=` (e.g. only `path=` / `mtime=`), overridden when local `'x'`
+    // explicitly sets `size=`, and retained across subsequent entries.
+    const paxGlobalInheritedPayload = Buffer.alloc(520, 0x45);
+    const paxLocalOverridePayload = Buffer.alloc(640, 0x46);
+    const paxGlobalWithLocalMetaTar = Buffer.concat([
+      buildTarMember(
+        'pax_global_header',
+        buildPaxRecord('size', String(paxGlobalInheritedPayload.length)),
+        'g',
+      ),
+      // Entry 1: local 'x' without size= (only path= and mtime=) must inherit global size (520)
+      buildTarMember(
+        'PaxHeaders/e1',
+        Buffer.concat([
+          buildPaxRecord('path', 'dir/inherited-from-global.dat'),
+          buildPaxRecord('mtime', '1700000000.123456'),
+        ]),
+        'x',
+      ),
+      buildTarHeader({ name: 'e1.dat', size: 0 }),
+      paxGlobalInheritedPayload,
+      Buffer.alloc(512 - (paxGlobalInheritedPayload.length % 512), 0),
+      // Entry 2: local 'x' WITH size= overrides global size to 640 for this entry only
+      buildTarMember(
+        'PaxHeaders/e2',
+        Buffer.concat([
+          buildPaxRecord('path', 'dir/local-override.dat'),
+          buildPaxRecord('size', String(paxLocalOverridePayload.length)),
+        ]),
+        'x',
+      ),
+      buildTarHeader({ name: 'e2.dat', size: 0 }),
+      paxLocalOverridePayload,
+      Buffer.alloc(512 - (paxLocalOverridePayload.length % 512), 0),
+      // Entry 3: no local 'x', still inherits global size (520)
+      buildTarHeader({ name: 'e3.dat', size: 0 }),
+      paxGlobalInheritedPayload,
+      Buffer.alloc(512 - (paxGlobalInheritedPayload.length % 512), 0),
+      // Entry 4: consecutive local 'x' headers (size= then mtime=) preserve local size (640)
+      buildTarMember('PaxHeaders/e4a', buildPaxRecord('size', String(paxLocalOverridePayload.length)), 'x'),
+      buildTarMember('PaxHeaders/e4b', buildPaxRecord('mtime', '1700000001'), 'x'),
+      buildTarHeader({ name: 'e4.dat', size: 0 }),
+      paxLocalOverridePayload,
+      Buffer.alloc(512 - (paxLocalOverridePayload.length % 512), 0),
+      // Entry 5: another local 'x' omitting size= still inherits global size (520)
+      buildTarMember('PaxHeaders/e5', buildPaxRecord('mtime', '1700000002'), 'x'),
+      buildTarHeader({ name: 'e5.dat', size: 0 }),
+      paxGlobalInheritedPayload,
+      Buffer.alloc(512 - (paxGlobalInheritedPayload.length % 512), 0),
+      Buffer.alloc(1024, 0),
+    ]);
+
     for (const chunkSize of [1, 17, 511, 513, 65536]) {
       expect((await runTarValidator(singleTableTar, chunkSize)).equals(singleTableTar)).toBe(true);
       expect((await runTarValidator(multiTableTar, chunkSize)).equals(multiTableTar)).toBe(true);
@@ -713,6 +766,11 @@ describe('createTarFrameValidatorTransform (BC-30R2-01)', () => {
       expect((await runTarValidator(paxLocalTar, chunkSize)).equals(paxLocalTar)).toBe(true);
       expect((await runTarValidator(paxGlobalTar, chunkSize)).equals(paxGlobalTar)).toBe(true);
       expect((await runTarValidator(paxPlusGnuTar, chunkSize)).equals(paxPlusGnuTar)).toBe(true);
+      expect(
+        (await runTarValidator(paxGlobalWithLocalMetaTar, chunkSize)).equals(
+          paxGlobalWithLocalMetaTar,
+        ),
+      ).toBe(true);
     }
   });
 

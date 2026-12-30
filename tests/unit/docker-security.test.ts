@@ -7,8 +7,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { generateEd25519KeyPair, sha256File } from '../../src/crypto.js';
 import {
   buildDockerRunArgs,
+  buildReadOnlyAssertionRoleSetupSql,
   buildReadOnlyPsqlArgs,
   buildRestoreInvocationSpec,
+  buildSuperuserSetupPsqlArgs,
   classifyRestoreDiagnostics,
   CONTAINER_MEMORY_LIMIT,
   CONTAINER_MEMORY_SWAP_LIMIT,
@@ -2698,7 +2700,7 @@ describe('hardened Docker run & read-only psql execution args', () => {
       searchPath: 'pg_catalog',
     });
     expect(catalogArgs).toContain(
-      'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=10000 -c search_path=pg_catalog',
+      'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=10000 -c role=none -c search_path=pg_catalog',
     );
     for (const sql of [INVENTORY_WITH_XPATH_SQL, INVENTORY_METADATA_ONLY_SQL]) {
       expect(sql).toContain('pg_catalog.json_agg');
@@ -4012,7 +4014,7 @@ describe('Security Audit Run 2 regressions (BC-30R2-02, BC-30R2-03, BC-30R2-04)'
       disableEventTriggers: true,
     });
     expect(suArgs).toContain(
-      'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=10000 -c search_path=pg_catalog -c event_triggers=off',
+      'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=10000 -c role=none -c search_path=pg_catalog -c event_triggers=off',
     );
 
     // Unprivileged read-only assertion role MUST NEVER be allowed to set event_triggers=off
@@ -4025,5 +4027,310 @@ describe('Security Audit Run 2 regressions (BC-30R2-02, BC-30R2-03, BC-30R2-04)'
         disableEventTriggers: true,
       }),
     ).toThrow(/superuser/i);
+  });
+
+  it('redacts all 6 PG 14-17 PII-echoing error templates (single-line, multiline with embedded WARNING/ERROR, quotes, CRLF) without breaking classifyRestoreDiagnostics (BC-30R4B-02)', () => {
+    const pii = 'alice_secret_ssn_999';
+    const piiLine2 = 'WARNING:  LEAK_alice_secret_ssn_999_line2';
+    const piiLine3 = 'ERROR:  LEAK_alice_secret_ssn_999_line3';
+
+    const singleLineCases: Array<{ name: string; input: string; expectedSubstring: string }> = [
+      {
+        name: 'parse_ident invalid identifier',
+        input: `ERROR:  string is not a valid identifier: "${pii}..a"`,
+        expectedSubstring: 'ERROR:  string is not a valid identifier: "[REDACTED]"',
+      },
+      {
+        name: 'parse_ident with escaped double quotes',
+        input: `ERROR:  string is not a valid identifier: "${pii}""quoted..a"`,
+        expectedSubstring: 'ERROR:  string is not a valid identifier: "[REDACTED]"',
+      },
+      {
+        name: 'normalize / is_normalized unquoted form',
+        input: `ERROR:  invalid normalization form: ${pii}`,
+        expectedSubstring: 'ERROR:  invalid normalization form: [REDACTED]',
+      },
+      {
+        name: 'has_table_privilege unrecognized privilege type (with colon)',
+        input: `ERROR:  unrecognized privilege type: "${pii}"`,
+        expectedSubstring: 'ERROR:  unrecognized privilege type: "[REDACTED]"',
+      },
+      {
+        name: 'has_table_privilege unrecognized privilege type (without colon)',
+        input: `ERROR:  unrecognized privilege type "${pii}"`,
+        expectedSubstring: 'ERROR:  unrecognized privilege type "[REDACTED]"',
+      },
+      {
+        name: 'SET TRANSACTION SNAPSHOT invalid snapshot identifier',
+        input: `ERROR:  invalid snapshot identifier: "${pii}"`,
+        expectedSubstring: 'ERROR:  invalid snapshot identifier: "[REDACTED]"',
+      },
+      {
+        name: 'COPY format not recognized',
+        input: `ERROR:  COPY format "${pii}" not recognized`,
+        expectedSubstring: 'ERROR:  COPY format "[REDACTED]" not recognized',
+      },
+      {
+        name: 'COPY format with escaped double quotes',
+        input: `ERROR:  COPY format "${pii}""evil" not recognized`,
+        expectedSubstring: 'ERROR:  COPY format "[REDACTED]" not recognized',
+      },
+      {
+        name: 'COPY ON_ERROR not recognized',
+        input: `ERROR:  COPY ON_ERROR "${pii}" not recognized`,
+        expectedSubstring: 'ERROR:  COPY ON_ERROR "[REDACTED]" not recognized',
+      },
+      {
+        name: 'COPY LOG_VERBOSITY not recognized',
+        input: `ERROR:  COPY LOG_VERBOSITY "${pii}" not recognized`,
+        expectedSubstring: 'ERROR:  COPY LOG_VERBOSITY "[REDACTED]" not recognized',
+      },
+      {
+        name: 'PL/pgSQL RAISE USING ERRCODE unrecognized exception condition',
+        input: `ERROR:  unrecognized exception condition "${pii}"`,
+        expectedSubstring: 'ERROR:  unrecognized exception condition "[REDACTED]"',
+      },
+    ];
+
+    const multilineCases: Array<{ name: string; input: string; expectedSubstring: string }> = [
+      {
+        name: 'multiline parse_ident with embedded WARNING and follow-on DETAIL',
+        input: [
+          `psql:<stdin>:1: ERROR:  string is not a valid identifier: "${pii}..a`,
+          piiLine2,
+          `${piiLine3}"`,
+          'DETAIL:  No valid identifier before ".".',
+          'psql:<stdin>:2: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expectedSubstring: 'psql:<stdin>:1: ERROR:  string is not a valid identifier: "[REDACTED]"',
+      },
+      {
+        name: 'multiline invalid normalization form (unquoted) with embedded WARNING and CRLF',
+        input: [
+          `psql:<stdin>:3: ERROR:  invalid normalization form: ${pii}`,
+          piiLine2,
+          piiLine3,
+          'psql:<stdin>:4: ERROR:  current transaction is aborted',
+        ].join('\r\n'),
+        expectedSubstring: 'psql:<stdin>:3: ERROR:  invalid normalization form: [REDACTED]',
+      },
+      {
+        name: 'multiline unrecognized privilege type with embedded WARNING',
+        input: [
+          `psql:<stdin>:5: ERROR:  unrecognized privilege type: "${pii}`,
+          piiLine2,
+          `${piiLine3}"`,
+          'psql:<stdin>:6: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expectedSubstring: 'psql:<stdin>:5: ERROR:  unrecognized privilege type: "[REDACTED]"',
+      },
+      {
+        name: 'multiline invalid snapshot identifier with embedded WARNING',
+        input: [
+          `psql:<stdin>:7: ERROR:  invalid snapshot identifier: "${pii}`,
+          piiLine2,
+          `${piiLine3}"`,
+          'psql:<stdin>:8: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expectedSubstring: 'psql:<stdin>:7: ERROR:  invalid snapshot identifier: "[REDACTED]"',
+      },
+      {
+        name: 'multiline COPY format with embedded WARNING and follow-on LINE 1',
+        input: [
+          `psql:<stdin>:9: ERROR:  COPY format "${pii}`,
+          `${piiLine2}" not recognized`,
+          `LINE 1: COPY pg_class TO STDOUT (FORMAT "${pii}`,
+          '                                 ^',
+          'psql:<stdin>:10: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expectedSubstring: 'psql:<stdin>:9: ERROR:  COPY format "[REDACTED]"',
+      },
+      {
+        name: 'multiline COPY format with forged inline needle on line 1 and WARNING on line 2',
+        input: [
+          `psql:<stdin>:11: ERROR:  COPY format "${pii}" not recognized`,
+          `${piiLine2}" not recognized`,
+          'psql:<stdin>:12: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expectedSubstring: 'psql:<stdin>:11: ERROR:  COPY format "[REDACTED]"',
+      },
+      {
+        name: 'multiline COPY ON_ERROR truncated before closing suffix',
+        input: [
+          `psql:<stdin>:13: ERROR:  COPY ON_ERROR "${pii}`,
+          piiLine2,
+          piiLine3,
+        ].join('\n'),
+        expectedSubstring: 'psql:<stdin>:13: ERROR:  COPY ON_ERROR "[REDACTED]"',
+      },
+      {
+        name: 'multiline COPY LOG_VERBOSITY with embedded WARNING and CRLF',
+        input: [
+          `psql:<stdin>:14: ERROR:  COPY LOG_VERBOSITY "${pii}`,
+          `${piiLine2}" not recognized`,
+        ].join('\r\n'),
+        expectedSubstring: 'psql:<stdin>:14: ERROR:  COPY LOG_VERBOSITY "[REDACTED]"',
+      },
+      {
+        name: 'multiline unrecognized exception condition with embedded WARNING and follow-on CONTEXT',
+        input: [
+          `psql:<stdin>:15: ERROR:  unrecognized exception condition "${pii}`,
+          `${piiLine2}"`,
+          `CONTEXT:  PL/pgSQL function inline_code_block line 1 at RAISE (${piiLine3})`,
+          'psql:<stdin>:16: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        expectedSubstring: 'psql:<stdin>:15: ERROR:  unrecognized exception condition "[REDACTED]"',
+      },
+    ];
+
+    const sanitizedOutputs: string[] = [];
+    for (const tc of [...singleLineCases, ...multilineCases]) {
+      const cleaned = sanitizeStderr(tc.input, []);
+      sanitizedOutputs.push(cleaned);
+      expect(cleaned, tc.name).not.toContain(pii);
+      expect(cleaned, tc.name).not.toContain(piiLine2);
+      expect(cleaned, tc.name).not.toContain(piiLine3);
+      expect(cleaned, tc.name).toContain(tc.expectedSubstring);
+    }
+
+    // Confirm classifyRestoreDiagnostics() remains unaffected on legitimate restore errors
+    const diagInput = sanitizeStderr(
+      'psql:<stdin>:1: ERROR:  extension "postgis" is not available\npsql:<stdin>:2: ERROR:  role "app_owner" does not exist',
+      [],
+    );
+    expect(classifyRestoreDiagnostics(diagInput).map((d) => d.code)).toEqual([
+      'missing_extension_or_search_path',
+      'missing_role_or_ownership',
+    ]);
+
+    // Confirm zero PII leaks into rendered JSON, Markdown, and HTML compliance reports
+    const pair = generateEd25519KeyPair();
+    const envelope = buildAndSignVerificationReport({
+      label: 'bc-30r4b-02-pii-check',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'pg17-r4-errors.sql',
+        sizeBytes: 512,
+        sha256: '4'.repeat(64),
+        detectedFormat: 'plain',
+        formatUsed: 'plain',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 17.11',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 200,
+        restoreDurationMs: 100,
+        verificationDurationMs: 10,
+        rtoMs: 310,
+        rtoTargetSeconds: null,
+      },
+      restore: {
+        success: false,
+        exitCode: 3,
+        errorSummary: sanitizedOutputs.join('\n'),
+      },
+      tables: [],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+    for (const rendered of [
+      JSON.stringify(envelope),
+      renderMarkdownReport(envelope),
+      renderHtmlReport(envelope),
+    ]) {
+      expect(rendered).not.toContain(pii);
+      expect(rendered).not.toContain(piiLine2);
+      expect(rendered).not.toContain(piiLine3);
+      expect(rendered).toContain('[REDACTED]');
+    }
+
+    // Linear O(N) ReDoS check on 100 KB adversarial payloads for the 6 new templates
+    const redosStart = performance.now();
+    for (const payload of [
+      `ERROR:  COPY format "${'a" not recognized'.repeat(5000)}X`,
+      `ERROR:  string is not a valid identifier: "${'x'.repeat(100000)}`,
+      `ERROR:  invalid normalization form: ${'x'.repeat(100000)}`,
+      `ERROR:  unrecognized privilege type: "${'x'.repeat(100000)}`,
+      `ERROR:  invalid snapshot identifier: "${'x'.repeat(100000)}`,
+      `ERROR:  unrecognized exception condition "${'x'.repeat(100000)}`,
+    ]) {
+      sanitizeStderr(payload, []);
+    }
+    expect(performance.now() - redosStart).toBeLessThan(1500);
+  });
+
+  it('hardens superuser setup/inspection psql with -c role=none + statement_timeout + RESET ROLE, full pg_catalog/ACL revocation, and cross-schema param USAGE cleanup (BC-30R4B-01 & BC-30R4B-03)', () => {
+    // Superuser buildReadOnlyPsqlArgs includes -c role=none with and without disableEventTriggers
+    const suNoEvtArgs = buildReadOnlyPsqlArgs({
+      containerId: 'cid-su',
+      user: 'postgres',
+      sql: 'SELECT pg_catalog.version()',
+      statementTimeoutMs: 12000,
+      searchPath: 'pg_catalog',
+      disableEventTriggers: false,
+    });
+    expect(suNoEvtArgs).toContain(
+      'PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=12000 -c role=none -c search_path=pg_catalog',
+    );
+
+    // buildSuperuserSetupPsqlArgs enforces -c role=none, -c default_transaction_read_only=off,
+    // -c statement_timeout=<clamped>, optional -c event_triggers=off, and RESET ROLE
+    const setupArgs = buildSuperuserSetupPsqlArgs({
+      containerId: 'cid-setup',
+      sqlCommand: 'SELECT 1;',
+      statementTimeoutMs: 25000,
+      disableEventTriggers: true,
+    });
+    expect(setupArgs).toContain(
+      'PGOPTIONS=-c role=none -c search_path=pg_catalog -c default_transaction_read_only=off -c statement_timeout=25000 -c event_triggers=off',
+    );
+    expect(setupArgs).toContain('RESET ROLE');
+    expect(setupArgs[setupArgs.length - 1]).toBe('RESET ROLE;\nSELECT 1;');
+
+    const setupFallbackArgs = buildSuperuserSetupPsqlArgs({
+      containerId: 'cid-setup',
+      sqlCommand: 'SELECT 1;',
+      statementTimeoutMs: 50,
+      disableEventTriggers: false,
+    });
+    expect(setupFallbackArgs).toContain(
+      'PGOPTIONS=-c role=none -c search_path=pg_catalog -c default_transaction_read_only=off -c statement_timeout=1000',
+    );
+
+    // Verify buildReadOnlyAssertionRoleSetupSql covers BC-30R4B-01 & BC-30R4B-03 SQL invariants
+    const setupSql = buildReadOnlyAssertionRoleSetupSql('backupcert_ro_test1234', 'secret_pw');
+    // Part A: pg_catalog denylist + pg_init_privs dynamic check + non-bootstrap oid >= 16384
+    expect(setupSql).toContain('pg_catalog.pg_init_privs');
+    expect(setupSql).toContain("ip.privtype = 'i'");
+    expect(setupSql).toContain('pr.oid >= 16384');
+    expect(setupSql).toContain("'lo_create'");
+    expect(setupSql).toContain("'set_config'");
+    // Part B: third-party grantor revocation for datacl, nspacl, relacl, and attacl
+    expect(setupSql).toContain('pg_catalog.aclexplode(d.datacl)');
+    expect(setupSql).toContain("a.privilege_type IN ('CREATE', 'TEMPORARY', 'TEMP')");
+    expect(setupSql).toContain('pg_catalog.aclexplode(n2.nspacl)');
+    expect(setupSql).toContain('pg_catalog.aclexplode(cl.relacl)');
+    expect(setupSql).toContain('pg_catalog.aclexplode(att.attacl)');
+    expect(setupSql).toContain("cl.relkind IN ('r', 'p', 'v', 'm', 'f')");
+    expect(setupSql).toContain("cl.relkind = 'S'");
+    // BC-30R4B-03 Part A: cross-schema parameter/return/element type USAGE tracking & cleanup
+    expect(setupSql).toContain('pr.proargtypes::pg_catalog.oid[]');
+    expect(setupSql).toContain('pr.proallargtypes');
+    expect(setupSql).toContain('pr.prorettype');
+    expect(setupSql).toContain('t.typelem');
+    expect(setupSql).toContain('t.typbasetype');
+    expect(setupSql).toContain('granted_schemas');
+    expect(setupSql).toContain('FOREACH tmp_nsp IN ARRAY granted_schemas LOOP');
+    // BC-30R4B-03 Part B: RESET ROLE inside DO block and ALTER ROLE SET role = none
+    expect(setupSql).toContain('RESET ROLE;');
+    expect(setupSql).toContain('SET role = none');
   });
 });

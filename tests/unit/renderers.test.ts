@@ -125,6 +125,51 @@ describe('report renderers', () => {
     expect(md).toContain('45 CFR § 164.308\\(a\\)\\(7\\)\\(ii\\)\\(D\\)');
   });
 
+  it('renders refined PCI DSS v4.0.1 Requirement 12.10 (12.10.1 / 12.10.2) citation (BC-30R4B-P2-02)', () => {
+    const pair = generateEd25519KeyPair();
+    const envelope = buildAndSignVerificationReport({
+      drillId: '88888888-9999-aaaa-bbbb-cccccccccccc',
+      timestampUtc: '2026-12-30T11:00:00.000Z',
+      label: 'pci-prod',
+      frameworks: ['PCI-DSS-12.10'],
+      backup: {
+        fileName: 'payments.dump',
+        sizeBytes: 2048,
+        sha256: 'd'.repeat(64),
+        detectedFormat: 'custom',
+        formatUsed: 'custom',
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 500,
+        restoreDurationMs: 200,
+        verificationDurationMs: 50,
+        rtoMs: 750,
+        rtoTargetSeconds: 60,
+      },
+      restore: { success: true, exitCode: 0, errorSummary: null },
+      tables: [],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided',
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    });
+
+    const md = renderMarkdownReport(envelope);
+    expect(md).toContain('PCI-DSS-12.10');
+    expect(md).toContain('PCI DSS v4.0.1 Requirement 12.10 \\(12.10.1 / 12.10.2\\)');
+
+    const html = renderHtmlReport(envelope);
+    expect(html).toContain('PCI-DSS-12.10');
+  });
+
   it('renders 100% self-contained printable HTML with ZERO external URLs, signing scope note, and proper HTML escaping', () => {
     const envelope = makeEnvelope(1, 1600);
     const html = renderHtmlReport(envelope);

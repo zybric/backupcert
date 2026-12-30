@@ -18,7 +18,10 @@ const FRAMEWORK_DESCRIPTIONS = new Map<string, string>([
     'HIPAA-164.308',
     'HIPAA Security Rule 45 CFR § 164.308(a)(7)(ii)(D) — Contingency plan testing and revision procedures',
   ],
-  ['PCI-DSS-12.10', 'PCI DSS 12.10 — Incident response and periodic recovery verification'],
+  [
+    'PCI-DSS-12.10',
+    'PCI DSS v4.0.1 Requirement 12.10 (12.10.1 / 12.10.2) — Incident response and periodic recovery verification',
+  ],
 ]);
 
 export function escapeHtml(input: string): string {
