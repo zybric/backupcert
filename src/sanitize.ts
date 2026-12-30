@@ -44,21 +44,13 @@ export function hasLoneSurrogate(input: string): boolean {
   return false;
 }
 
+const STRICT_ASCII_DOCKER_IMAGE_RE = /^[\x21-\x7e]+$/;
+
 export function isValidDockerImageRef(raw: string): boolean {
-  if (raw.length === 0) {
+  if (raw.length === 0 || raw.startsWith('-')) {
     return false;
   }
-  if (ANY_UNSAFE_OR_SURROGATE_RE.test(raw) || /[\r\n\u2028\u2029]/.test(raw)) {
-    return false;
-  }
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.startsWith('-')) {
-    return false;
-  }
-  if (UNSAFE_IMAGE_CHAR_RE.test(trimmed) || hasLoneSurrogate(trimmed)) {
-    return false;
-  }
-  return true;
+  return STRICT_ASCII_DOCKER_IMAGE_RE.test(raw);
 }
 
 function stripLoneSurrogates(input: string): string {

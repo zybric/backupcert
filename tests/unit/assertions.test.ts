@@ -353,6 +353,69 @@ describe('RTO target threshold (--rto-target-seconds)', () => {
     // Failure report is still cryptographically valid
     expect(verifySignedReport(failEnvelope, pair.publicKeyPem).valid).toBe(true);
   });
+
+  it('guards totalRows against MAX_SAFE_INTEGER overflow and requires restore.exitCode === 0 for PASS in buildAndSignVerificationReport (P2 #1)', () => {
+    const pair = generateEd25519KeyPair();
+    const baseInput = {
+      drillId: '33333333-3333-3333-3333-333333333333',
+      timestampUtc: '2026-12-30T00:00:00.000Z',
+      label: 'p2-guard',
+      frameworks: ['SOC2-A1.3'],
+      backup: {
+        fileName: 'prod.dump',
+        sizeBytes: 1024,
+        sha256: 'e'.repeat(64),
+        detectedFormat: 'custom' as const,
+        formatUsed: 'custom' as const,
+      },
+      environment: {
+        pgImage: 'postgres:16-alpine',
+        postgresVersion: 'PostgreSQL 16.6',
+        containerDestroyed: true,
+        keepContainer: false,
+      },
+      timing: {
+        bootDurationMs: 500,
+        restoreDurationMs: 250,
+        verificationDurationMs: 50,
+        rtoMs: 800,
+        rtoTargetSeconds: null,
+      },
+      restore: {
+        success: true,
+        exitCode: 0 as number | null,
+        errorSummary: null,
+      },
+      tables: [{ schema: 'public', table: 'a', columnCount: 1, rowCount: 10 }],
+      assertions: [],
+      signing: {
+        privateKey: pair.privateKey,
+        keyMode: 'provided' as const,
+        publicKeyFingerprintSha256: pair.publicKeyFingerprintSha256,
+      },
+    };
+
+    // Overflowing totalRows (> Number.MAX_SAFE_INTEGER) throws RangeError
+    expect(() =>
+      buildAndSignVerificationReport({
+        ...baseInput,
+        tables: [
+          { schema: 'public', table: 'a', columnCount: 1, rowCount: Number.MAX_SAFE_INTEGER },
+          { schema: 'public', table: 'b', columnCount: 1, rowCount: 1 },
+        ],
+      }),
+    ).toThrow(RangeError);
+
+    // restore.success === true with exitCode !== 0 (3 or null) must produce FAIL, never contradictory PASS
+    for (const badExitCode of [3, null] as const) {
+      const env = buildAndSignVerificationReport({
+        ...baseInput,
+        restore: { success: true, exitCode: badExitCode, errorSummary: null },
+      });
+      expect(env.report.status).toBe('FAIL');
+      expect(verifySignedReport(env, pair.publicKeyPem).valid).toBe(true);
+    }
+  });
 });
 
 describe('validateReadOnlyAssertionSql (BC-30R2-04)', () => {

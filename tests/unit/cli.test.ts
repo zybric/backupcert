@@ -163,6 +163,9 @@ describe('CLI argument parsing', () => {
     expect(() => parseCliArgs(['verify'])).toThrow(CliUsageError);
     expect(() => parseCliArgs(['verify-sig'])).toThrow(CliUsageError);
     expect(() => parseCliArgs(['keygen', '--name', '../escape'])).toThrow(CliUsageError);
+    // P2 #4: reject leading hyphens in keygen --name
+    expect(() => parseCliArgs(['keygen', '--name', '-evil'])).toThrow(CliUsageError);
+    expect(() => parseCliArgs(['keygen', '--name=-evil'])).toThrow(CliUsageError);
     expect(() => parseCliArgs(['verify', 'a.sql', '--format', 'invalid'])).toThrow(CliUsageError);
     expect(() => parseCliArgs(['verify', 'a.sql', '--timeout', '0'])).toThrow(CliUsageError);
     expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=-v'])).toThrow(CliUsageError);
@@ -187,6 +190,19 @@ describe('CLI argument parsing', () => {
       CliUsageError,
     );
     expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16\ud800alpine'])).toThrow(
+      CliUsageError,
+    );
+    // P2 #2: reject zero-width chars, BOM, non-ASCII, and surrounding spaces in --pg-image
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16\u200b'])).toThrow(
+      CliUsageError,
+    );
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgres:16\ufeff'])).toThrow(
+      CliUsageError,
+    );
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=\ufeffpostgres:16'])).toThrow(
+      CliUsageError,
+    );
+    expect(() => parseCliArgs(['verify', 'a.sql', '--pg-image=postgr\u0435s:16'])).toThrow(
       CliUsageError,
     );
 
@@ -2183,6 +2199,96 @@ describe('CLI commands: keygen and verify-sig', () => {
       const cap = createMemoryIo();
       expect(await runCli(['verify-sig', p, '--pubkey', pubPath, '--json'], cap.io), label).toBe(1);
       expect((JSON.parse(cap.stdout) as { valid: boolean }).valid, label).toBe(false);
+    }
+  });
+
+  it('rejects unauthenticated signature.publicKeyPem dual-key/trailing-DER smuggling in verify-sig --pubkey (BC-R10-01)', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-cli-r10-01-'));
+    try {
+      const kp1 = generateEd25519KeyPair();
+      const kp2 = generateEd25519KeyPair();
+      const pubPath = path.join(tmpDir, 'trusted.pub');
+      await fsp.writeFile(pubPath, kp1.publicKeyPem, 'utf8');
+
+      const env = buildAndSignVerificationReport({
+        label: 'r10-test',
+        frameworks: ['SOC2-A1.3'],
+        backup: {
+          fileName: 'prod.sql',
+          sizeBytes: 512,
+          sha256: 'd'.repeat(64),
+          detectedFormat: 'plain',
+          formatUsed: 'plain',
+        },
+        environment: {
+          pgImage: 'postgres:16-alpine',
+          postgresVersion: 'PostgreSQL 16.6',
+          containerDestroyed: true,
+          keepContainer: false,
+        },
+        timing: {
+          bootDurationMs: 500,
+          restoreDurationMs: 200,
+          verificationDurationMs: 50,
+          rtoMs: 750,
+          rtoTargetSeconds: 10,
+        },
+        restore: { success: true, exitCode: 0, errorSummary: null },
+        tables: [{ schema: 'public', table: 'users', columnCount: 2, rowCount: 5 }],
+        assertions: [],
+        signing: {
+          privateKey: kp1.privateKey,
+          keyMode: 'provided',
+          publicKeyFingerprintSha256: kp1.publicKeyFingerprintSha256,
+        },
+      });
+
+      const spki1 = kp1.publicKey.export({ type: 'spki', format: 'der' });
+      const spki2 = kp2.publicKey.export({ type: 'spki', format: 'der' });
+      const spki1B64 = spki1.toString('base64');
+      const wsPad = ' \t\n'.repeat(1366);
+
+      const smuggledVariants: Array<[string, string]> = [
+        [
+          'dual-key-trailing-der',
+          `-----BEGIN PUBLIC KEY-----\n${Buffer.concat([
+            spki1,
+            spki2,
+            Buffer.from('SMUGGLED'),
+          ]).toString('base64')}\n-----END PUBLIC KEY-----\n`,
+        ],
+        [
+          'ws-mixed-eol-60-line-wrap',
+          `${wsPad}-----BEGIN PUBLIC KEY-----\r\n${spki1B64.split('').join('\n')}\n-----END PUBLIC KEY-----\r\n${wsPad}`,
+        ],
+        [
+          '30-30-line-wrap',
+          `-----BEGIN PUBLIC KEY-----\n${spki1B64.slice(0, 30)}\n${spki1B64.slice(30)}\n-----END PUBLIC KEY-----\n`,
+        ],
+        [
+          'double-trailing-newline',
+          `${kp1.publicKeyPem}\n`,
+        ],
+      ];
+
+      for (const [label, badPubPem] of smuggledVariants) {
+        const smuggled = structuredClone(env);
+        smuggled.signature.publicKeyPem = badPubPem;
+        const repPath = path.join(tmpDir, `${label}.json`);
+        await fsp.writeFile(repPath, JSON.stringify(smuggled), 'utf8');
+
+        const cap = createMemoryIo();
+        const code = await runCli(['verify-sig', repPath, '--pubkey', pubPath, '--json'], cap.io);
+        expect(code, label).toBe(1);
+        const parsed = JSON.parse(cap.stdout) as { valid: boolean; errors: string[] };
+        expect(parsed.valid, label).toBe(false);
+        expect(
+          parsed.errors.some((e) => e.includes('canonical') || e.includes('trailing')),
+          label,
+        ).toBe(true);
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
     }
   });
 
