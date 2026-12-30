@@ -7,25 +7,31 @@ import { describe, expect, it, vi } from 'vitest';
 import { generateEd25519KeyPair, sha256File } from '../../src/crypto.js';
 import {
   buildDockerRunArgs,
+  buildPlainSqlEofTrailer,
   buildReadOnlyPsqlArgs,
   buildReadOnlyRoleSetupSql,
   buildRestoreInvocationSpec,
   buildSuperuserSetupPsqlArgs,
+  buildSuperuserSetupPsqlStdin,
   classifyRestoreDiagnostics,
   CONTAINER_MEMORY_LIMIT,
   CONTAINER_MEMORY_SWAP_LIMIT,
   CONTAINER_PIDS_LIMIT,
   CONTAINER_REQUIRED_CAPS,
+  createPlainSqlRestoreGuard,
   EXTENSIONS_INVENTORY_SQL,
+  formatExpectedEofSentinelLine,
   hasTrailingEofSentinel,
   INVENTORY_METADATA_ONLY_SQL,
   INVENTORY_WITH_XPATH_SQL,
+  isPsqlRawStderrErrorLine,
   MAX_EXTENSIONS_INVENTORY,
   parseRestoredExtensionsJson,
   parseRestoredInventoryJson,
   quotePgIdentifier,
   remainingTimeoutMs,
   sanitizeStderr,
+  setupReadOnlyAssertionRole,
   streamHandleWithSha256,
   TimeoutError,
 } from '../../src/docker.js';
@@ -3578,6 +3584,412 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
     }
   });
 
+  it('hardens plain SQL streaming against meta-commands, unterminated COPY, and raw stderr errors while preserving legitimate pg_dump \\restrict and COPY rows (BC-R6B-02)', async () => {
+    const runGuard = async (
+      input: string,
+      opts: { supersedePgDumpRestrict: boolean; chunkSize?: number; eofPrefix?: string; eofTrailer?: string },
+    ): Promise<string> => {
+      const guard = createPlainSqlRestoreGuard({
+        supersedePgDumpRestrict: opts.supersedePgDumpRestrict,
+        eofPrefix: opts.eofPrefix ? Buffer.from(opts.eofPrefix, 'utf8') : undefined,
+        eofTrailer: opts.eofTrailer ? Buffer.from(opts.eofTrailer, 'utf8') : undefined,
+      });
+      const out: Buffer[] = [];
+      return new Promise((resolve, reject) => {
+        guard.on('data', (c: Buffer) => out.push(c));
+        guard.on('error', reject);
+        guard.on('end', () => resolve(Buffer.concat(out).toString('utf8')));
+        const buf = Buffer.from(input, 'utf8');
+        const step = opts.chunkSize ?? buf.length;
+        for (let i = 0; i < buf.length; i += Math.max(1, step)) {
+          guard.write(buf.subarray(i, i + Math.max(1, step)));
+        }
+        guard.end();
+      });
+    };
+
+    // 1. Valid SQL with quotes, E-strings, dollar-quotes, nested block comments, $1 params, COPY rows with \! and \q, and pg_dump \restrict/\unrestrict
+    const validDump = [
+      '\uFEFF-- Header with \\! and \\q in comment',
+      '\\restrict DumpKey0123456789ABCDEF',
+      '/* outer /* nested \\! comment */ still comment \\q */',
+      "CREATE TABLE public.docs (id int, body text);",
+      "INSERT INTO public.docs VALUES (1, 'literal \\! and \\q and \\unset');",
+      "INSERT INTO public.docs VALUES (2, E'escaped \\' \\! still in string');",
+      'CREATE FUNCTION public.f(int) RETURNS text LANGUAGE sql AS $fn$ SELECT $1::text || \'\\! \\q\'; $fn$;',
+      'COPY public.docs (id, body) FROM stdin;',
+      '3\t\\! sh -c "cat"',
+      '4\t\\q',
+      '5\t\\\\. not end of copy',
+      '\\.',
+      'SELECT \'ok\'',
+      '\\unrestrict DumpKey0123456789ABCDEF',
+    ].join('\n');
+
+    // Test both whole-buffer and 1-byte/7-byte chunk boundaries
+    for (const chunkSize of [validDump.length, 7, 1]) {
+      const transformed = await runGuard(validDump, {
+        supersedePgDumpRestrict: true,
+        chunkSize,
+        eofPrefix: '\\restrict outerkey123\n',
+        eofTrailer: '\n;\n\\unrestrict outerkey123\n',
+      });
+      expect(transformed.startsWith('\\restrict outerkey123\n-- Header')).toBe(true);
+      expect(transformed.endsWith('\n;\n\\unrestrict outerkey123\n')).toBe(true);
+      expect(transformed).not.toContain('\\restrict DumpKey0123456789ABCDEF');
+      expect(transformed).not.toContain('\\unrestrict DumpKey0123456789ABCDEF');
+      expect(transformed).toContain('3\t\\! sh -c "cat"');
+      expect(transformed).toContain('5\t\\\\. not end of copy');
+    }
+
+    // Legacy psql (!supersedePgDumpRestrict) passes pg_dump \restrict through so old psql emits invalid command \restrict -> pg_version_mismatch
+    const legacyOut = await runGuard('\\restrict DumpKey123\nSELECT 1;\n\\unrestrict DumpKey123\n', {
+      supersedePgDumpRestrict: false,
+    });
+    expect(legacyOut).toContain('\\restrict DumpKey123');
+
+    // 2. Malicious meta-commands and malformed blocks must all fail closed
+    const badInputs: Array<[string, string, boolean]> = [
+      ['bang', '\\! echo pwned\n', true],
+      ['bang-midline', 'SELECT 1; \\! echo pwned\n', true],
+      ['bang-after-copy-semi', 'COPY public.t FROM stdin; \\! echo pwned\n\\.\n', true],
+      ['quit', 'SELECT 1;\n\\q\n', true],
+      ['unset', '\\unset ON_ERROR_STOP\nSELECT 1;\n', true],
+      ['set', '\\set ON_ERROR_STOP 0\n', true],
+      ['gexec', "SELECT 'SELECT 1' \\gexec\n", true],
+      ['watch', 'SELECT 1 \\watch 1\n', true],
+      ['include', '\\i /etc/passwd\n', true],
+      ['output', '\\o /tmp/leak\n', true],
+      ['copy-meta', "\\copy (SELECT 1) TO PROGRAM 'id'\n", true],
+      ['echo-spoof', '\\echo backupcert_eof_0000 1\n', true],
+      ['legacy-scs-escape-breakout', "SET standard_conforming_strings = off;\nSELECT '\\'' ; \\! echo pwned\n", false],
+      ['set-config-scs-breakout', "SELECT pg_catalog.set_config('standard_conforming_strings', 'off', false);\nSELECT '\\'' ; \\! echo pwned\n", false],
+      ['unterminated-copy', 'CREATE TABLE t(v text);\nCOPY public.t FROM stdin;\nrow1\n', true],
+      ['nested-restrict', '\\restrict keyA\n\\restrict keyB\n\\unrestrict keyB\n\\unrestrict keyA\n', true],
+      ['mismatched-unrestrict', '\\restrict keyA\n\\unrestrict keyWrong\n', true],
+      ['unclosed-restrict', '\\restrict keyA\nSELECT 1;\n', true],
+      // Round 1 review P0-1, P0-2, P0-3 regression vectors
+      [
+        'poc-1a-copy-where-from-stdin',
+        "CREATE TABLE public.t (stdin int);\nCOPY public.t FROM '/dev/null' WHERE 1 IS DISTINCT FROM stdin;\n\\! echo pwn\n\\q\n\\.\n",
+        false,
+      ],
+      [
+        'poc-1b-copy-sameline-sql',
+        "CREATE TABLE public.t (a text);\nCOPY public.t FROM stdin; SELECT '\n\\.\n'; \\! echo pwn\n\\q\n",
+        false,
+      ],
+      [
+        'poc-1b-copy-sameline-block-comment',
+        'CREATE TABLE public.t (a text);\nCOPY public.t FROM stdin; /* trailing */\n\\.\n',
+        true,
+      ],
+      [
+        'poc-2a-dquote-dollar-quote',
+        'DO LANGUAGE "plpgsql"$t$ BEGIN PERFORM 1; -- \'\n END $t$;\n\\! echo pwn\n\\q\n',
+        false,
+      ],
+      [
+        'poc-2b-long-dollar-tag',
+        `SELECT $${'a'.repeat(130)}$' ; $${'a'.repeat(130)}$;\n\\! echo pwn\n\\q\n`,
+        false,
+      ],
+      [
+        'poc-2b-long-dollar-tag-modern',
+        `SELECT $${'a'.repeat(130)}$ok$${'a'.repeat(130)}$;\n`,
+        true,
+      ],
+      [
+        'poc-2c-numeric-prefix-dollar-quote',
+        "SELECT 1$t$'$t$ \\! echo pwn\n\\q\n",
+        false,
+      ],
+      [
+        'poc-3a-reset-all-scs',
+        "SET standard_conforming_strings = off;\nRESET ALL;\nSELECT '\\';\n\\! echo pwn\n\\q\n",
+        false,
+      ],
+      [
+        'poc-3b-quoted-scs',
+        'SET "standard_conforming_strings" = off;\nSELECT \'\\\'\' ; \\! echo pwn\n\\q\n',
+        false,
+      ],
+      [
+        'poc-3c-setconfig-dollar-scs',
+        "SELECT pg_catalog.set_config('standard_conforming_strings', $$off$$, false);\nSELECT '\\'' ; \\! echo pwn\n\\q\n",
+        false,
+      ],
+      [
+        'poc-3-odd-backslashes-fallback',
+        "SELECT '\\\\\\';\n",
+        false,
+      ],
+      // Round 2 R2-P0-1 regression vectors: numeric literals with decimal point / separator / hex before e'/E'
+      [
+        'poc-r2-1-dot-e-fallback',
+        "SELECT 1.e'\\' \\r\n\\! sh -c 'echo pwned'\n\\q\n'\nBROKEN SYNTAX HERE;\n",
+        false,
+      ],
+      [
+        'poc-r2-1-dot-e-modern',
+        "SELECT 1.e'\\' \\r\n\\! sh -c 'echo pwned'\n\\q\n'\nBROKEN SYNTAX HERE;\n",
+        true,
+      ],
+      [
+        'poc-r2-1-dot-upper-E',
+        "SELECT 1.E'\\' \\r\n\\! echo pwn\n\\q\n'\n",
+        true,
+      ],
+      [
+        'poc-r2-1-5-e',
+        "SELECT 1.5e'\\' \\r\n\\! echo pwn\n\\q\n'\n",
+        true,
+      ],
+      [
+        'poc-r2-1-underscore-dot-e',
+        "SELECT 1_0.e'\\' \\r\n\\! echo pwn\n\\q\n'\n",
+        true,
+      ],
+      [
+        'poc-r2-leading-dot-5-e',
+        "SELECT .5e'\\' \\r\n\\! echo pwn\n\\q\n'\n",
+        true,
+      ],
+      [
+        'poc-r2-hex-0xe',
+        "SELECT 0xe'\\' \\r\n\\! echo pwn\n\\q\n'\n",
+        true,
+      ],
+      // Unclosed lexical states at EOF must all fail closed
+      ['unclosed-single-quote-eof', "SELECT 'unclosed", false],
+      ['unclosed-double-quote-eof', 'SELECT "unclosed', false],
+      ['unclosed-dollar-quote-eof', 'SELECT $tag$unclosed', false],
+      ['unclosed-block-comment-eof', 'SELECT 1; /* unclosed', false],
+      ['incomplete-dollar-tag-eof', 'SELECT $unclosed_tag', false],
+    ];
+
+    for (const [label, sql, supersede] of badInputs) {
+      await expect(
+        runGuard(sql, { supersedePgDumpRestrict: supersede, chunkSize: 5 }),
+        label,
+      ).rejects.toThrow(
+        /Disallowed|Unterminated|Nested|Unexpected|exceeded maximum supported length|Ambiguous backslash/,
+      );
+    }
+
+    // Legitimate non-stdin COPY with WHERE ... IS DISTINCT FROM stdin, DO LANGUAGE "plpgsql"$t$ ... ' ... $t$;,
+    // E'...\'' escapes, '' escapes, even backslashes before ', COPY FROM /* comment */ stdin, and cNoSemi must PASS
+    const legitR1Modern = [
+      '\\restrict LegitKeyR1',
+      'CREATE TABLE public.t (stdin int, body text);',
+      "COPY public.t FROM '/dev/null' WHERE 1 IS DISTINCT FROM stdin;",
+      'COPY public.t (stdin, body) FROM /* comment */ stdin; -- ok comment',
+      "1\trow with \\! and \\q",
+      '\\.',
+      'DO LANGUAGE "plpgsql"$t$ BEGIN PERFORM 1; -- \'',
+      ' END $t$;',
+      "INSERT INTO public.t VALUES (2, E'escaped \\' quote');",
+      "INSERT INTO public.t VALUES (3, 'it''s fine');",
+      "INSERT INTO public.t VALUES (4, 'even\\\\');",
+      "SELECT 1. + E'ok\\'';",
+      "SELECT 'ok'",
+      '\\unrestrict LegitKeyR1',
+    ].join('\n');
+    for (const supersede of [true, false]) {
+      const payload = supersede
+        ? legitR1Modern
+        : legitR1Modern
+            .replace('\\restrict LegitKeyR1\n', '')
+            .replace('\n\\unrestrict LegitKeyR1', '');
+      for (const chunkSize of [payload.length, 3, 1]) {
+        const out = await runGuard(payload, { supersedePgDumpRestrict: supersede, chunkSize });
+        expect(out, `supersede=${supersede} chunk=${chunkSize}`).toContain("SELECT 'ok'");
+      }
+    }
+
+    // 3. EOF trailer and expected sentinel format contract
+    const sentinel = 'backupcert_eof_0123456789abcdef0123456789abcdef';
+    const expectedLine = formatExpectedEofSentinelLine(sentinel);
+    expect(expectedLine).toBe(`${sentinel} 1`);
+    const trailerText = buildPlainSqlEofTrailer(sentinel).toString('utf8');
+    expect(trailerText).toBe(`\n;\nDISCARD ALL;\n\\echo ${sentinel} :ON_ERROR_STOP\n`);
+    const trailerNoSemi = buildPlainSqlEofTrailer(sentinel, { flushPendingStatement: false }).toString('utf8');
+    expect(trailerNoSemi).toBe(`\nDISCARD ALL;\n\\echo ${sentinel} :ON_ERROR_STOP\n`);
+    expect(hasTrailingEofSentinel(`DISCARD ALL\n${sentinel} 1\n`, expectedLine)).toBe(true);
+    expect(hasTrailingEofSentinel(`DISCARD ALL\n${sentinel} off\n`, expectedLine)).toBe(false);
+    expect(hasTrailingEofSentinel(`DISCARD ALL\n${sentinel} 0\n`, expectedLine)).toBe(false);
+    expect(hasTrailingEofSentinel(`DISCARD ALL\n${sentinel}\n`, expectedLine)).toBe(false);
+
+    // Dynamic trailer omits bare `;` after COPY ... \. so psql never re-executes COPY, and includes `;` for trailing no-semi SQL
+    const runDynamicTrailer = async (sql: string): Promise<string> => {
+      const guard = createPlainSqlRestoreGuard({
+        supersedePgDumpRestrict: false,
+        eofTrailer: (hasPending) =>
+          buildPlainSqlEofTrailer(sentinel, { flushPendingStatement: hasPending }),
+      });
+      const out: Buffer[] = [];
+      return new Promise((resolve, reject) => {
+        guard.on('data', (c: Buffer) => out.push(c));
+        guard.on('error', reject);
+        guard.on('end', () => resolve(Buffer.concat(out).toString('utf8')));
+        guard.end(Buffer.from(sql, 'utf8'));
+      });
+    };
+    const afterCopyOut = await runDynamicTrailer(
+      'CREATE TABLE t(id int);\nCOPY t FROM stdin;\n1\n\\.\n-- trailing comment\n',
+    );
+    expect(afterCopyOut.endsWith(`\nDISCARD ALL;\n\\echo ${sentinel} :ON_ERROR_STOP\n`)).toBe(true);
+    expect(afterCopyOut).not.toContain('\n;\nDISCARD ALL;');
+    const afterNoSemiOut = await runDynamicTrailer("CREATE TABLE t(id int);\nSELECT 'ok'");
+    expect(afterNoSemiOut.endsWith(`\n;\nDISCARD ALL;\n\\echo ${sentinel} :ON_ERROR_STOP\n`)).toBe(true);
+
+    // Bare CR terminates `--` comments in both normal SQL and COPY wait-eol states (matches psql lexer)
+    await expect(runDynamicTrailer('-- comment\r\\! echo pwned\n')).rejects.toThrow(
+      /Disallowed psql meta-command/,
+    );
+    await expect(
+      runDynamicTrailer('COPY public.t FROM stdin; -- comment\rSELECT 1;\n1\n\\.\n'),
+    ).rejects.toThrow(/Disallowed trailing SQL/);
+    const crlfCommentCopyOut = await runDynamicTrailer(
+      '-- crlf comment\r\nCOPY public.t FROM stdin; -- comment\r\n1\r\n\\.\r\n',
+    );
+    expect(crlfCommentCopyOut).toContain('COPY public.t FROM stdin;');
+
+    // 4. Raw stderr error line matcher (top-level and psql:-prefixed ERROR/FATAL/PANIC)
+    for (const errLine of [
+      'ERROR:  syntax error at or near "BROKEN"',
+      'FATAL:  terminating connection',
+      'PANIC:  could not write to file',
+      'psql:<stdin>:3: ERROR:  syntax error at or near "BROKEN"',
+      'psql:-:3: ERROR:  relation "missing" does not exist',
+      'psql:stdin:7: FATAL:  database does not exist',
+      'psql:<stdin>:2: error: backslash commands are restricted; only \\unrestrict is allowed',
+      'psql: error: connection to server failed',
+    ]) {
+      expect(isPsqlRawStderrErrorLine(errLine), errLine).toBe(true);
+    }
+    for (const benignLine of [
+      'NOTICE:  relation "t" already exists, skipping',
+      'WARNING:  nonstandard use of escape in a string literal',
+      'psql:<stdin>:1: NOTICE:  ERROR: benign notice text',
+      'DETAIL:  ERROR: detail line',
+      'HINT:  try again',
+      'CREATE TABLE',
+    ]) {
+      expect(isPsqlRawStderrErrorLine(benignLine), benignLine).toBe(false);
+    }
+  });
+
+  it('passes setupReadOnlyAssertionRole SQL via stdin (-f -) so roPassword never appears in host argv (BC-R6B-P2-01)', async () => {
+    const args = buildSuperuserSetupPsqlArgs({
+      containerId: 'cid-123',
+      statementTimeoutMs: 5000,
+      disableEventTriggers: true,
+    });
+    expect(args).toContain('-i');
+    expect(args).toContain('-f');
+    expect(args).toContain('-');
+    expect(args).not.toContain('-c');
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-ro-argv-'));
+    const argvFile = path.join(tmpDir, 'captured-argv.txt');
+    const stdinFile = path.join(tmpDir, 'captured-stdin.txt');
+    try {
+      await fsp.writeFile(
+        path.join(tmpDir, 'docker'),
+        [
+          '#!/bin/sh',
+          `printf '%s\\n' "$@" > "${argvFile}"`,
+          `cat > "${stdinFile}"`,
+          'exit 0',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      const prevPath = process.env.PATH ?? '';
+      process.env.PATH = `${tmpDir}${path.delimiter}${prevPath}`;
+      try {
+        const container: { containerId: string; containerName: string; password: string; roUser?: string; roPassword?: string } = {
+          containerId: 'cid-ro-test',
+          containerName: 'backupcert-ro-test',
+          password: 'admin-password-secret',
+        };
+        await setupReadOnlyAssertionRole(container, 5000);
+        expect(container.roUser).toMatch(/^backupcert_ro_[0-9a-f]{8}$/);
+        expect(container.roPassword).toMatch(/^[0-9a-f]{48}$/);
+
+        const capturedArgv = await fsp.readFile(argvFile, 'utf8');
+        const capturedStdin = await fsp.readFile(stdinFile, 'utf8');
+        expect(capturedArgv).toContain('-c role=none');
+        expect(capturedArgv).toContain('-c statement_timeout=');
+        expect(capturedArgv).not.toContain(container.roPassword!);
+        expect(capturedArgv).not.toContain(container.password);
+        expect(capturedArgv).not.toContain('CREATE ROLE');
+        expect(capturedStdin).toContain('RESET ROLE;');
+        expect(capturedStdin).toContain(container.roPassword!);
+        expect(capturedStdin).toContain(container.roUser!);
+      } finally {
+        process.env.PATH = prevPath;
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('redacts libpq key-value password=... credentials in unquoted and single-quoted forms (BC-R6B-P2-02)', () => {
+    expect(
+      sanitizeStderr(
+        'ERROR: connection failed for host=db.internal port=5432 user=app password=SuperSecret123! dbname=prod',
+        [],
+      ),
+    ).toBe(
+      'ERROR: connection failed for host=db.internal port=5432 user=app password=[REDACTED] dbname=prod',
+    );
+
+    expect(
+      sanitizeStderr(
+        "ERROR: connection failed for host=db.internal password='my secret \\'quoted\\' pass' dbname=prod",
+        [],
+      ),
+    ).toBe('ERROR: connection failed for host=db.internal password=[REDACTED] dbname=prod');
+
+    expect(
+      sanitizeStderr(
+        "ERROR: bad conninfo PASSWORD = 'abc\\\\def' host=127.0.0.1",
+        [],
+      ),
+    ).toBe('ERROR: bad conninfo PASSWORD = [REDACTED] host=127.0.0.1');
+
+    expect(
+      sanitizeStderr('ERROR: truncated conninfo host=db password=\'unclosed_secret_tail', []),
+    ).toBe('ERROR: truncated conninfo host=db password=[REDACTED]');
+
+    // ANSI-split libpq password= redaction in post-strip second pass
+    expect(
+      sanitizeStderr('ERROR: conn pass\x1b[31mword=Hidden\x1b[0mVal123 dbname=app', []),
+    ).toBe('ERROR: conn password=[REDACTED] dbname=app');
+
+    // Deterministic output & bounded redaction on 50,000-char adversarial input (no flaky wall-clock assertion)
+    expect(sanitizeStderr(`ERROR: password='${'a'.repeat(50000)}`, [])).toBe(
+      'ERROR: password=[REDACTED]',
+    );
+  });
+
+  it('classifies psql invalid command \\restrict as pg_version_mismatch (BC-R6B-P2-07)', () => {
+    for (const sample of [
+      'invalid command \\restrict',
+      'psql:<stdin>:1: error: invalid command \\restrict',
+      'psql:-:1: invalid command \\restrict',
+      'ERROR:  invalid command \\restrict',
+    ]) {
+      const diags = classifyRestoreDiagnostics(sample);
+      expect(diags.map((d) => d.code), sample).toEqual(['pg_version_mismatch']);
+    }
+
+    // Must NOT spoof pg_version_mismatch via redacted or DETAIL lines
+    expect(classifyRestoreDiagnostics('DETAIL:  invalid command \\restrict')).toEqual([]);
+    expect(classifyRestoreDiagnostics('psql:<stdin>:1: error: invalid command \\restrict [REDACTED]')).toEqual([]);
+  });
+
   it('redacts PostgreSQL invalid time zone displacement value single-line and multiline PII across bare, psql, and pg_restore prefixes (BC-R10-04)', () => {
     const vectors = [
       'ERROR:  invalid time zone displacement value: "SSN-123-45-6789"',
@@ -4456,22 +4868,30 @@ describe('Security Audit Run 2 regressions (BC-30R2-02, BC-30R2-03, BC-30R2-04)'
     );
 
     // buildSuperuserSetupPsqlArgs enforces -c role=none, -c default_transaction_read_only=off,
-    // -c statement_timeout=<clamped>, optional -c event_triggers=off, and RESET ROLE
+    // -c statement_timeout=<clamped>, optional -c event_triggers=off, and stdin streaming (-i -f -)
+    // with explicit RESET ROLE in buildSuperuserSetupPsqlStdin
     const setupArgs = buildSuperuserSetupPsqlArgs({
       containerId: 'cid-setup',
-      sqlCommand: 'SELECT 1;',
       statementTimeoutMs: 25000,
       disableEventTriggers: true,
     });
     expect(setupArgs).toContain(
       'PGOPTIONS=-c role=none -c search_path=pg_catalog -c default_transaction_read_only=off -c statement_timeout=25000 -c event_triggers=off',
     );
-    expect(setupArgs).toContain('RESET ROLE');
-    expect(setupArgs[setupArgs.length - 1]).toBe('RESET ROLE;\nSELECT 1;');
+    expect(setupArgs).toContain('-i');
+    expect(setupArgs).toContain('-f');
+    expect(setupArgs).toContain('-');
+    expect(setupArgs).not.toContain('-c');
+
+    const setupStdin = buildSuperuserSetupPsqlStdin('SELECT 1;');
+    expect(setupStdin).toContain('RESET ROLE;');
+    expect(setupStdin).toContain('SET default_transaction_read_only = off;');
+    expect(setupStdin).toContain('SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE;');
+    expect(setupStdin).toContain('SET search_path = pg_catalog;');
+    expect(setupStdin.endsWith('RESET ROLE;\nSELECT 1;')).toBe(true);
 
     const setupFallbackArgs = buildSuperuserSetupPsqlArgs({
       containerId: 'cid-setup',
-      sqlCommand: 'SELECT 1;',
       statementTimeoutMs: 50,
       disableEventTriggers: false,
     });

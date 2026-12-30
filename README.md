@@ -44,10 +44,12 @@ BackupCert runs 100% locally with **zero runtime dependencies** and **zero outbo
 
 ## Quickstart
 
+> **Supply-Chain Pinning:** For production and CI usage, pin `github:zybric/backupcert#<commit-sha>` to a verified 40-character commit SHA (or an immutable release tag such as `#v0.1.2`) rather than a floating branch. See [`examples/github-actions/postgres-restore-drill.yml`](examples/github-actions/postgres-restore-drill.yml) for the latest verified commit SHA.
+
 ### 1. Generate a long-lived Ed25519 signing keypair (recommended for CI & auditors)
 
 ```bash
-npx --yes github:zybric/backupcert keygen --out-dir ./keys --name prod-audit
+npx --yes github:zybric/backupcert#v0.1.2 keygen --out-dir ./keys --name prod-audit
 ```
 
 This creates:
@@ -57,7 +59,7 @@ This creates:
 ### 2. Run a zero-egress restore verification drill
 
 ```bash
-npx --yes github:zybric/backupcert verify ./nightly.dump \
+npx --yes github:zybric/backupcert#v0.1.2 verify ./nightly.dump \
   --pg-image postgres:16-alpine \
   --label prod-rds-primary \
   --assert-rows "public.users>=100" \
@@ -77,18 +79,19 @@ Compatible with `pg_dump` backups from **AWS RDS**, **Supabase**, **Neon**, and 
 ### 3. Verify evidence offline (no Docker or network required)
 
 ```bash
-npx --yes github:zybric/backupcert verify-sig ./backupcert-evidence/backupcert-report.json \
+npx --yes github:zybric/backupcert#v0.1.2 verify-sig ./backupcert-evidence/backupcert-report.json \
   --pubkey ./keys/prod-audit.pub
 ```
 
 ### Alternative: Build from source (air-gapped / local checkout)
 
-If you prefer a pinned local checkout instead of `npx --yes github:zybric/backupcert`:
+If you prefer a pinned local checkout (recommended for strict air-gapped environments), check out a verified commit SHA or release tag and install dependencies with `--ignore-scripts`:
 
 ```bash
 git clone https://github.com/zybric/backupcert.git
 cd backupcert
-npm ci && npm run build
+git checkout v0.1.2
+npm ci --ignore-scripts && npm run build
 node dist/cli.js --version
 ```
 
@@ -271,6 +274,7 @@ Note that only `backupcert-report.json` is cryptographically signed; `backupcert
 - **TOCTOU-Free Backup Hashing:** BackupCert opens the backup file once and computes the SHA-256 digest directly over the exact byte stream restored into the isolated container.
 - **No Raw Data Exposure:** Reports contain only structural metadata (schema names, table names, column counts, exact row counts, empty-table counts, and installed PostgreSQL extensions from `pg_catalog.pg_extension`), enforced restore tool/flag provenance (`pg_restore --no-owner --no-privileges --exit-on-error` or `psql -X -v ON_ERROR_STOP=1`), zero-PII static restore failure diagnostics, assertion pass/fail + scalar results, timing metrics, file SHA-256 digests, and cryptographic signatures. Raw table rows are never written to reports, and PostgreSQL diagnostic stderr lines (`DETAIL`, `CONTEXT`, `LINE`, `STATEMENT`, `Command was`, and quoted error value literals) are redacted fail-closed before inclusion in error summaries.
 - **No Shell Interpolation:** All Docker and PostgreSQL invocations use `execFile` / `spawn` with explicit argument arrays (`shell: false`). Row assertion identifiers are validated against strict PostgreSQL identifier regexes.
+- **Plain SQL Meta-Command Locking (CVE-2025-8714):** Plain SQL (`.sql` / `.sql.gz`) restores require a patched PostgreSQL `--pg-image` whose `psql` binary enforces native `\restrict` meta-command locking (PostgreSQL `13.22+`, `14.19+`, `15.14+`, `16.10+`, `17.6+`, or `18+`). BackupCert fails closed on unpatched `psql` images instead of silently downgrading; upgrade `--pg-image` or use custom/tar dumps (`pg_dump -Fc` / `-Ft`), which restore via `pg_restore`.
 - **Guaranteed Teardown:** Ephemeral containers are always destroyed in `try / finally` blocks and `SIGINT` / `SIGTERM` handlers (unless `--keep-container` is explicitly passed for debugging), and `environment.containerDestroyed` is verified via `docker inspect` before signing the report.
 - **Self-Contained Printable HTML:** `backupcert-report.html` contains zero external URLs, scripts, fonts, or stylesheets and is styled with `@media print` for offline PDF archiving.
 

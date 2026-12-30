@@ -441,4 +441,88 @@ describe('check-example-ref (BC-R4S-01 CI drift guard)', () => {
     expect(freshTagPush.status).toBe(0);
     expect(freshTagPush.stdout).toContain('against HEAD');
   });
+
+  it('enforces strict HEAD drift checks with no BEFORE_SHA exemption for schedule and workflow_dispatch (BC-R6B-01)', async () => {
+    const repoDir = await initTempRepo();
+    tempDirs.push(repoDir);
+
+    const runtime1 = await writeAndCommit(
+      repoDir,
+      {
+        'src/cli.ts': 'export const v = 1;\n',
+        [DEFAULT_EXAMPLE_REL_PATH]: makeWorkflowYaml(ZERO_SHA),
+      },
+      'runtime 1',
+    );
+    const cleanMain = await writeAndCommit(
+      repoDir,
+      { [DEFAULT_EXAMPLE_REL_PATH]: makeWorkflowYaml(runtime1) },
+      'pin runtime 1',
+    );
+    // Subsequent runtime commit leaves BACKUPCERT_REF stale behind HEAD
+    const runtime2 = await writeAndCommit(
+      repoDir,
+      { 'src/docker.ts': 'export const v = 2;\n' },
+      'runtime 2 security fix',
+    );
+
+    for (const eventName of ['schedule', 'workflow_dispatch'] as const) {
+      // Even if BEFORE_SHA is populated with an older clean commit, schedule/workflow_dispatch MUST resolve to HEAD and FAIL
+      const resolvedWithBefore = resolveTargetRef(repoDir, {
+        eventName,
+        refType: 'branch',
+        refName: 'main',
+        beforeSha: cleanMain,
+      });
+      expect(resolvedWithBefore, eventName).toEqual({ targetRef: 'HEAD', error: null });
+
+      const checkWithBefore = checkExampleRef({
+        repoDir,
+        eventName,
+        refType: 'branch',
+        refName: 'main',
+        beforeSha: cleanMain,
+      });
+      expect(checkWithBefore.ok, `${eventName} with BEFORE_SHA`).toBe(false);
+      expect(checkWithBefore.targetRef, eventName).toBe('HEAD');
+      expect(checkWithBefore.latestRuntimeSha, eventName).toBe(runtime2);
+
+      const cliWithBefore = runScript(repoDir, [], {
+        EVENT_NAME: eventName,
+        REF_TYPE: 'branch',
+        REF_NAME: 'main',
+        BEFORE_SHA: cleanMain,
+      });
+      expect(cliWithBefore.status, `${eventName} CLI with BEFORE_SHA`).toBe(1);
+      expect(cliWithBefore.stderr, eventName).toContain('Stale BACKUPCERT_REF');
+      expect(cliWithBefore.stderr, eventName).toContain('on HEAD');
+
+      // Empty BEFORE_SHA also resolves to HEAD and fails when stale
+      const cliEmptyBefore = runScript(repoDir, [], {
+        EVENT_NAME: eventName,
+        REF_TYPE: 'branch',
+        REF_NAME: 'main',
+        BEFORE_SHA: '',
+      });
+      expect(cliEmptyBefore.status, `${eventName} CLI empty BEFORE_SHA`).toBe(1);
+      expect(cliEmptyBefore.stderr, eventName).toContain('on HEAD');
+    }
+
+    // Once BACKUPCERT_REF is updated to runtime2, both schedule and workflow_dispatch PASS against HEAD
+    await writeAndCommit(
+      repoDir,
+      { [DEFAULT_EXAMPLE_REL_PATH]: makeWorkflowYaml(runtime2) },
+      'pin runtime 2',
+    );
+    for (const eventName of ['schedule', 'workflow_dispatch'] as const) {
+      const cliFresh = runScript(repoDir, [], {
+        EVENT_NAME: eventName,
+        REF_TYPE: 'branch',
+        REF_NAME: 'main',
+        BEFORE_SHA: cleanMain,
+      });
+      expect(cliFresh.status, `${eventName} fresh`).toBe(0);
+      expect(cliFresh.stdout, eventName).toContain('against HEAD');
+    }
+  });
 });

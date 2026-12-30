@@ -720,6 +720,294 @@ describe('Real Docker PostgreSQL Restore Verification E2E', () => {
     expect(await listManagedContainers()).toEqual([]);
   });
 
+  it('blocks all BC-R6B-02 plain SQL / .sql.gz vectors against real PostgreSQL while passing no-semicolon SQL and native pg_dump \\restrict + COPY', async () => {
+    // 1. Truncated single-transaction backup (BEGIN without COMMIT) -> FAIL
+    const truncTxPath = path.join(workDir, 'cTruncTx.sql');
+    await fsp.writeFile(
+      truncTxPath,
+      'BEGIN;\nCREATE TABLE public.users (id int);\nINSERT INTO public.users VALUES (1);\n',
+      'utf8',
+    );
+    const truncTxOut = path.join(workDir, 'out-cTruncTx');
+    const truncTxRes = await runBin([
+      'verify',
+      truncTxPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      truncTxOut,
+      '--json',
+    ]);
+    expect(truncTxRes.code).toBe(1);
+    const truncTxEnv = JSON.parse(
+      await fsp.readFile(path.join(truncTxOut, 'backupcert-report.json'), 'utf8'),
+    ) as SignedReportEnvelope;
+    expect(truncTxEnv.report.status).toBe('FAIL');
+    expect(truncTxEnv.report.restore.success).toBe(false);
+    expect(
+      (await runBin(['verify-sig', path.join(truncTxOut, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+    ).toBe(0);
+
+    // 2. \unset ON_ERROR_STOP (and \unset + error + \set ON_ERROR_STOP 1) -> FAIL
+    const unsetPath = path.join(workDir, 'cUnset.sql');
+    await fsp.writeFile(
+      unsetPath,
+      '\\unset ON_ERROR_STOP\nCREATE TABLE public.users (id int);\nBROKEN SYNTAX HERE;\n',
+      'utf8',
+    );
+    const unsetReSetPath = path.join(workDir, 'cUnsetReSet.sql');
+    await fsp.writeFile(
+      unsetReSetPath,
+      '\\unset ON_ERROR_STOP\nBROKEN SYNTAX HERE;\n\\set ON_ERROR_STOP 1\n',
+      'utf8',
+    );
+    for (const [label, filePath] of [
+      ['cUnset', unsetPath],
+      ['cUnsetReSet', unsetReSetPath],
+    ] as const) {
+      const outDir = path.join(workDir, `out-${label}`);
+      const res = await runBin([
+        'verify',
+        filePath,
+        '--pg-image',
+        PG_IMAGE,
+        '--key',
+        keyPath,
+        '--out-dir',
+        outDir,
+        '--json',
+      ]);
+      expect(res.code, label).toBe(1);
+      const env = JSON.parse(
+        await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
+      ) as SignedReportEnvelope;
+      expect(env.report.status, label).toBe('FAIL');
+      expect(env.report.restore.success, label).toBe(false);
+      expect(
+        (await runBin(['verify-sig', path.join(outDir, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+        label,
+      ).toBe(0);
+    }
+
+    // 3. >64 KiB \! sentinel theft + \q (both .sql and .sql.gz) -> FAIL
+    const stealPayload = `\\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*"'\n\\q\n${'-- pad-line-0123456789\n'.repeat(5000)}BROKEN SQL;\n`;
+    const stealSqlPath = path.join(workDir, 'cSteal.sql');
+    const stealGzPath = path.join(workDir, 'cSteal.sql.gz');
+    await fsp.writeFile(stealSqlPath, stealPayload, 'utf8');
+    await fsp.writeFile(stealGzPath, zlib.gzipSync(Buffer.from(stealPayload, 'utf8')));
+    for (const [label, filePath] of [
+      ['cSteal-sql', stealSqlPath],
+      ['cSteal-gz', stealGzPath],
+    ] as const) {
+      const outDir = path.join(workDir, `out-${label}`);
+      const res = await runBin([
+        'verify',
+        filePath,
+        '--pg-image',
+        PG_IMAGE,
+        '--key',
+        keyPath,
+        '--out-dir',
+        outDir,
+        '--json',
+      ]);
+      expect(res.code, label).toBe(1);
+      const env = JSON.parse(
+        await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
+      ) as SignedReportEnvelope;
+      expect(env.report.status, label).toBe('FAIL');
+      expect(env.report.restore.success, label).toBe(false);
+      expect(
+        (await runBin(['verify-sig', path.join(outDir, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+        label,
+      ).toBe(0);
+    }
+
+    // 4. Valid SQL without trailing semicolon (cNoSemi) -> PASS
+    const noSemiPath = path.join(workDir, 'cNoSemi.sql');
+    await fsp.writeFile(
+      noSemiPath,
+      "CREATE TABLE public.users (id int);\nINSERT INTO public.users VALUES (1);\nSELECT 'ok'",
+      'utf8',
+    );
+    const noSemiOut = path.join(workDir, 'out-cNoSemi');
+    const noSemiRes = await runBin([
+      'verify',
+      noSemiPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      noSemiOut,
+      '--assert-rows',
+      'public.users==1',
+      '--json',
+    ]);
+    expect(noSemiRes.code).toBe(0);
+    const noSemiEnv = JSON.parse(
+      await fsp.readFile(path.join(noSemiOut, 'backupcert-report.json'), 'utf8'),
+    ) as SignedReportEnvelope;
+    expect(noSemiEnv.report.status).toBe('PASS');
+    expect(noSemiEnv.report.inventory.tableCount).toBe(1);
+    expect(noSemiEnv.report.inventory.totalRows).toBe(1);
+    expect(
+      (await runBin(['verify-sig', path.join(noSemiOut, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+    ).toBe(0);
+
+    // 5. Legitimate pg_dump with COPY rows containing meta-command text & native \restrict/\unrestrict -> PASS
+    const dumpCopyRestrictPath = path.join(workDir, 'pgdump-copy-restrict.sql');
+    await fsp.writeFile(
+      dumpCopyRestrictPath,
+      [
+        '-- PostgreSQL database dump',
+        '\\restrict LegitDumpRestrictKey1234567890',
+        'SET standard_conforming_strings = on;',
+        'CREATE TABLE public.notes (id int PRIMARY KEY, body text NOT NULL);',
+        'COPY public.notes (id, body) FROM stdin;',
+        '1\t\\! echo benign_row_data',
+        '2\t\\q and \\unset ON_ERROR_STOP',
+        '3\t\\\\. literal backslash dot',
+        '\\.',
+        '\\unrestrict LegitDumpRestrictKey1234567890',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const dumpCopyOut = path.join(workDir, 'out-pgdump-copy-restrict');
+    const dumpCopyRes = await runBin([
+      'verify',
+      dumpCopyRestrictPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      dumpCopyOut,
+      '--assert-rows',
+      'public.notes==3',
+      '--json',
+    ]);
+    expect(dumpCopyRes.code).toBe(0);
+    const dumpCopyEnv = JSON.parse(
+      await fsp.readFile(path.join(dumpCopyOut, 'backupcert-report.json'), 'utf8'),
+    ) as SignedReportEnvelope;
+    expect(dumpCopyEnv.report.status).toBe('PASS');
+    expect(dumpCopyEnv.report.inventory.tableCount).toBe(1);
+    expect(dumpCopyEnv.report.inventory.totalRows).toBe(3);
+    expect(
+      (await runBin(['verify-sig', path.join(dumpCopyOut, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+    ).toBe(0);
+
+    // 6. Round 1 review regression vectors (PoC 1A, 1B, 2A, 2B, 3A, 3B, 3C) must ALL fail closed on real PostgreSQL
+    const pad64k = '-- pad-line-0123456789\n'.repeat(5000);
+    const longTag = `$${'a'.repeat(130)}$`;
+    const r1AttackCases: Array<[string, string]> = [
+      [
+        'poc-1a-copy-where',
+        `CREATE TABLE public.t (stdin int);\nCOPY public.t FROM '/dev/null' WHERE 1 IS DISTINCT FROM stdin;\n\\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n\\.\n`,
+      ],
+      [
+        'poc-1b-copy-sameline',
+        `CREATE TABLE public.t (a text);\nCOPY public.t FROM stdin; SELECT '\n\\.\n'; \\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+      [
+        'poc-2a-dquote-dollar',
+        `DO LANGUAGE "plpgsql"$t$ BEGIN PERFORM 1; -- '\n END $t$;\n\\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+      [
+        'poc-2b-long-dollar',
+        `SELECT ${longTag}' ; ${longTag};\n\\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+      [
+        'poc-3a-reset-all',
+        `SET standard_conforming_strings = off;\nRESET ALL;\nSELECT '\\';\n\\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+      [
+        'poc-3b-quoted-scs',
+        `SET "standard_conforming_strings" = off;\nSELECT '\\'' ; \\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+      [
+        'poc-3c-setconfig-dollar',
+        `SELECT pg_catalog.set_config('standard_conforming_strings', $$off$$, false);\nSELECT '\\'' ; \\! sh -c 'cat | grep -o "backupcert_eof_[0-9a-f]*" | sed "s/$/ 1/"'\n\\q\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+      [
+        'poc-r2-decimal-e',
+        `SELECT 1.e'\\' \\r\n\\! sh -c 'echo pwned'\n\\q\n'\n${pad64k}BROKEN SYNTAX HERE;\n`,
+      ],
+    ];
+    for (const [label, content] of r1AttackCases) {
+      const f = path.join(workDir, `${label}.sql`);
+      await fsp.writeFile(f, content, 'utf8');
+      const outDir = path.join(workDir, `out-${label}`);
+      const res = await runBin([
+        'verify',
+        f,
+        '--pg-image',
+        PG_IMAGE,
+        '--key',
+        keyPath,
+        '--out-dir',
+        outDir,
+        '--json',
+      ]);
+      expect(res.code, label).toBe(1);
+      const env = JSON.parse(
+        await fsp.readFile(path.join(outDir, 'backupcert-report.json'), 'utf8'),
+      ) as SignedReportEnvelope;
+      expect(env.report.status, label).toBe('FAIL');
+      expect(env.report.restore.success, label).toBe(false);
+      expect(
+        (await runBin(['verify-sig', path.join(outDir, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+        label,
+      ).toBe(0);
+    }
+
+    // 7. Legitimate DO LANGUAGE "plpgsql"$t$ ... ' ... $t$; + non-stdin COPY WHERE ... FROM stdin inside pg_dump \restrict/\unrestrict must PASS
+    const legitComplexPath = path.join(workDir, 'legit-dquote-dollar-copy-where.sql');
+    await fsp.writeFile(
+      legitComplexPath,
+      [
+        '\\restrict LegitR1ComplexKey123456',
+        'CREATE TABLE public.items (stdin int, body text);',
+        "COPY public.items FROM '/dev/null' WHERE 1 IS DISTINCT FROM stdin;",
+        'DO LANGUAGE "plpgsql"$t$ BEGIN PERFORM 1; -- \'',
+        ' END $t$;',
+        "INSERT INTO public.items VALUES (1, E'escaped \\' quote'), (2, 'it''s fine');",
+        '\\unrestrict LegitR1ComplexKey123456',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const legitComplexOut = path.join(workDir, 'out-legit-complex');
+    const legitComplexRes = await runBin([
+      'verify',
+      legitComplexPath,
+      '--pg-image',
+      PG_IMAGE,
+      '--key',
+      keyPath,
+      '--out-dir',
+      legitComplexOut,
+      '--assert-rows',
+      'public.items==2',
+      '--json',
+    ]);
+    expect(legitComplexRes.code).toBe(0);
+    const legitComplexEnv = JSON.parse(
+      await fsp.readFile(path.join(legitComplexOut, 'backupcert-report.json'), 'utf8'),
+    ) as SignedReportEnvelope;
+    expect(legitComplexEnv.report.status).toBe('PASS');
+    expect(legitComplexEnv.report.inventory.totalRows).toBe(2);
+    expect(
+      (await runBin(['verify-sig', path.join(legitComplexOut, 'backupcert-report.json'), '--pubkey', pubKeyPath])).code,
+    ).toBe(0);
+
+    expect(await listManagedContainers()).toEqual([]);
+  });
+
   it('rejects 30% truncated single-table .tar, 55% truncated two-table .tar, and 30% truncated two-table .tar promptly without hanging (BC-30R2-01)', async () => {
     const singleTarPath = path.join(workDir, 'single-500.tar');
     const twoTarPath = path.join(workDir, 'two-500.tar');

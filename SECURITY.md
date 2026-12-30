@@ -40,6 +40,7 @@ BackupCert is designed around zero-egress, local-first verification:
 - Zero runtime npm dependencies and zero outbound network traffic.
 - Ephemeral PostgreSQL restore containers enforced with `--network none`, `--security-opt=no-new-privileges:true`, `--cap-drop=ALL`, `--pids-limit 256`, and `--memory 1g`.
 - Subprocess execution strictly with `shell: false`.
+- Plain SQL / `.sql.gz` restores fail closed unless the target `--pg-image` `psql` enforces native `\restrict` meta-command locking (CVE-2025-8714: PostgreSQL `13.22+`, `14.19+`, `15.14+`, `16.10+`, `17.6+`, or `18+`), with custom/tar dumps (`-Fc` / `-Ft`) restored via `pg_restore`.
 - Fail-closed redaction of PostgreSQL stderr diagnostics and secrets before writing reports.
 - Offline Ed25519 signature verification over canonicalized report JSON (`backupcert verify-sig`).
 
