@@ -4,12 +4,6 @@ on:
   release:
     types: [published]
   workflow_dispatch:
-    inputs:
-      ref:
-        description: 'Git tag or ref to checkout and publish (defaults to workflow ref)'
-        required: false
-        type: string
-        default: ''
 
 permissions: {}
 
@@ -30,34 +24,9 @@ jobs:
       contents: read
 
     steps:
-      - name: Validate workflow_dispatch ref input
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          INPUT_REF: ${{ inputs.ref }}
-        run: |
-          set -euo pipefail
-          if [ -n "${INPUT_REF:-}" ]; then
-            if [[ "$INPUT_REF" == *$'\n'* || "$INPUT_REF" == *$'\r'* ]]; then
-              echo "::error::Invalid ref input: control characters are not allowed"
-              exit 1
-            fi
-            LC_ALL=C
-            if [[ ! "$INPUT_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
-              echo "::error::Invalid ref input: contains disallowed characters"
-              exit 1
-            fi
-            case "$INPUT_REF" in
-              -*|/*|*/|*..*|*//*)
-                echo "::error::Invalid ref input: unsafe path or flag syntax"
-                exit 1
-                ;;
-            esac
-          fi
-
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.ref || github.ref }}
           persist-credentials: false
 
       - name: Setup Node.js 24
@@ -88,16 +57,24 @@ jobs:
           console.log(`npm version check passed: ${raw} (>= 11.5.1)`);
           EOF
 
-      - name: Verify tag and package.json version parity
+      - name: Verify ref, HEAD SHA, and package.json version parity
         env:
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-          INPUT_REF: ${{ inputs.ref }}
           REF_NAME: ${{ github.ref_name }}
           REF_TYPE: ${{ github.ref_type }}
+          EXPECTED_SHA: ${{ github.sha }}
         run: |
           node --input-type=module <<'EOF'
+          import { execFileSync } from "node:child_process";
           import fs from "node:fs";
+
+          const expectedSha = (process.env.EXPECTED_SHA ?? "").trim();
+          const headSha = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+          if (!/^[0-9a-f]{40}$/.test(expectedSha) || headSha !== expectedSha) {
+            console.error(`HEAD SHA mismatch: expected GITHUB_SHA "${expectedSha}", got "${headSha}"`);
+            process.exit(1);
+          }
 
           const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
           const version = pkg.version;
@@ -108,29 +85,38 @@ jobs:
           }
           const expectedTag = `v${version}`;
           const eventName = process.env.EVENT_NAME ?? "";
-          const semverTagRe = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+          const refType = (process.env.REF_TYPE ?? "").trim();
+          const refName = (process.env.REF_NAME ?? "").trim();
 
           if (eventName === "release") {
-            const releaseTag = process.env.RELEASE_TAG ?? "";
-            if (releaseTag !== expectedTag) {
-              console.error(`Release tag mismatch: expected "${expectedTag}" from package.json, got "${releaseTag}"`);
+            const releaseTag = (process.env.RELEASE_TAG ?? "").trim();
+            if (releaseTag !== expectedTag || refType !== "tag" || refName !== expectedTag) {
+              console.error(
+                `Release tag mismatch: expected "${expectedTag}" from package.json, got release="${releaseTag}" ref="${refType}:${refName}"`
+              );
               process.exit(1);
             }
-            console.log(`Tag/version parity verified (release): ${releaseTag}`);
+            console.log(`Ref/HEAD/version parity verified (release): ${releaseTag} @ ${headSha}`);
           } else if (eventName === "workflow_dispatch") {
-            const inputRef = (process.env.INPUT_REF ?? "").trim();
-            const refType = process.env.REF_TYPE ?? "";
-            const refName = (process.env.REF_NAME ?? "").trim();
-            const rawTarget = inputRef !== "" ? inputRef : (refType === "tag" ? refName : "");
-            const normalizedTarget = rawTarget.replace(/^refs\/tags\//, "");
-            if (semverTagRe.test(normalizedTarget)) {
-              if (normalizedTarget !== expectedTag) {
-                console.error(`Tag/version mismatch (workflow_dispatch): expected "${expectedTag}" from package.json, got "${normalizedTarget}"`);
+            if (refType === "tag") {
+              if (refName !== expectedTag) {
+                console.error(
+                  `Tag/version mismatch (workflow_dispatch): expected "${expectedTag}" from package.json, got "${refName}"`
+                );
                 process.exit(1);
               }
-              console.log(`Tag/version parity verified (workflow_dispatch): ${normalizedTarget}`);
+              console.log(`Ref/HEAD/version parity verified (workflow_dispatch tag): ${refName} @ ${headSha}`);
+            } else if (refType === "branch") {
+              if (refName !== "main") {
+                console.error(
+                  `Disallowed workflow_dispatch branch: only "main" or tag "${expectedTag}" may publish (got "${refName}")`
+                );
+                process.exit(1);
+              }
+              console.log(`Ref/HEAD/version parity verified (workflow_dispatch branch): main (package ${version}) @ ${headSha}`);
             } else {
-              console.log(`Non-tag workflow_dispatch ref; package.json version is ${version}`);
+              console.error(`Unsupported workflow_dispatch ref type: "${refType}" (${refName})`);
+              process.exit(1);
             }
           } else {
             console.error(`Unsupported event: ${eventName}`);
@@ -151,14 +137,14 @@ jobs:
         run: npm run build
 
       - name: Preview package contents (npm pack --dry-run)
-        run: npm pack --dry-run
+        run: npm pack --dry-run --ignore-scripts
 
       - name: Audit npm tarball contents, metadata, and executable bits
         run: |
           set -euo pipefail
           PACK_DIR="$(mktemp -d)"
           trap 'rm -rf -- "$PACK_DIR"' EXIT
-          npm pack --pack-destination "$PACK_DIR" >/dev/null
+          npm pack --ignore-scripts --pack-destination "$PACK_DIR" >/dev/null
           PACK_DIR="$PACK_DIR" node --input-type=module <<'EOF'
           import fs from "node:fs";
           import path from "node:path";
@@ -207,6 +193,27 @@ jobs:
             return null;
           };
 
+          const validateTarPath = (rawName, isDir) => {
+            if (
+              rawName.length === 0 ||
+              rawName.includes("\0") ||
+              rawName.includes("\\") ||
+              rawName.includes("//") ||
+              rawName.startsWith("/")
+            ) {
+              throw new Error(`Unsafe tarball entry path: "${rawName}"`);
+            }
+            const normalized = isDir && rawName.endsWith("/") ? rawName.slice(0, -1) : rawName;
+            if (!isDir && rawName.endsWith("/")) {
+              throw new Error(`Unexpected trailing slash on file tar entry: "${rawName}"`);
+            }
+            const segments = normalized.split("/");
+            if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
+              throw new Error(`Unsafe tarball entry path segments: "${rawName}"`);
+            }
+            return normalized;
+          };
+
           const entries = new Map();
           let offset = 0;
           let nextPaxPath = null;
@@ -247,15 +254,20 @@ jobs:
             nextGnuLongName = null;
 
             if (typeflag === "5") {
+              const dirPath = validateTarPath(rawName, true);
+              if (dirPath !== "package" && dirPath !== "package/dist" && !dirPath.startsWith("package/dist/")) {
+                throw new Error(`Unexpected directory in npm tarball: "${rawName}"`);
+              }
               continue;
             }
             if (typeflag !== "0" && typeflag !== "\0") {
               throw new Error(`Disallowed tar entry type "${typeflag}" for "${rawName}"`);
             }
-            if (entries.has(rawName)) {
-              throw new Error(`Duplicate tar entry: "${rawName}"`);
+            const filePath = validateTarPath(rawName, false);
+            if (entries.has(filePath)) {
+              throw new Error(`Duplicate tar entry: "${filePath}"`);
             }
-            entries.set(rawName, { mode, content: Buffer.from(data) });
+            entries.set(filePath, { mode, content: Buffer.from(data) });
           }
 
           const allowedExact = new Set([
@@ -270,10 +282,6 @@ jobs:
           }
 
           for (const file of files) {
-            const segments = file.split("/");
-            if (file.startsWith("/") || segments.includes("..") || segments.includes(".")) {
-              throw new Error(`Unsafe tarball entry path: "${file}"`);
-            }
             if (!allowedExact.has(file) && !file.startsWith("package/dist/")) {
               throw new Error(`Unexpected file in npm tarball: "${file}"`);
             }
@@ -343,9 +351,9 @@ jobs:
           EOF
             export NPM_CONFIG_USERCONFIG="$NPMRC_TMP"
             export NODE_AUTH_TOKEN="$NPM_TOKEN"
-            npm publish --access public --provenance
+            npm publish --ignore-scripts --access public --provenance
           else
             echo "Publishing via npm OIDC Trusted Publishing"
             unset NODE_AUTH_TOKEN NPM_TOKEN NPM_CONFIG_USERCONFIG
-            npm publish --access public
+            npm publish --ignore-scripts --access public
           fi
