@@ -1136,12 +1136,16 @@ describe('sanitizeStderr PII and row-data redaction', () => {
       'WARNING:  alice@corp.example SSN-123-45-6789',
       "');",
       'HINT:  Check legacy string escaping.',
+      'psql:<stdin>:12: ERROR:  current transaction is aborted',
     ].join('\n');
     const cleanLegacyStmt = sanitizeStderr(legacyStmt, []);
     expect(cleanLegacyStmt).not.toContain('alice@corp.example');
     expect(cleanLegacyStmt).not.toContain('SSN-123-45-6789');
     expect(cleanLegacyStmt).toContain('STATEMENT: [REDACTED]');
-    expect(cleanLegacyStmt).toContain('HINT:  Check legacy string escaping.');
+    // BC-R12-02: bare HINT: cannot exit single-sided ambiguous backslash-quote SQL blocks
+    // without a strong trusted tool boundary (matching BC-29R2-03 fail-closed policy)
+    expect(cleanLegacyStmt).not.toContain('HINT:  Check legacy string escaping.');
+    expect(cleanLegacyStmt).toContain('psql:<stdin>:12: ERROR:  current transaction is aborted');
 
     // 5. Non-regression: standard_conforming_strings=on literal ending in backslash ('C:\Users\alice\')
     // followed by genuine separate pg_restore diagnostics and a later Command was:
@@ -4078,34 +4082,45 @@ describe('Security Audit Run 12 regressions (BC-R12-01, BC-R12-02, BC-R12-03)', 
   it('prevents advanceSqlLiteralState desync on unquoted $-identifiers, non-ASCII/numeric e-prefixes, and cross-line <xe> quotecontinue across Command was/LINE/STATEMENT/QUERY (BC-R12-02)', () => {
     const pii = 'SENSITIVE_PII_TOKEN_847291';
 
-    const headers: Array<{ label: string; header: string; forged: string; followUp: string }> = [
+    const headers: Array<{
+      label: string;
+      header: string;
+      forged: string;
+      followUp: string;
+      trustedFollowUp: string;
+    }> = [
       {
         label: 'Command was:',
         header: 'Command was:',
         forged: `pg_restore: warning: ${pii}`,
         followUp: 'pg_restore: error: processing of archive failed',
+        trustedFollowUp: 'pg_restore: error: processing of archive failed',
       },
       {
         label: 'LINE 1:',
         header: 'LINE 1:',
         forged: `NOTICE:  ${pii}`,
         followUp: 'HINT:  Legitimate follow-up hint.',
+        trustedFollowUp: 'psql:<stdin>:2: ERROR:  current transaction is aborted',
       },
       {
         label: 'STATEMENT:',
         header: 'STATEMENT: ',
         forged: `WARNING:  ${pii}`,
         followUp: 'HINT:  Legitimate follow-up hint.',
+        trustedFollowUp: 'psql:<stdin>:2: ERROR:  current transaction is aborted',
       },
       {
         label: 'QUERY:',
         header: 'QUERY: ',
         forged: `ERROR:  ${pii}`,
         followUp: 'HINT:  Legitimate follow-up hint.',
+        trustedFollowUp: 'psql:<stdin>:2: ERROR:  current transaction is aborted',
       },
     ];
 
     for (const ctx of headers) {
+      // Unambiguous SQL blocks (both std and legacy agree on literal closure)
       const payloads: Array<[string, string]> = [
         [
           `${ctx.label} unquoted identifier a$$`,
@@ -4114,30 +4129,6 @@ describe('Security Audit Run 12 regressions (BC-R12-01, BC-R12-02, BC-R12-03)', 
         [
           `${ctx.label} unquoted identifier a$x$`,
           `${ctx.header} INSERT INTO t (a$x$, bio) VALUES (1/0, '\n$x$\n${ctx.forged}\n');\n${ctx.followUp}`,
-        ],
-        [
-          `${ctx.label} non-ASCII identifier äe + backslash string`,
-          `${ctx.header} INSERT INTO t VALUES (äe'\\', 'hello\n${ctx.forged}\n');\n${ctx.followUp}`,
-        ],
-        [
-          `${ctx.label} non-ASCII identifier äe + doubled-quote string`,
-          `${ctx.header} SELECT äe'\\''\n${ctx.forged}\n';\n${ctx.followUp}`,
-        ],
-        [
-          `${ctx.label} ASCII identifier col_e + doubled-quote string`,
-          `${ctx.header} SELECT col_e'\\''\n${ctx.forged}\n';\n${ctx.followUp}`,
-        ],
-        [
-          `${ctx.label} numeric-adjacent 1e / 1.e / 0x1e + doubled-quote string`,
-          `${ctx.header} SELECT 1e'\\''\n${ctx.forged}\n';\n${ctx.followUp}`,
-        ],
-        [
-          `${ctx.label} numeric-dot-adjacent 1.e + doubled-quote string`,
-          `${ctx.header} SELECT 1.e'\\''\n${ctx.forged}\n';\n${ctx.followUp}`,
-        ],
-        [
-          `${ctx.label} hex-adjacent 0x1e + doubled-quote string`,
-          `${ctx.header} SELECT 0x1e'\\''\n${ctx.forged}\n';\n${ctx.followUp}`,
         ],
         [
           `${ctx.label} cross-line <xe> quotecontinue`,
@@ -4166,6 +4157,42 @@ describe('Security Audit Run 12 regressions (BC-R12-01, BC-R12-02, BC-R12-03)', 
         expect(out, name).not.toContain(pii);
         expect(out, name).toContain('[REDACTED]');
         expect(out, name).toContain(ctx.followUp);
+      }
+
+      // Single-sided ambiguous backslash-quote strings (`std` vs `legacy` diverge on `\'`):
+      // stay fail-closed across bare HINT:/WARNING: and exit cleanly on strong trusted tool boundaries.
+      const ambiguousPayloads: Array<[string, string]> = [
+        [
+          `${ctx.label} non-ASCII identifier äe + backslash string`,
+          `${ctx.header} INSERT INTO t VALUES (äe'\\', 'hello\n${ctx.forged}\n');\n${ctx.trustedFollowUp}`,
+        ],
+        [
+          `${ctx.label} non-ASCII identifier äe + doubled-quote string`,
+          `${ctx.header} SELECT äe'\\''\n${ctx.forged}\n';\n${ctx.trustedFollowUp}`,
+        ],
+        [
+          `${ctx.label} ASCII identifier col_e + doubled-quote string`,
+          `${ctx.header} SELECT col_e'\\''\n${ctx.forged}\n';\n${ctx.trustedFollowUp}`,
+        ],
+        [
+          `${ctx.label} numeric-adjacent 1e + doubled-quote string`,
+          `${ctx.header} SELECT 1e'\\''\n${ctx.forged}\n';\n${ctx.trustedFollowUp}`,
+        ],
+        [
+          `${ctx.label} numeric-dot-adjacent 1.e + doubled-quote string`,
+          `${ctx.header} SELECT 1.e'\\''\n${ctx.forged}\n';\n${ctx.trustedFollowUp}`,
+        ],
+        [
+          `${ctx.label} hex-adjacent 0x1e + doubled-quote string`,
+          `${ctx.header} SELECT 0x1e'\\''\n${ctx.forged}\n';\n${ctx.trustedFollowUp}`,
+        ],
+      ];
+
+      for (const [name, raw] of ambiguousPayloads) {
+        const out = sanitizeStderr(raw, []);
+        expect(out, name).not.toContain(pii);
+        expect(out, name).toContain('[REDACTED]');
+        expect(out, name).toContain(ctx.trustedFollowUp);
       }
     }
 
@@ -4205,87 +4232,145 @@ describe('Security Audit Run 12 regressions (BC-R12-01, BC-R12-02, BC-R12-03)', 
     );
   });
 
-  it('advances std and legacy dual SQL state machines independently without mid-statement overwrite across Command was/LINE/STATEMENT/QUERY (BC-R12-02 Round 2)', () => {
+  it('advances std and legacy dual SQL state machines strictly independently with zero cross-mode overwrite and strong trusted tool boundary exit (BC-R12-02 Round 2/3)', () => {
     const pii = 'SENSITIVE_PII_TOKEN_847291';
 
-    const headers: Array<{ label: string; header: string; forged: string; followUp: string }> = [
+    const headers: Array<{ label: string; header: string; forged: string; trustedFollowUp: string }> = [
       {
         label: 'Command was:',
         header: 'Command was:',
         forged: `pg_restore: warning: ${pii}`,
-        followUp: 'pg_restore: error: processing of archive failed',
+        trustedFollowUp: 'pg_restore: error: processing of archive failed',
       },
       {
         label: 'LINE 1:',
         header: 'LINE 1:',
         forged: `NOTICE:  ${pii}`,
-        followUp: 'HINT:  Legitimate follow-up hint.',
+        trustedFollowUp: 'psql:<stdin>:2: ERROR:  current transaction is aborted',
       },
       {
         label: 'STATEMENT:',
         header: 'STATEMENT: ',
         forged: `WARNING:  ${pii}`,
-        followUp: 'HINT:  Legitimate follow-up hint.',
+        trustedFollowUp: 'psql:<stdin>:2: ERROR:  current transaction is aborted',
       },
       {
         label: 'QUERY:',
         header: 'QUERY: ',
         forged: `WARNING:  ${pii}`,
-        followUp: 'HINT:  Legitimate follow-up hint.',
+        trustedFollowUp: 'psql:<stdin>:2: ERROR:  current transaction is aborted',
       },
     ];
 
     for (const ctx of headers) {
-      // 1. standard_conforming_strings = off: line 0 closes legacy & opens std; line 1 closes std & opens legacy
-      const legacyCases: Array<[string, string]> = [
+      // 1. Round 1 PoCs (R1-1..R1-6): std=off multiline strings & std=on <xe> quotecontinue
+      const round1Cases: Array<[string, string]> = [
         [
-          `${ctx.label} legacy multiline string after escaped quote`,
+          `${ctx.label} R1 legacy multiline string after escaped quote`,
           [
             `${ctx.header} INSERT INTO t VALUES (1/0, 'a\\', x'`,
             ", 'hello",
             ctx.forged,
             "');",
-            ctx.followUp,
+            ctx.trustedFollowUp,
           ].join('\n'),
         ],
         [
-          `${ctx.label} legacy multiline E'' string after escaped quote`,
+          `${ctx.label} R1 legacy multiline E'' string after escaped quote`,
           [
             `${ctx.header} INSERT INTO t VALUES (1/0, 'a\\', x'`,
             ", E'hello",
             ctx.forged,
             "');",
-            ctx.followUp,
+            ctx.trustedFollowUp,
           ].join('\n'),
         ],
         [
-          `${ctx.label} standard_conforming_strings = on: trailing-backslash literal + <xe> quotecontinue`,
+          `${ctx.label} R1 std=on trailing-backslash literal + <xe> quotecontinue`,
           [
             `${ctx.header} SELECT missing_col, 'a\\', E'b'`,
             "'",
             ctx.forged,
             "';",
-            ctx.followUp,
+            ctx.trustedFollowUp,
           ].join('\n'),
         ],
       ];
 
-      for (const [name, raw] of legacyCases) {
+      for (const [name, raw] of round1Cases) {
         const out = sanitizeStderr(raw, []);
         expect(out, name).not.toContain(pii);
         expect(out, name).toContain('[REDACTED]');
-        expect(out, name).toContain(ctx.followUp);
+        expect(out, name).toContain(ctx.trustedFollowUp);
       }
 
-      // 2. Truncated mid-statement variants (no closing quote at EOF) MUST stay fail-closed
-      const truncatedCases: Array<[string, string]> = [
+      // 2. Round 2 Attack A (R2-ATK-A1..A4): PG 17 default std=on with 'hello; + closing \'
+      const atkA = sanitizeStderr(
         [
-          `${ctx.label} truncated legacy multiline string after escaped quote`,
-          [`${ctx.header} INSERT INTO t VALUES (1/0, 'a\\', x'`, ", 'hello", ctx.forged].join('\n'),
+          `${ctx.header} SELECT 1/0, 'a\\'`,
+          ", 'hello;",
+          ctx.forged,
+          "C:\\';",
+          ctx.trustedFollowUp,
+        ].join('\n'),
+        [],
+      );
+      expect(atkA, `${ctx.label} R2-ATK-A`).not.toContain(pii);
+      expect(atkA, `${ctx.label} R2-ATK-A`).toContain('[REDACTED]');
+      expect(atkA, `${ctx.label} R2-ATK-A`).toContain(ctx.trustedFollowUp);
+
+      // 3. Round 2 Attack B (R2-ATK-B1..B4): std=off with 'hello; + closing STMT header with -- '
+      const atkB = sanitizeStderr(
+        [
+          `${ctx.header} SELECT 1/0, 'a\\', x'`,
+          ", 'hello;",
+          ctx.forged,
+          `${ctx.header === 'Command was:' ? 'STATEMENT: ' : ctx.header} tail' -- '`,
+          ctx.trustedFollowUp,
+        ].join('\n'),
+        [],
+      );
+      expect(atkB, `${ctx.label} R2-ATK-B`).not.toContain(pii);
+      expect(atkB, `${ctx.label} R2-ATK-B`).toContain('[REDACTED]');
+      expect(atkB, `${ctx.label} R2-ATK-B`).toContain(ctx.trustedFollowUp);
+
+      // 4. Round 2 Attack C & D (truncated std=off / std=on with ;, comments, parens, dollar-quotes, <xe>)
+      const truncatedAndEdgeCases: Array<[string, string]> = [
+        [
+          `${ctx.label} R2-ATK-C1/C2 truncated std=off with ;`,
+          [`${ctx.header} SELECT 1/0, 'a\\', x'`, ", 'hello;", ctx.forged].join('\n'),
         ],
         [
-          `${ctx.label} truncated std <xe> quotecontinue after trailing-backslash literal`,
-          [`${ctx.header} SELECT missing_col, 'a\\', E'b'`, "'", ctx.forged].join('\n'),
+          `${ctx.label} R2-ATK-C3/C4 truncated std=on with ;`,
+          [`${ctx.header} SELECT 1/0, 'a\\'`, ", 'hello;", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-C5 truncated std=off with ; -- comment`,
+          [`${ctx.header} SELECT 1/0, 'a\\', x'`, ", 'hello; -- c", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-C6 truncated std=off with );`,
+          [`${ctx.header} INSERT INTO t VALUES (1/0, 'a\\', x'`, ", 'hello);", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-D1 same-line multi-statement after ;`,
+          [`${ctx.header} SELECT 'a\\'; SELECT 'secret`, ctx.forged, "';"].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-D2 truncated std=off with ); /* c */`,
+          [`${ctx.header} INSERT INTO t VALUES (1/0, 'a\\', x'`, ", 'hello); /* c */", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-D3 unclosed paren inside string literal`,
+          [`${ctx.header} SELECT 'a(', 'b\\'`, ", 'hello;", ctx.forged, "C:\\';"].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-D4 semicolon inside dollar-quote`,
+          [`${ctx.header} SELECT 'a\\', x'`, ", 'hello $$ ; $$", ctx.forged].join('\n'),
+        ],
+        [
+          `${ctx.label} R2-ATK-D5 std=on <xe> quotecontinue + ; + closing \\'`,
+          [`${ctx.header} SELECT 1/0, 'a\\', E'b'`, "';", ctx.forged, "foo\\';"].join('\n'),
         ],
         [
           `${ctx.label} truncated std äe backslash + multiline string`,
@@ -4293,48 +4378,144 @@ describe('Security Audit Run 12 regressions (BC-R12-01, BC-R12-02, BC-R12-03)', 
         ],
       ];
 
-      for (const [name, raw] of truncatedCases) {
+      for (const [name, raw] of truncatedAndEdgeCases) {
         const out = sanitizeStderr(raw, []);
         expect(out, name).not.toContain(pii);
         expect(out, name).toContain('[REDACTED]');
       }
 
-      // 3. Real PG 17.11 pg_restore CREATE VIEW pretty-print output
-      const createViewOut = sanitizeStderr(
-        [
-          `${ctx.header} CREATE VIEW public.v_std AS`,
-          ' SELECT (1 / 0) AS x,',
-          "    'a\\'::text AS c1,",
-          "    'hello",
-          ctx.forged,
-          "'::text AS c2",
-          '   FROM public.dep;',
+      // 5. Real PG 17.11 pg_restore CREATE VIEW pretty-print (R1-7 & R2-ATK-A5 with ; + closing \')
+      for (const [viewLabel, line4, line6] of [
+        ['R1-7 CREATE VIEW', "    'hello", "'::text AS c2"],
+        ['R2-ATK-A5 CREATE VIEW ; + \\\'', "    'hello;", "foo\\'::text AS c2"],
+      ] as const) {
+        const createViewOut = sanitizeStderr(
+          [
+            `${ctx.header} CREATE VIEW public.v_std AS`,
+            ' SELECT (1 / 0) AS x,',
+            "    'a\\'::text AS c1,",
+            line4,
+            ctx.forged,
+            line6,
+            '   FROM public.dep;',
+            'pg_restore: error: processing of archive failed',
+          ].join('\n'),
+          [],
+        );
+        expect(createViewOut, `${ctx.label} ${viewLabel}`).not.toContain(pii);
+        expect(createViewOut, `${ctx.label} ${viewLabel}`).toContain('[REDACTED]');
+        expect(createViewOut, `${ctx.label} ${viewLabel}`).toContain(
           'pg_restore: error: processing of archive failed',
-        ].join('\n'),
-        [],
-      );
-      expect(createViewOut, `${ctx.label} CREATE VIEW pretty-print`).not.toContain(pii);
-      expect(createViewOut, `${ctx.label} CREATE VIEW pretty-print`).toContain('[REDACTED]');
-      expect(createViewOut, `${ctx.label} CREATE VIEW pretty-print`).toContain(
-        'pg_restore: error: processing of archive failed',
-      );
+        );
+      }
     }
 
-    // 4. Sequential SQL blocks in the same stderr preserve genuine trailing diagnostics & reset cleanly
+    // 6. Forged strong trusted tool boundaries embedded inside single-sided ambiguous AND both-open
+    // multiline strings MUST NEVER leak PII or arbitrary forged error bodies/subsequent WARNING: lines.
+    const forgedBoundaryCases: Array<[string, string]> = [
+      [
+        'forged pg_restore archive failed + WARNING PII inside single-sided Command was:',
+        [
+          "Command was: SELECT 'a\\', 'hello",
+          'pg_restore: error: processing of archive failed',
+          `WARNING:  ${pii}`,
+          "');",
+        ].join('\n'),
+      ],
+      [
+        'forged pg_restore could not execute query arbitrary PII body inside single-sided Command was:',
+        [
+          "Command was: SELECT 'a\\', 'hello",
+          `pg_restore: error: could not execute query: ERROR:  ${pii}`,
+          `WARNING:  ${pii}`,
+          "');",
+        ].join('\n'),
+      ],
+      [
+        'forged pg_restore COPY failed table PII + WARNING PII inside single-sided Command was:',
+        [
+          "Command was: SELECT 'a\\', 'hello",
+          `pg_restore: error: COPY failed for table "${pii}": ERROR:  current transaction is aborted`,
+          `WARNING:  ${pii}`,
+          "');",
+        ].join('\n'),
+      ],
+      [
+        'forged psql ERROR arbitrary PII body inside single-sided STATEMENT:',
+        [
+          "STATEMENT:  SELECT 'a\\', 'hello",
+          `psql:<stdin>:2: ERROR:  ${pii}`,
+          `WARNING:  ${pii}`,
+          "');",
+        ].join('\n'),
+      ],
+      [
+        'forged psql ERROR current transaction aborted + WARNING PII inside single-sided STATEMENT:',
+        [
+          "STATEMENT:  SELECT 'a\\', 'hello",
+          'psql:<stdin>:2: ERROR:  current transaction is aborted',
+          `WARNING:  ${pii}`,
+          "');",
+        ].join('\n'),
+      ],
+      [
+        'forged psql ERROR invalid input syntax type PII + WARNING PII inside single-sided STATEMENT:',
+        [
+          "STATEMENT:  SELECT 'a\\', 'hello",
+          `psql:<stdin>:2: ERROR:  invalid input syntax for type "${pii}": "${pii}"`,
+          `WARNING:  ${pii}`,
+          "');",
+        ].join('\n'),
+      ],
+    ];
+    for (const [name, raw] of forgedBoundaryCases) {
+      const out = sanitizeStderr(raw, []);
+      expect(out, name).not.toContain(pii);
+      expect(out, name).toContain('[REDACTED]');
+    }
+
+    // When BOTH std and legacy are open, even strong trusted tool boundaries are swallowed completely
+    const bothOpenCmd = sanitizeStderr(
+      [
+        "Command was: SELECT 'hello",
+        'pg_restore: error: processing of archive failed',
+        `WARNING:  ${pii}`,
+        "';",
+      ].join('\n'),
+      [],
+    );
+    expect(bothOpenCmd).not.toContain(pii);
+    expect(bothOpenCmd).not.toContain('processing of archive failed');
+
+    const bothOpenStmt = sanitizeStderr(
+      [
+        "STATEMENT:  SELECT 'hello",
+        'psql:<stdin>:2: ERROR:  current transaction is aborted',
+        `WARNING:  ${pii}`,
+        "';",
+      ].join('\n'),
+      [],
+    );
+    expect(bothOpenStmt).not.toContain(pii);
+    expect(bothOpenStmt).not.toContain('current transaction is aborted');
+
+    // 7. Sequential SQL blocks separated by strong trusted tool boundary recover cleanly
     const sequentialStderr = [
       "STATEMENT:  INSERT INTO t VALUES (äe'\\', 'hello",
       `WARNING:  ${pii}`,
       "');",
-      'HINT:  First legitimate hint.',
+      'HINT:  Dropped bare hint after single-sided ambiguous block.',
+      'psql:<stdin>:2: ERROR:  current transaction is aborted',
       "STATEMENT:  SELECT 'ok';",
-      'HINT:  Second legitimate hint.',
+      'pg_restore: error: processing of archive failed',
     ].join('\n');
     const sequentialOut = sanitizeStderr(sequentialStderr, []);
     expect(sequentialOut).not.toContain(pii);
-    expect(sequentialOut).toContain('HINT:  First legitimate hint.');
-    expect(sequentialOut).toContain('HINT:  Second legitimate hint.');
+    expect(sequentialOut).not.toContain('Dropped bare hint');
+    expect(sequentialOut).toContain('psql:<stdin>:2: ERROR:  current transaction is aborted');
+    expect(sequentialOut).toContain('pg_restore: error: processing of archive failed');
 
-    // 5. Trailing-backslash literal followed by genuine pg_restore diagnostic preserves visibility
+    // 8. Trailing-backslash literal followed by genuine pg_restore diagnostic preserves visibility
     const trailingBsOut = sanitizeStderr(
       [
         "Command was: INSERT INTO t VALUES ('a\\');",
