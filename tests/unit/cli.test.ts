@@ -1752,9 +1752,22 @@ describe('CLI commands: keygen and verify-sig', () => {
       await fsp.writeFile(dumpFile, Buffer.from('PGDMP\x01\x0e\x00custom-payload-bytes', 'binary'));
       const tarHeader = Buffer.alloc(512, 0);
       tarHeader.write('toc.dat', 0, 'ascii');
-      tarHeader.write('ustar', 257, 'ascii');
+      tarHeader.write('0000644\0', 100, 'ascii');
+      tarHeader.write('0000000\0', 108, 'ascii');
+      tarHeader.write('0000000\0', 116, 'ascii');
+      tarHeader.write('00000000005\0', 124, 'ascii');
+      tarHeader.write('00000000000\0', 136, 'ascii');
+      tarHeader.fill(0x20, 148, 156);
+      tarHeader[156] = '0'.charCodeAt(0);
+      tarHeader.write('ustar\0', 257, 'ascii');
+      tarHeader.write('00', 263, 'ascii');
+      let tarChksum = 0;
+      for (let i = 0; i < 512; i++) tarChksum += tarHeader[i] ?? 0;
+      tarHeader.write(`${tarChksum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+      const tarPayloadBlock = Buffer.alloc(512, 0);
+      tarPayloadBlock.write('PGDMP', 0, 'ascii');
       const tarFile = path.join(tmpDir, 'size-mismatch.tar');
-      await fsp.writeFile(tarFile, tarHeader);
+      await fsp.writeFile(tarFile, Buffer.concat([tarHeader, tarPayloadBlock, Buffer.alloc(1024, 0)]));
 
       await fsp.writeFile(truncateFlagFile, '1', 'utf8');
       for (const [label, filePath] of [

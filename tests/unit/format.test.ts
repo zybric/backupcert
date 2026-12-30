@@ -1,17 +1,23 @@
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable, Writable } from 'node:stream';
 import zlib from 'node:zlib';
 import { describe, expect, it } from 'vitest';
+import { sha256File } from '../../src/crypto.js';
+import { streamHandleWithSha256 } from '../../src/docker.js';
 import {
   assertSupportedDecompressedGzipPayload,
+  createTarFrameValidatorTransform,
   detectBackupFormat,
   detectBackupFormatFromHandle,
   detectFormatFromBuffer,
   MAX_GZIP_HEADER_BYTES,
   MAX_GZIP_PREFLIGHT_DEFLATE_BYTES,
   MAX_GZIP_PREFLIGHT_MEMBERS,
+  MAX_TAR_PAX_HEADER_BYTES,
   resolveBackupFormat,
+  TarValidationError,
   UnsupportedBackupFormatError,
 } from '../../src/format.js';
 
@@ -633,6 +639,377 @@ describe('detectFormatFromBuffer', () => {
         } finally {
           await fh.close();
         }
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+function buildTarHeader(options: {
+  name: string;
+  size: number | Buffer;
+  typeflag?: string;
+  corruptChecksum?: boolean;
+  rawChecksumField?: Buffer;
+}): Buffer {
+  const hdr = Buffer.alloc(512, 0);
+  hdr.write(options.name, 0, 'ascii');
+  hdr.write('0000644\0', 100, 'ascii');
+  hdr.write('0000000\0', 108, 'ascii');
+  hdr.write('0000000\0', 116, 'ascii');
+  if (Buffer.isBuffer(options.size)) {
+    options.size.copy(hdr, 124, 0, Math.min(12, options.size.length));
+  } else {
+    hdr.write(`${options.size.toString(8).padStart(11, '0')}\0`, 124, 'ascii');
+  }
+  hdr.write('00000000000\0', 136, 'ascii');
+  hdr.fill(0x20, 148, 156);
+  hdr[156] = (options.typeflag ?? '0').charCodeAt(0);
+  hdr.write('ustar\0', 257, 'ascii');
+  hdr.write('00', 263, 'ascii');
+
+  if (options.rawChecksumField) {
+    options.rawChecksumField.copy(hdr, 148, 0, Math.min(8, options.rawChecksumField.length));
+  } else {
+    let sum = 0;
+    for (let i = 0; i < 512; i++) {
+      sum += hdr[i] ?? 0;
+    }
+    if (options.corruptChecksum) {
+      sum += 1;
+    }
+    hdr.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 'ascii');
+  }
+  return hdr;
+}
+
+function buildTarMember(name: string, payload: Buffer, typeflag = '0'): Buffer {
+  const header = buildTarHeader({ name, size: payload.length, typeflag });
+  const padLen = (512 - (payload.length % 512)) % 512;
+  return Buffer.concat([header, payload, Buffer.alloc(padLen, 0)]);
+}
+
+function buildPaxRecord(key: string, value: string): Buffer {
+  const body = ` ${key}=${value}\n`;
+  let len = Buffer.byteLength(body, 'utf8') + 1;
+  while (true) {
+    const candidate = `${len}${body}`;
+    const byteLen = Buffer.byteLength(candidate, 'utf8');
+    if (byteLen === len) {
+      return Buffer.from(candidate, 'utf8');
+    }
+    len = byteLen;
+  }
+}
+
+async function runTarValidator(buf: Buffer, chunkSize: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for (let i = 0; i < buf.length; i += chunkSize) {
+    chunks.push(buf.subarray(i, Math.min(i + chunkSize, buf.length)));
+  }
+  let validatedEof = false;
+  const validator = createTarFrameValidatorTransform({
+    onValidatedEof: () => {
+      validatedEof = true;
+    },
+  });
+  const outChunks: Buffer[] = [];
+  const sink = new Writable({
+    write(chunk: Buffer, _enc, cb) {
+      outChunks.push(Buffer.from(chunk));
+      cb();
+    },
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const src = Readable.from(chunks);
+    validator.on('error', reject);
+    sink.on('error', reject);
+    sink.on('finish', resolve);
+    src.pipe(validator).pipe(sink);
+  });
+
+  expect(validatedEof).toBe(true);
+  return Buffer.concat(outChunks);
+}
+
+describe('createTarFrameValidatorTransform (BC-30R2-01)', () => {
+  it('accepts valid single-table, multi-table, 10 KiB zero-padded, GNU base-256, and PAX size-override tar archives across arbitrary chunk sizes', async () => {
+    const singleTableTar = Buffer.concat([
+      buildTarMember('toc.dat', Buffer.from('PGDMP\x01\x0f\x00toc-content', 'binary')),
+      buildTarMember('3001.dat', Buffer.from('1\talice\n2\tbob\n\\.\n', 'utf8')),
+      Buffer.alloc(1024, 0),
+    ]);
+
+    const multiTableTar = Buffer.concat([
+      buildTarMember('toc.dat', Buffer.from('PGDMP\x01\x0f\x00multi-toc', 'binary')),
+      buildTarMember('3001.dat', Buffer.from('1\tuser\n'.repeat(120), 'utf8')),
+      buildTarMember('3002.dat', Buffer.from('1\torder\n'.repeat(120), 'utf8')),
+      buildTarMember('restore.sql', Buffer.from('SELECT 1;\n', 'utf8')),
+      // 10 KiB blocking-factor trailing zero padding (more than 2 zero blocks)
+      Buffer.alloc(10 * 1024, 0),
+    ]);
+
+    // GNU base-256 non-negative binary size encoding (high bit 0x80 set)
+    const gnuPayload = Buffer.alloc(777, 0x41);
+    const gnuSizeField = Buffer.alloc(12, 0);
+    gnuSizeField[0] = 0x80;
+    gnuSizeField.writeUInt32BE(gnuPayload.length, 8);
+    const gnuBase256Tar = Buffer.concat([
+      buildTarHeader({ name: 'gnu_member.dat', size: gnuSizeField }),
+      gnuPayload,
+      Buffer.alloc(512 - (gnuPayload.length % 512), 0),
+      Buffer.alloc(1024, 0),
+    ]);
+
+    // PAX local ('x') size override (header size = 0, PAX record overrides to 600 bytes)
+    const paxPayload = Buffer.alloc(600, 0x42);
+    const paxRec = Buffer.concat([
+      buildPaxRecord('path', 'very-long-pax-member.dat'),
+      buildPaxRecord('size', String(paxPayload.length)),
+    ]);
+    const paxLocalTar = Buffer.concat([
+      buildTarMember('PaxHeaders/member', paxRec, 'x'),
+      buildTarHeader({ name: 'member.dat', size: 0 }),
+      paxPayload,
+      Buffer.alloc(512 - (paxPayload.length % 512), 0),
+      Buffer.alloc(1024, 0),
+    ]);
+
+    // PAX global ('g') size override followed by global size unset (`size=`)
+    const paxGlobalPayload = Buffer.alloc(520, 0x43);
+    const paxGlobalTar = Buffer.concat([
+      buildTarMember('pax_global_header', buildPaxRecord('size', String(paxGlobalPayload.length)), 'g'),
+      buildTarHeader({ name: 'g1.dat', size: 0 }),
+      paxGlobalPayload,
+      Buffer.alloc(512 - (paxGlobalPayload.length % 512), 0),
+      buildTarMember('pax_global_header', buildPaxRecord('size', ''), 'g'),
+      buildTarMember('g2.dat', Buffer.from('normal-size\n', 'utf8')),
+      Buffer.alloc(1024, 0),
+    ]);
+
+    // PAX 'x' size override followed by GNU 'L' longname metadata header:
+    // GNU 'L' must use its own header size and preserve the PAX 'x' size override for the real target member
+    const paxPlusGnuPayload = Buffer.alloc(600, 0x44);
+    const paxPlusGnuTar = Buffer.concat([
+      buildTarMember('PaxHeaders/longmember', buildPaxRecord('size', String(paxPlusGnuPayload.length)), 'x'),
+      buildTarMember('././@LongLink', Buffer.from('very/long/gnu/member/name.dat\0', 'utf8'), 'L'),
+      buildTarHeader({ name: 'truncated_name', size: 0 }),
+      paxPlusGnuPayload,
+      Buffer.alloc(512 - (paxPlusGnuPayload.length % 512), 0),
+      Buffer.alloc(1024, 0),
+    ]);
+
+    for (const chunkSize of [1, 17, 511, 513, 65536]) {
+      expect((await runTarValidator(singleTableTar, chunkSize)).equals(singleTableTar)).toBe(true);
+      expect((await runTarValidator(multiTableTar, chunkSize)).equals(multiTableTar)).toBe(true);
+      expect((await runTarValidator(gnuBase256Tar, chunkSize)).equals(gnuBase256Tar)).toBe(true);
+      expect((await runTarValidator(paxLocalTar, chunkSize)).equals(paxLocalTar)).toBe(true);
+      expect((await runTarValidator(paxGlobalTar, chunkSize)).equals(paxGlobalTar)).toBe(true);
+      expect((await runTarValidator(paxPlusGnuTar, chunkSize)).equals(paxPlusGnuTar)).toBe(true);
+    }
+  });
+
+  it('rejects truncated headers, payloads, alignment padding, bad checksums, invalid sizes, missing/single EOF blocks, trailing garbage, and 0-member archives', async () => {
+    const validMember = buildTarMember('3001.dat', Buffer.alloc(600, 0x61)); // 512 hdr + 600 payload + 424 pad = 1536 B
+    const validTar = Buffer.concat([validMember, Buffer.alloc(1024, 0)]);
+
+    const negGnuSize = Buffer.alloc(12, 0xff);
+    const overflowGnuSize = Buffer.alloc(12, 0);
+    overflowGnuSize[0] = 0x80;
+    overflowGnuSize[1] = 0x01; // > Number.MAX_SAFE_INTEGER
+
+    const badCases: Array<{ name: string; buf: Buffer; expectedRe: RegExp }> = [
+      {
+        name: 'empty stream (0 bytes)',
+        buf: Buffer.alloc(0),
+        expectedRe: /empty/i,
+      },
+      {
+        name: 'truncated header (< 512 bytes)',
+        buf: validTar.subarray(0, 300),
+        expectedRe: /multiple of 512/i,
+      },
+      {
+        name: 'truncated mid-payload',
+        buf: validTar.subarray(0, 800),
+        expectedRe: /member payload ended prematurely/i,
+      },
+      {
+        name: 'truncated alignment padding',
+        buf: validTar.subarray(0, 512 + 600 + 100),
+        expectedRe: /alignment padding ended prematurely/i,
+      },
+      {
+        name: 'bad header checksum',
+        buf: Buffer.concat([
+          buildTarHeader({ name: 'bad.dat', size: 0, corruptChecksum: true }),
+          Buffer.alloc(1024, 0),
+        ]),
+        expectedRe: /checksum mismatch/i,
+      },
+      {
+        name: 'empty/garbage header checksum',
+        buf: Buffer.concat([
+          buildTarHeader({ name: 'bad.dat', size: 0, rawChecksumField: Buffer.from('        ', 'ascii') }),
+          Buffer.alloc(1024, 0),
+        ]),
+        expectedRe: /header checksum/i,
+      },
+      {
+        name: 'invalid octal member size',
+        buf: Buffer.concat([
+          buildTarHeader({ name: 'bad.dat', size: Buffer.from('00000000089\0', 'ascii') }),
+          Buffer.alloc(1024, 0),
+        ]),
+        expectedRe: /member size/i,
+      },
+      {
+        name: 'negative GNU base-256 member size (0xff)',
+        buf: Buffer.concat([
+          buildTarHeader({ name: 'neg.dat', size: negGnuSize }),
+          Buffer.alloc(1024, 0),
+        ]),
+        expectedRe: /negative GNU base-256/i,
+      },
+      {
+        name: 'overflow GNU base-256 member size',
+        buf: Buffer.concat([
+          buildTarHeader({ name: 'big.dat', size: overflowGnuSize }),
+          Buffer.alloc(1024, 0),
+        ]),
+        expectedRe: /exceeds safe integer/i,
+      },
+      {
+        name: 'missing EOF zero blocks',
+        buf: validMember,
+        expectedRe: /missing required double 512-byte all-zero EOF blocks/i,
+      },
+      {
+        name: 'single all-zero EOF block',
+        buf: Buffer.concat([validMember, Buffer.alloc(512, 0)]),
+        expectedRe: /only 1 all-zero EOF block/i,
+      },
+      {
+        name: 'non-zero block after single zero EOF block',
+        buf: Buffer.concat([validMember, Buffer.alloc(512, 0), validMember, Buffer.alloc(1024, 0)]),
+        expectedRe: /single all-zero EOF block/i,
+      },
+      {
+        name: 'trailing non-zero garbage block after double-zero EOF',
+        buf: Buffer.concat([validTar, Buffer.alloc(511, 0), Buffer.from([0x01])]),
+        expectedRe: /trailing non-zero garbage/i,
+      },
+      {
+        name: 'partial trailing bytes after double-zero EOF (< 512 B)',
+        buf: Buffer.concat([validTar, Buffer.alloc(64, 0)]),
+        expectedRe: /multiple of 512/i,
+      },
+      {
+        name: 'all-zero 0-member archive',
+        buf: Buffer.alloc(2048, 0),
+        expectedRe: /0 tar members/i,
+      },
+      {
+        name: 'dangling PAX extended header before EOF',
+        buf: Buffer.concat([
+          buildTarMember('PaxHeaders/dangling', buildPaxRecord('size', '10'), 'x'),
+          Buffer.alloc(1024, 0),
+        ]),
+        expectedRe: /dangling PAX extended header/i,
+      },
+      {
+        name: 'dangling GNU L longname metadata header after a valid member before EOF',
+        buf: Buffer.concat([
+          validMember,
+          buildTarMember('././@LongLink', Buffer.from('dangling-long-name.dat\0', 'utf8'), 'L'),
+          Buffer.alloc(1024, 0),
+        ]),
+        expectedRe: /dangling GNU longname\/longlink/i,
+      },
+      {
+        name: 'dangling GNU K longlink metadata header before EOF',
+        buf: Buffer.concat([
+          validMember,
+          buildTarMember('././@LongLink', Buffer.from('dangling-link-target\0', 'utf8'), 'K'),
+          Buffer.alloc(1024, 0),
+        ]),
+        expectedRe: /dangling GNU longname\/longlink/i,
+      },
+      {
+        name: 'oversized PAX extended header (> MAX_TAR_PAX_HEADER_BYTES)',
+        buf: Buffer.concat([
+          buildTarHeader({ name: 'PaxHeaders/huge', size: MAX_TAR_PAX_HEADER_BYTES + 1, typeflag: 'x' }),
+          Buffer.alloc(1024, 0),
+        ]),
+        expectedRe: /PAX extended header exceeds safety limit/i,
+      },
+      {
+        name: 'malformed non-decimal PAX size override',
+        buf: Buffer.concat([
+          buildTarMember('PaxHeaders/badsize', buildPaxRecord('size', '-10'), 'x'),
+          buildTarMember('a.dat', Buffer.from('hi'), '0'),
+          Buffer.alloc(1024, 0),
+        ]),
+        expectedRe: /non-decimal PAX size/i,
+      },
+    ];
+
+    for (const tc of badCases) {
+      await expect(runTarValidator(tc.buf, 17), tc.name).rejects.toThrow(TarValidationError);
+      await expect(runTarValidator(tc.buf, 513), tc.name).rejects.toThrow(tc.expectedRe);
+    }
+
+    // Also verify streamHandleWithSha256({ validateTarFrames: true }) preserves exact SHA-256 on both valid & truncated .tar
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-tar-stream-'));
+    try {
+      const validPath = path.join(tmpDir, 'valid.tar');
+      const truncPath = path.join(tmpDir, 'trunc.tar');
+      const truncBuf = validTar.subarray(0, Math.floor(validTar.length * 0.4));
+      await Promise.all([fsp.writeFile(validPath, validTar), fsp.writeFile(truncPath, truncBuf)]);
+
+      const expectedValidDigest = await sha256File(validPath);
+      const expectedTruncDigest = await sha256File(truncPath);
+
+      const validFh = await fsp.open(validPath, 'r');
+      try {
+        const sink = new Writable({ write(_c, _e, cb) { cb(); } });
+        const done = new Promise<void>((resolve) => sink.on('finish', resolve));
+        let err: Error | null = null;
+        const streamer = await streamHandleWithSha256(validFh, sink, {
+          validateTarFrames: true,
+          onError: (e) => { err = e; },
+        });
+        await done;
+        expect(err).toBeNull();
+        expect(streamer.isCompleted()).toBe(true);
+        expect(await streamer.finalize()).toEqual(expectedValidDigest);
+      } finally {
+        await validFh.close();
+      }
+
+      const truncFh = await fsp.open(truncPath, 'r');
+      try {
+        const sink = new Writable({ write(_c, _e, cb) { cb(); } });
+        let capturedErr: Error | null = null;
+        let streamerRef: Awaited<ReturnType<typeof streamHandleWithSha256>> | null = null;
+        await new Promise<void>((resolve) => {
+          void streamHandleWithSha256(truncFh, sink, {
+            validateTarFrames: true,
+            onError: (e) => {
+              capturedErr = e;
+              resolve();
+            },
+          }).then((s) => {
+            streamerRef = s;
+          });
+        });
+        expect(capturedErr).toBeInstanceOf(TarValidationError);
+        expect(streamerRef!.isCompleted()).toBe(false);
+        expect(await streamerRef!.finalize()).toEqual(expectedTruncDigest);
+      } finally {
+        await truncFh.close();
       }
     } finally {
       await fsp.rm(tmpDir, { recursive: true, force: true });
