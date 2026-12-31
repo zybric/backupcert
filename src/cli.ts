@@ -25,7 +25,7 @@ import {
 } from './crypto.js';
 import { DockerUnavailableError } from './docker.js';
 import { UnsupportedBackupFormatError } from './format.js';
-import { stripUnsafeControlAndBidi } from './sanitize.js';
+import { serializeSanitizedJson, stripUnsafeControlAndBidi } from './sanitize.js';
 import { TOOL_NAME, TOOL_VERSION, VerifySigResult } from './types.js';
 import { assertSafeOutputDirectory, runVerifyWorkflow } from './verify.js';
 
@@ -84,17 +84,84 @@ function hasJsonFlag(argv: string[]): boolean {
   return false;
 }
 
+export function extractErrorInfo(
+  err: unknown,
+  defaultType = 'Error',
+): { message: string; errorType: string } {
+  const safeDefaultType = stripUnsafeControlAndBidi(defaultType) || 'Error';
+  if (err instanceof Error) {
+    let rawMessage: unknown;
+    let rawName: unknown;
+    try {
+      rawMessage = err.message;
+    } catch {
+      rawMessage = err;
+    }
+    try {
+      rawName = err.name;
+    } catch {
+      rawName = undefined;
+    }
+    const safeName =
+      rawName !== undefined && rawName !== null ? stripUnsafeControlAndBidi(rawName) : '';
+    return {
+      message: stripUnsafeControlAndBidi(rawMessage),
+      errorType: safeName.length > 0 ? safeName : safeDefaultType,
+    };
+  }
+  if (
+    err !== null &&
+    typeof err === 'object' &&
+    !(err instanceof String) &&
+    !Array.isArray(err) &&
+    !Buffer.isBuffer(err) &&
+    !ArrayBuffer.isView(err)
+  ) {
+    const rec = err as Record<string, unknown>;
+    let hasOwnMessage = false;
+    let rawMessage: unknown;
+    try {
+      hasOwnMessage = Object.hasOwn(rec, 'message');
+      if (hasOwnMessage) {
+        rawMessage = rec.message;
+      }
+    } catch {
+      hasOwnMessage = false;
+    }
+    let rawName: unknown;
+    try {
+      if (Object.hasOwn(rec, 'name')) {
+        rawName = rec.name;
+      }
+    } catch {
+      rawName = undefined;
+    }
+    const safeName =
+      rawName !== undefined && rawName !== null ? stripUnsafeControlAndBidi(rawName) : '';
+    return {
+      message: stripUnsafeControlAndBidi(
+        hasOwnMessage && rawMessage !== undefined ? rawMessage : err,
+      ),
+      errorType: safeName.length > 0 ? safeName : safeDefaultType,
+    };
+  }
+  return {
+    message: stripUnsafeControlAndBidi(err),
+    errorType: safeDefaultType,
+  };
+}
+
 function emitPreflightError(
   io: CliIo,
-  message: string,
-  errorType: string,
+  message: unknown,
+  errorType: unknown,
   jsonMode: boolean,
 ): number {
   const safeMessage = stripUnsafeControlAndBidi(message);
   const safeErrorType = stripUnsafeControlAndBidi(errorType);
   if (jsonMode) {
     io.stdout(
-      JSON.stringify({
+      serializeSanitizedJson({
         status: 'ERROR',
         error: safeMessage,
         errorType: safeErrorType,
@@ -204,10 +271,11 @@ async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<nu
   try {
     rawJson = await readRegularFileUtf8(path.resolve(options.reportPath), MAX_REPORT_FILE_BYTES);
   } catch (err) {
+    const { message, errorType } = extractErrorInfo(err, 'Error');
     return emitPreflightError(
       io,
-      `Failed to read report file "${options.reportPath}": ${(err as Error).message}`,
-      (err as Error).name || 'Error',
+      `Failed to read report file "${stripUnsafeControlAndBidi(options.reportPath)}": ${message}`,
+      errorType,
       options.json,
     );
   }
@@ -230,17 +298,18 @@ async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<nu
         drillId: null,
       };
       if (options.json) {
-        io.stdout(JSON.stringify(invalidResult));
+        io.stdout(serializeSanitizedJson(invalidResult));
       } else {
         io.stderr('Signature INVALID:');
         io.stderr(`  - ${safeErrMessage}`);
       }
       return 1;
     }
+    const { message, errorType } = extractErrorInfo(err, 'SyntaxError');
     return emitPreflightError(
       io,
-      `Report file "${options.reportPath}" is not valid JSON: ${(err as Error).message}`,
-      (err as Error).name || 'SyntaxError',
+      `Report file "${stripUnsafeControlAndBidi(options.reportPath)}" is not valid JSON: ${message}`,
+      errorType,
       options.json,
     );
   }
@@ -255,7 +324,7 @@ async function handleVerifySig(options: VerifySigOptions, io: CliIo): Promise<nu
 
   if (options.json) {
     io.stdout(
-      JSON.stringify({
+      serializeSanitizedJson({
         valid: result.valid,
         usedPinnedKey: result.usedPinnedKey,
         warning: result.warning !== null ? stripUnsafeControlAndBidi(result.warning) : null,
@@ -344,8 +413,8 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
 
         if (parsed.json) {
           io.stdout(
-            JSON.stringify({
-              status: report.status,
+            serializeSanitizedJson({
+              status: stripUnsafeControlAndBidi(report.status),
               drillId: stripUnsafeControlAndBidi(report.drillId),
               timestampUtc: stripUnsafeControlAndBidi(report.timestampUtc),
               label: report.label !== null ? stripUnsafeControlAndBidi(report.label) : null,
@@ -356,7 +425,10 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
               emptyTableCount: report.inventory.emptyTableCount ?? 0,
               totalRows: report.inventory.totalRows,
               extensionCount: report.inventory.extensions?.length ?? 0,
-              restoreTool: report.restore.tool ?? null,
+              restoreTool:
+                report.restore.tool !== undefined && report.restore.tool !== null
+                  ? stripUnsafeControlAndBidi(report.restore.tool)
+                  : null,
               restoreFlags: (report.restore.flags ?? []).map((f) => stripUnsafeControlAndBidi(f)),
               diagnosticCodes: (report.restore.diagnostics ?? []).map((d) =>
                 stripUnsafeControlAndBidi(d.code),
@@ -387,14 +459,14 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
           `  Format:              ${stripUnsafeControlAndBidi(report.backup.formatUsed)} (detected: ${stripUnsafeControlAndBidi(report.backup.detectedFormat)})`,
         );
         io.stdout(`  Restore command:     ${restoreCmdDisplay}`);
-        io.stdout(`  Measured RTO:        ${report.timing.rtoMs} ms`);
+        io.stdout(`  Measured RTO:        ${stripUnsafeControlAndBidi(report.timing.rtoMs)} ms`);
         if (report.timing.rtoTargetMs !== null) {
           io.stdout(
-            `  RTO Target:          ${report.timing.rtoTargetMs} ms (${report.timing.rtoWithinTarget ? 'PASS' : 'FAIL'})`,
+            `  RTO Target:          ${stripUnsafeControlAndBidi(report.timing.rtoTargetMs)} ms (${report.timing.rtoWithinTarget ? 'PASS' : 'FAIL'})`,
           );
         }
         io.stdout(
-          `  Inventory:           ${report.inventory.tableCount} tables (${report.inventory.emptyTableCount ?? 0} empty), ${report.inventory.totalRows} rows, ${report.inventory.extensions?.length ?? 0} extensions`,
+          `  Inventory:           ${stripUnsafeControlAndBidi(report.inventory.tableCount)} tables (${stripUnsafeControlAndBidi(report.inventory.emptyTableCount ?? 0)} empty), ${stripUnsafeControlAndBidi(report.inventory.totalRows)} rows, ${stripUnsafeControlAndBidi(report.inventory.extensions?.length ?? 0)} extensions`,
         );
         if (report.restore.diagnostics && report.restore.diagnostics.length > 0) {
           io.stdout(
@@ -404,7 +476,9 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
         io.stdout(
           `  Assertions:          ${report.assertions.filter((a) => a.passed).length}/${report.assertions.length} passed`,
         );
-        io.stdout(`  Container destroyed: ${report.environment.containerDestroyed}`);
+        io.stdout(
+          `  Container destroyed: ${stripUnsafeControlAndBidi(report.environment.containerDestroyed)}`,
+        );
         io.stdout(`  Key mode:            ${stripUnsafeControlAndBidi(signature.keyMode)}`);
         io.stdout(`  Evidence written to:`);
         io.stdout(`    - ${safeOutputFiles.reportJsonPath}`);
@@ -429,13 +503,16 @@ export async function runCli(argv: string[], io: CliIo = DEFAULT_IO): Promise<nu
       return emitPreflightError(io, err.message, err.name, jsonMode);
     }
 
-    const nodeErr = err as NodeJS.ErrnoException;
-    if (nodeErr.code === 'ENOENT' || nodeErr.code === 'EACCES' || nodeErr.code === 'EISDIR') {
-      return emitPreflightError(io, nodeErr.message, nodeErr.code, jsonMode);
+    if (err !== null && typeof err === 'object') {
+      const nodeErr = err as NodeJS.ErrnoException;
+      if (nodeErr.code === 'ENOENT' || nodeErr.code === 'EACCES' || nodeErr.code === 'EISDIR') {
+        const { message } = extractErrorInfo(err, nodeErr.code);
+        return emitPreflightError(io, message, nodeErr.code, jsonMode);
+      }
     }
 
-    const e = err as Error;
-    return emitPreflightError(io, e.message, e.name || 'Error', jsonMode);
+    const { message, errorType } = extractErrorInfo(err, 'Error');
+    return emitPreflightError(io, message, errorType, jsonMode);
   }
 }
 
