@@ -498,7 +498,7 @@ describe('non-string terminal sanitization negative contracts (BC PR #15 guardra
       await fsp.writeFile(pubPath, pair.publicKeyPem, 'utf8');
 
       const baseReport = {
-        tool: { name: 'backupcert', version: '0.1.3' },
+        tool: { name: 'backupcert', version: '0.1.4' },
         drillId: '11111111-2222-3333-4444-555555555555',
         timestampUtc: '2026-12-31T00:00:00.000Z',
         label: null,
