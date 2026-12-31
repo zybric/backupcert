@@ -159,6 +159,10 @@ function isUriWhitespace(code: number): boolean {
   );
 }
 
+function isSmartQuoteCode(code: number): boolean {
+  return code === 0xab || code === 0xbb || (code >= 0x2018 && code <= 0x201f);
+}
+
 function isNonAsciiHostCode(code: number): boolean {
   if (code < 0xa0 || isUriWhitespace(code)) {
     return false;
@@ -167,13 +171,59 @@ function isNonAsciiHostCode(code: number): boolean {
     (code >= 0x200b && code <= 0x200f) ||
     (code >= 0x202a && code <= 0x202e) ||
     (code >= 0x2060 && code <= 0x206f) ||
-    code === 0xab ||
-    code === 0xbb ||
-    (code >= 0x2018 && code <= 0x201f)
+    isSmartQuoteCode(code)
   ) {
     return false;
   }
   return true;
+}
+
+function isBackslashEscapeAt(input: string, pos: number): boolean {
+  if (pos + 1 >= input.length || input[pos] !== '\\') {
+    return false;
+  }
+  const next = input[pos + 1]!;
+  if (
+    next === '"' ||
+    next === "'" ||
+    next === '\\' ||
+    next === 'n' ||
+    next === 'r' ||
+    next === 't' ||
+    next === 'b' ||
+    next === 'f' ||
+    next === '/'
+  ) {
+    return true;
+  }
+  if (next === 'u' && pos + 5 < input.length) {
+    return (
+      isAsciiHexDigit(input.charCodeAt(pos + 2)) &&
+      isAsciiHexDigit(input.charCodeAt(pos + 3)) &&
+      isAsciiHexDigit(input.charCodeAt(pos + 4)) &&
+      isAsciiHexDigit(input.charCodeAt(pos + 5))
+    );
+  }
+  return false;
+}
+
+function isJsonWhitespaceOrUnicodeEscapeAt(input: string, pos: number): boolean {
+  if (pos + 1 >= input.length || input[pos] !== '\\') {
+    return false;
+  }
+  const next = input[pos + 1]!;
+  if (next === 'n' || next === 'r' || next === 't') {
+    return true;
+  }
+  if (next === 'u' && pos + 5 < input.length) {
+    return (
+      isAsciiHexDigit(input.charCodeAt(pos + 2)) &&
+      isAsciiHexDigit(input.charCodeAt(pos + 3)) &&
+      isAsciiHexDigit(input.charCodeAt(pos + 4)) &&
+      isAsciiHexDigit(input.charCodeAt(pos + 5))
+    );
+  }
+  return false;
 }
 
 function findUriSchemeStart(input: string, colonSlashIdx: number, minStart: number): number {
@@ -337,17 +387,38 @@ function parseRegNameHost(input: string, start: number, limit: number): number {
   return i;
 }
 
-// Parses `<host>[:<digits>]` within `[start, limit)`. Returns the end index or -1.
-function parseHostAndOptionalPort(input: string, start: number, limit: number): number {
+interface ParsedHostPort {
+  end: number;
+  hasPort: boolean;
+  isIpv6: boolean;
+}
+
+// Parses a single `<host>[:<digits>]` (or empty-host `:<digits>` for libpq when allowed).
+function parseSingleHostPort(
+  input: string,
+  start: number,
+  limit: number,
+  allowEmptyHostWithPort: boolean,
+): ParsedHostPort | null {
   if (start >= limit) {
-    return -1;
+    return null;
   }
-  const hostEnd =
-    input[start] === '['
-      ? parseIpv6HostLiteral(input, start, limit)
-      : parseRegNameHost(input, start, limit);
+  if (allowEmptyHostWithPort && input[start] === ':') {
+    let portEnd = start + 1;
+    while (portEnd < limit && isAsciiDigit(input.charCodeAt(portEnd))) {
+      portEnd++;
+    }
+    if (portEnd === start + 1) {
+      return null;
+    }
+    return { end: portEnd, hasPort: true, isIpv6: false };
+  }
+  const isIpv6 = input[start] === '[';
+  const hostEnd = isIpv6
+    ? parseIpv6HostLiteral(input, start, limit)
+    : parseRegNameHost(input, start, limit);
   if (hostEnd === -1) {
-    return -1;
+    return null;
   }
   if (hostEnd < limit && input[hostEnd] === ':') {
     let portEnd = hostEnd + 1;
@@ -358,21 +429,26 @@ function parseHostAndOptionalPort(input: string, start: number, limit: number): 
       // Allow a trailing prose colon at token end (e.g. `...db.internal: permission denied`),
       // while rejecting non-numeric `user:pass` colons.
       if (hostEnd + 1 >= input.length || isUriWhitespace(input.charCodeAt(hostEnd + 1))) {
-        return hostEnd;
+        return { end: hostEnd, hasPort: false, isIpv6 };
       }
-      return -1;
+      return null;
     }
-    return portEnd;
+    return { end: portEnd, hasPort: true, isIpv6 };
   }
-  return hostEnd;
+  return { end: hostEnd, hasPort: false, isIpv6 };
 }
 
-function isHostTerminator(input: string, pos: number): boolean {
+function isHostTerminator(
+  input: string,
+  pos: number,
+  hasPort: boolean,
+  allowPostPortColon: boolean,
+): boolean {
   if (pos >= input.length) {
     return true;
   }
   const code = input.charCodeAt(pos);
-  if (code <= 0x1f || code === 0x7f || isUriWhitespace(code)) {
+  if (code <= 0x1f || code === 0x7f || isUriWhitespace(code) || isSmartQuoteCode(code)) {
     return true;
   }
   const ch = input[pos]!;
@@ -382,6 +458,7 @@ function isHostTerminator(input: string, pos: number): boolean {
     ch === '#' ||
     ch === '"' ||
     ch === "'" ||
+    ch === '`' ||
     ch === '<' ||
     ch === '>' ||
     ch === ',' ||
@@ -392,10 +469,13 @@ function isHostTerminator(input: string, pos: number): boolean {
   ) {
     return true;
   }
-  if (ch === '\\' && pos + 1 < input.length && (input[pos + 1] === '"' || input[pos + 1] === "'")) {
+  if (ch === '\\' && isBackslashEscapeAt(input, pos)) {
     return true;
   }
   if (ch === ':') {
+    if (allowPostPortColon && hasPort) {
+      return true;
+    }
     return pos + 1 >= input.length || isUriWhitespace(input.charCodeAt(pos + 1));
   }
   if (ch === '.' || ch === '!') {
@@ -408,8 +488,10 @@ function isHostTerminator(input: string, pos: number): boolean {
       nextCode <= 0x1f ||
       nextCode === 0x7f ||
       isUriWhitespace(nextCode) ||
+      isSmartQuoteCode(nextCode) ||
       nextCh === '"' ||
       nextCh === "'" ||
+      nextCh === '`' ||
       nextCh === ')' ||
       nextCh === ']' ||
       nextCh === '}' ||
@@ -421,27 +503,407 @@ function isHostTerminator(input: string, pos: number): boolean {
   return false;
 }
 
-function isWrappedCredLessTerminator(input: string, pos: number, scanLimit: number): boolean {
-  if (pos === scanLimit) {
+// Parses a libpq authority host specification: `<host[:port]>(,<host[:port]>)*`, where each
+// comma-separated member must itself be a valid host[:port] followed by a valid terminator
+// (so CSV fields like `,contact=bob@company.com` or `,postgres://...` are never absorbed).
+function parseAuthorityHostSpec(
+  input: string,
+  start: number,
+  limit: number,
+): ParsedHostPort | null {
+  const first = parseSingleHostPort(input, start, limit, true);
+  if (first === null || !isHostTerminator(input, first.end, first.hasPort, true)) {
+    return null;
+  }
+  let end = first.end;
+  let hasPort = first.hasPort;
+  let isIpv6 = first.isIpv6;
+
+  while (end < limit && input[end] === ',') {
+    const next = parseSingleHostPort(input, end + 1, limit, true);
+    if (next === null || !isHostTerminator(input, next.end, next.hasPort, true)) {
+      break;
+    }
+    end = next.end;
+    hasPort = next.hasPort;
+    isIpv6 = isIpv6 || next.isIpv6;
+  }
+
+  return { end, hasPort, isIpv6 };
+}
+
+function isKeyAssignAfterSeparator(input: string, sepPos: number, limit: number): boolean {
+  const start = sepPos + 1;
+  if (start >= limit) {
+    return false;
+  }
+  const firstCh = input[start]!;
+  if (
+    firstCh === '"' ||
+    firstCh === "'" ||
+    (firstCh === '\\' &&
+      start + 1 < limit &&
+      (input[start + 1] === '"' || input[start + 1] === "'"))
+  ) {
     return true;
   }
-  if (pos >= input.length) {
+  let i = start;
+  while (i < limit) {
+    const ch = input[i]!;
+    const code = input.charCodeAt(i);
+    if (
+      isAsciiAlpha(code) ||
+      isAsciiDigit(code) ||
+      ch === '_' ||
+      ch === '-' ||
+      ch === '.'
+    ) {
+      i++;
+      continue;
+    }
+    break;
+  }
+  return i > start && i < limit && input[i] === '=';
+}
+
+function isHardFieldBoundary(
+  input: string,
+  pos: number,
+  limit: number,
+  opener: string,
+  tokenEndsWithMatchingBracket: boolean,
+): boolean {
+  if (pos >= limit) {
     return true;
   }
   const ch = input[pos]!;
-  return ch === ',' || ch === ';' || ch === ')' || ch === '}' || ch === ']';
+  // HTML attribute tag close (e.g. `<a href=https://example.com:8443>mail:foo@bar.com</a>`
+  // or `<a href=postgres://u1:s1@h1>bob@company.com/x</a>`)
+  if (ch === '>' && opener === '=') {
+    return true;
+  }
+  // Structured CSV/key-value field boundary (e.g. `,contact=bob@company.com`, `,"email":...`)
+  if ((ch === ',' || ch === ';') && isKeyAssignAfterSeparator(input, pos, limit)) {
+    return true;
+  }
+  // Matching closing bracket when the enclosing token does not itself end with that bracket
+  // (e.g. `(postgres://u1:s1@h1)bob@company.com` vs `(postgres://admin:p@ss)w@db:5432)`).
+  if (
+    !tokenEndsWithMatchingBracket &&
+    ((opener === '(' && ch === ')') ||
+      (opener === '[' && ch === ']') ||
+      (opener === '{' && ch === '}'))
+  ) {
+    return true;
+  }
+  // Closing quote of an outer quoted phrase followed by field punctuation (e.g. `"msg url","email"`)
+  if ((ch === '"' || ch === "'") && pos + 1 < limit) {
+    const after = input[pos + 1]!;
+    if (after === ',' || after === ';' || after === ':' || after === '=') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function countPrecedingBackslashes(input: string, pos: number): number {
+  let count = 0;
+  let i = pos - 1;
+  while (i >= 0 && input[i] === '\\') {
+    count++;
+    i--;
+  }
+  return count;
+}
+
+type WrapperSpec =
+  | { kind: 'none' }
+  | { kind: 'char'; closer: string; allowBackslashEscape: boolean; allowDoubleSingleQuote: boolean; stopOnJsonEscapes: boolean }
+  | { kind: 'escaped'; quote: '"' | "'" }
+  | { kind: 'angle' };
+
+function detectWrapper(input: string, schemeStart: number): { opener: string; wrapper: WrapperSpec } {
+  if (schemeStart <= 0) {
+    return { opener: '', wrapper: { kind: 'none' } };
+  }
+  const opener = input[schemeStart - 1]!;
+  if (opener === '"' || opener === "'") {
+    const bs = countPrecedingBackslashes(input, schemeStart - 1);
+    if (bs % 2 === 1) {
+      return { opener: `\\${opener}`, wrapper: { kind: 'escaped', quote: opener } };
+    }
+    return {
+      opener,
+      wrapper: {
+        kind: 'char',
+        closer: opener,
+        allowBackslashEscape: true,
+        allowDoubleSingleQuote: opener === "'",
+        stopOnJsonEscapes: opener === '"',
+      },
+    };
+  }
+  if (opener === '<') {
+    return { opener, wrapper: { kind: 'angle' } };
+  }
+  if (opener === '`') {
+    return {
+      opener,
+      wrapper: {
+        kind: 'char',
+        closer: '`',
+        allowBackslashEscape: false,
+        allowDoubleSingleQuote: false,
+        stopOnJsonEscapes: false,
+      },
+    };
+  }
+  if (opener === '\u201c') {
+    return {
+      opener,
+      wrapper: {
+        kind: 'char',
+        closer: '\u201d',
+        allowBackslashEscape: false,
+        allowDoubleSingleQuote: false,
+        stopOnJsonEscapes: false,
+      },
+    };
+  }
+  if (opener === '\u2018') {
+    return {
+      opener,
+      wrapper: {
+        kind: 'char',
+        closer: '\u2019',
+        allowBackslashEscape: false,
+        allowDoubleSingleQuote: false,
+        stopOnJsonEscapes: false,
+      },
+    };
+  }
+  if (opener === '\u00ab') {
+    return {
+      opener,
+      wrapper: {
+        kind: 'char',
+        closer: '\u00bb',
+        allowBackslashEscape: false,
+        allowDoubleSingleQuote: false,
+        stopOnJsonEscapes: false,
+      },
+    };
+  }
+  return { opener, wrapper: { kind: 'none' } };
+}
+
+function scanAuthorityLimit(
+  input: string,
+  authorityStart: number,
+  wrapper: WrapperSpec,
+): { scanLimit: number; stopKind: 'hard' | 'closer' | 'space-or-eof' } {
+  const len = input.length;
+  let escaped = false;
+  let angleDepth = wrapper.kind === 'angle' ? 1 : 0;
+
+  for (let i = authorityStart; i < len; i++) {
+    const ch = input[i]!;
+    const code = input.charCodeAt(i);
+    if (ch === '/' || ch === '?' || ch === '#') {
+      return { scanLimit: i, stopKind: 'hard' };
+    }
+    if (isUriWhitespace(code)) {
+      return { scanLimit: i, stopKind: 'space-or-eof' };
+    }
+
+    if (wrapper.kind === 'angle') {
+      if (ch === '<') {
+        angleDepth++;
+      } else if (ch === '>') {
+        angleDepth--;
+        if (angleDepth === 0) {
+          return { scanLimit: i, stopKind: 'closer' };
+        }
+      }
+      continue;
+    }
+
+    if (wrapper.kind === 'escaped') {
+      if (ch === '\\') {
+        // Count backslash run to distinguish `\"` (escaped quote delimiter) from `\\\"`
+        // (escaped quote literal inside doubly-escaped JSON) and `\n`/`\r`/`\t`.
+        let bsEnd = i;
+        while (bsEnd < len && input[bsEnd] === '\\') {
+          bsEnd++;
+        }
+        const bsCount = bsEnd - i;
+        if (bsCount === 1 && bsEnd < len) {
+          if (input[bsEnd] === wrapper.quote) {
+            return { scanLimit: i, stopKind: 'closer' };
+          }
+          if (wrapper.quote === '"' && isJsonWhitespaceOrUnicodeEscapeAt(input, i)) {
+            return { scanLimit: i, stopKind: 'closer' };
+          }
+        }
+        i = bsEnd - 1;
+      }
+      continue;
+    }
+
+    if (wrapper.kind === 'char') {
+      if (wrapper.stopOnJsonEscapes && !escaped && ch === '\\' && isJsonWhitespaceOrUnicodeEscapeAt(input, i)) {
+        return { scanLimit: i, stopKind: 'closer' };
+      }
+      if (ch === wrapper.closer && !escaped) {
+        // Support SQL doubled single quotes (`''`) inside `'...'` without premature termination.
+        if (wrapper.allowDoubleSingleQuote && i + 1 < len && input[i + 1] === "'") {
+          i++;
+          continue;
+        }
+        return { scanLimit: i, stopKind: 'closer' };
+      }
+      escaped = wrapper.allowBackslashEscape && ch === '\\' && !escaped;
+    }
+  }
+
+  return { scanLimit: len, stopKind: 'space-or-eof' };
+}
+
+interface AtCandidate {
+  atIdx: number;
+  end: number;
+  hasPort: boolean;
+  isIpv6: boolean;
+  reachesAuthorityEnd: boolean;
+  reachesHardDelimiter: boolean;
+}
+
+function scanAtCandidates(
+  input: string,
+  authorityStart: number,
+  scanLimit: number,
+  stopKind: 'hard' | 'closer' | 'space-or-eof',
+  opener: string,
+  tokenEndsWithMatchingBracket: boolean,
+): AtCandidate | null {
+  const len = input.length;
+  let firstColonIdx = -1;
+  let firstCandidate: AtCandidate | null = null;
+  let endCandidate: AtCandidate | null = null;
+
+  for (let i = authorityStart; i < scanLimit; i++) {
+    const ch = input[i]!;
+    if (ch === ':' && firstColonIdx === -1) {
+      firstColonIdx = i;
+      continue;
+    }
+    if (ch !== '@') {
+      continue;
+    }
+    if (firstColonIdx <= authorityStart || firstColonIdx >= i - 1) {
+      continue;
+    }
+
+    let candidateEnd = -1;
+    let hasPort = false;
+    let isIpv6 = false;
+
+    if (i + 1 === scanLimit) {
+      if (scanLimit < len && (input[scanLimit] === '/' || input[scanLimit] === '?')) {
+        candidateEnd = scanLimit;
+      }
+    } else {
+      const parsed = parseAuthorityHostSpec(input, i + 1, scanLimit);
+      if (parsed !== null) {
+        candidateEnd = parsed.end;
+        hasPort = parsed.hasPort;
+        isIpv6 = parsed.isIpv6;
+      }
+    }
+
+    if (candidateEnd === -1) {
+      continue;
+    }
+
+    const reachesHardDelimiter = stopKind === 'hard' && candidateEnd === scanLimit;
+    let reachesAuthorityEnd = candidateEnd === scanLimit;
+    if (!reachesAuthorityEnd && candidateEnd === scanLimit - 1) {
+      const tailCh = input[candidateEnd]!;
+      const tailCode = input.charCodeAt(candidateEnd);
+      if (
+        tailCh === ')' ||
+        tailCh === ']' ||
+        tailCh === '}' ||
+        tailCh === '.' ||
+        tailCh === '!' ||
+        tailCh === ':' ||
+        tailCh === ',' ||
+        tailCh === ';' ||
+        tailCh === '"' ||
+        tailCh === "'" ||
+        tailCh === '`' ||
+        isSmartQuoteCode(tailCode)
+      ) {
+        reachesAuthorityEnd = true;
+      }
+    }
+    if (!reachesAuthorityEnd && hasPort && candidateEnd < scanLimit && input[candidateEnd] === ':') {
+      reachesAuthorityEnd = true;
+    }
+
+    const candidate: AtCandidate = {
+      atIdx: i,
+      end: candidateEnd,
+      hasPort,
+      isIpv6,
+      reachesAuthorityEnd,
+      reachesHardDelimiter,
+    };
+
+    if (firstCandidate === null) {
+      firstCandidate = candidate;
+    }
+    if (reachesAuthorityEnd) {
+      endCandidate = candidate;
+    }
+
+    // Hard field/tag/bracket boundary immediately after a valid `@<host>` definitively closes
+    // this URI so a subsequent `@` in an adjacent field can never swallow across it.
+    if (
+      candidateEnd < scanLimit &&
+      isHardFieldBoundary(input, candidateEnd, scanLimit, opener, tokenEndsWithMatchingBracket)
+    ) {
+      return candidate;
+    }
+  }
+
+  return endCandidate ?? firstCandidate;
 }
 
 // Structured, host-anchored linear O(N) scanner for redacting URI `user:password@` credentials.
-// Handles unencoded quotes (`'`, `"`), angle brackets (`<`, `>`), structural punctuation
-// (`,`, `;`, `)`, `}`, `]`), `@` in passwords, RFC 3986 IPv6 literals with RFC 6874 Zone IDs,
-// and IDN hosts while guarding credential-less `<host>[:digits]` URIs so adjacent JSON/HTML/CSV
-// fields and email addresses are never falsely redacted or swallowed.
+// Handles unencoded quotes (`'`, `"`), SQL `''`, angle brackets (`<`, `>`), structural delimiters
+// (`,`, `;`, `)`, `}`, `]`), backticks, smart quotes, escaped JSON quotes/escapes, multi-`@`
+// passwords, libpq multi-host and empty-host+port URIs, RFC 3986 IPv6 literals with RFC 6874
+// Zone IDs, and IDN hosts while preventing false redaction of credential-less URIs and
+// cross-field email swallowing.
 function redactUrlCredentials(input: string): string {
   const len = input.length;
   let searchFrom = 0;
   let lastEmit = 0;
+  let cachedTokenEnd = 0;
   let chunks: string[] | null = null;
+
+  const getTokenEnd = (pos: number): number => {
+    if (pos < cachedTokenEnd) {
+      return cachedTokenEnd;
+    }
+    let i = pos;
+    while (i < len && !isUriWhitespace(input.charCodeAt(i))) {
+      i++;
+    }
+    cachedTokenEnd = i;
+    return i;
+  };
 
   while (searchFrom < len) {
     const colonSlashIdx = input.indexOf('://', searchFrom);
@@ -456,117 +918,141 @@ function redactUrlCredentials(input: string): string {
       continue;
     }
 
-    const opener = schemeStart > 0 ? input[schemeStart - 1]! : '';
-    const closer = opener === '"' ? '"' : opener === "'" ? "'" : opener === '<' ? '>' : '';
+    const { opener, wrapper } = detectWrapper(input, schemeStart);
+    const { scanLimit, stopKind } = scanAuthorityLimit(input, authorityStart, wrapper);
 
-    let scanLimit = len;
-    let scanStopIsHardOrCloser = false;
-    let escaped = false;
-    let angleDepth = opener === '<' ? 1 : 0;
-    for (let i = authorityStart; i < len; i++) {
-      const ch = input[i]!;
-      const code = input.charCodeAt(i);
-      if (ch === '/' || ch === '?' || ch === '#') {
-        scanLimit = i;
-        scanStopIsHardOrCloser = true;
-        break;
-      }
-      if (isUriWhitespace(code)) {
-        scanLimit = i;
-        break;
-      }
-      if (closer === '>') {
-        if (ch === '<') {
-          angleDepth++;
-        } else if (ch === '>') {
-          angleDepth--;
-          if (angleDepth === 0) {
-            scanLimit = i;
-            scanStopIsHardOrCloser = true;
-            break;
-          }
-        }
-      } else if (closer !== '') {
-        if (ch === closer && !escaped) {
-          scanLimit = i;
-          scanStopIsHardOrCloser = true;
-          break;
-        }
-        escaped = ch === '\\' && !escaped;
-      }
+    const isBracketOpener = opener === '(' || opener === '[' || opener === '{';
+    let tokenEndsWithMatchingBracket = false;
+    if (isBracketOpener) {
+      const tokenEnd = getTokenEnd(authorityStart);
+      const lastTokenCh = tokenEnd > authorityStart ? input[tokenEnd - 1]! : '';
+      tokenEndsWithMatchingBracket =
+        (opener === '(' && lastTokenCh === ')') ||
+        (opener === '[' && lastTokenCh === ']') ||
+        (opener === '{' && lastTokenCh === '}');
     }
 
-    // Guard credential-less `<host>[:digits]` first so a credential-less URI followed by
-    // text/JSON/HTML and an email address is never falsely redacted or mangled.
-    const credLessEnd = parseHostAndOptionalPort(input, authorityStart, scanLimit);
+    // Check credential-less `<host>[:digits]` at `authorityStart`.
+    // Only short-circuit immediately when it reaches a true URI/wrapper boundary (`scanLimit`)
+    // or a definitive field/tag boundary so numeric-prefix passwords (e.g. `admin:12345,abc@db:5432/prod`)
+    // and delimiter usernames (`"postgres://u,1:SECRET@db:5432/prod"`) are never skipped.
+    const credLess = parseSingleHostPort(input, authorityStart, scanLimit, false);
+    const credLessValid =
+      credLess !== null && isHostTerminator(input, credLess.end, credLess.hasPort, false);
+
+    if (credLessValid && credLess.end === scanLimit) {
+      searchFrom = credLess.end;
+      continue;
+    }
     if (
-      credLessEnd !== -1 &&
-      (closer === ''
-        ? isHostTerminator(input, credLessEnd)
-        : isWrappedCredLessTerminator(input, credLessEnd, scanLimit))
+      credLessValid &&
+      wrapper.kind === 'none' &&
+      isHardFieldBoundary(input, credLess.end, scanLimit, opener, tokenEndsWithMatchingBracket)
     ) {
-      searchFrom = credLessEnd;
+      searchFrom = credLess.end;
       continue;
     }
 
-    // Linear host-anchored `@` scan across `[authorityStart, scanLimit)`.
-    // Track the first `:` once so each `@` check is O(1) for userinfo and scans each
-    // inter-`@` host candidate at most once (strictly O(N) worst-case).
-    let firstColonIdx = -1;
-    let firstCandidateAt = -1;
-    let firstCandidateEnd = -1;
-    let boundaryCandidateAt = -1;
-    let boundaryCandidateEnd = -1;
+    let chosen = scanAtCandidates(
+      input,
+      authorityStart,
+      scanLimit,
+      stopKind,
+      opener,
+      tokenEndsWithMatchingBracket,
+    );
 
-    for (let i = authorityStart; i < scanLimit; i++) {
-      const ch = input[i]!;
-      if (ch === ':' && firstColonIdx === -1) {
-        firstColonIdx = i;
-        continue;
-      }
-      if (ch !== '@') {
-        continue;
-      }
-      if (firstColonIdx <= authorityStart || firstColonIdx >= i - 1) {
-        continue;
+    // For angle-bracketed URIs (`<postgres://admin:p>w@db:5432/prod>`), if no credential or
+    // credential-less host matched before the first `>`, check whether a later closing `>`
+    // wraps the full URI on the same token (without crossing `<` or whitespace).
+    if (
+      chosen === null &&
+      wrapper.kind === 'angle' &&
+      stopKind === 'closer' &&
+      scanLimit < len &&
+      input[scanLimit] === '>'
+    ) {
+      let outerLimit = len;
+      let outerStopKind: 'hard' | 'closer' | 'space-or-eof' = 'space-or-eof';
+      let sawOpenAngle = false;
+      for (let i = scanLimit + 1; i < len; i++) {
+        const ch = input[i]!;
+        if (ch === '/' || ch === '?' || ch === '#') {
+          outerLimit = i;
+          outerStopKind = 'hard';
+          break;
+        }
+        if (isUriWhitespace(input.charCodeAt(i))) {
+          outerLimit = i;
+          break;
+        }
+        if (ch === '<') {
+          sawOpenAngle = true;
+          outerLimit = i;
+          break;
+        }
+        if (ch === '>') {
+          outerLimit = i;
+          outerStopKind = 'closer';
+          break;
+        }
       }
 
-      let candidateEnd = -1;
-      if (i + 1 === scanLimit) {
-        if (scanLimit < len && (input[scanLimit] === '/' || input[scanLimit] === '?')) {
-          candidateEnd = scanLimit;
+      if (!sawOpenAngle) {
+        let hasOuterCloseAngle = outerStopKind === 'closer';
+        if (!hasOuterCloseAngle && outerStopKind === 'hard') {
+          for (let i = outerLimit; i < len; i++) {
+            const ch = input[i]!;
+            if (isUriWhitespace(input.charCodeAt(i)) || ch === '<') {
+              break;
+            }
+            if (ch === '>') {
+              hasOuterCloseAngle = true;
+              break;
+            }
+          }
         }
-      } else {
-        const hostPortEnd = parseHostAndOptionalPort(input, i + 1, scanLimit);
-        if (hostPortEnd !== -1 && isHostTerminator(input, hostPortEnd)) {
-          candidateEnd = hostPortEnd;
-        }
-      }
-
-      if (candidateEnd !== -1) {
-        if (firstCandidateAt === -1) {
-          firstCandidateAt = i;
-          firstCandidateEnd = candidateEnd;
-        }
-        if (scanStopIsHardOrCloser && candidateEnd === scanLimit) {
-          boundaryCandidateAt = i;
-          boundaryCandidateEnd = candidateEnd;
+        if (hasOuterCloseAngle) {
+          chosen = scanAtCandidates(
+            input,
+            authorityStart,
+            outerLimit,
+            outerStopKind,
+            opener,
+            false,
+          );
         }
       }
     }
 
-    const chosenAt = boundaryCandidateAt !== -1 ? boundaryCandidateAt : firstCandidateAt;
-    const chosenEnd = boundaryCandidateAt !== -1 ? boundaryCandidateEnd : firstCandidateEnd;
+    // If an unwrapped URI had a mid-token credential-less match (e.g. `https://example.com:8443,alice@example.com`),
+    // only accept a later `@<host>` when it carries strong URI authority evidence (hard `/`/`?`/`#`,
+    // explicit `:port`, IPv6 literal, or an unquoted quote/angle char inside the password) so
+    // adjacent emails remain untouched while numeric-prefix passwords still redact.
+    if (credLessValid && wrapper.kind === 'none' && chosen !== null) {
+      const delimCh = input[credLess.end]!;
+      const isUnwrappedQuoteOrAngleInPassword =
+        delimCh === "'" || delimCh === '"' || delimCh === '<';
+      const hasStrongAuthorityEvidence =
+        chosen.reachesHardDelimiter ||
+        chosen.hasPort ||
+        chosen.isIpv6 ||
+        isUnwrappedQuoteOrAngleInPassword;
+      if (!hasStrongAuthorityEvidence) {
+        searchFrom = credLess.end;
+        continue;
+      }
+    }
 
-    if (chosenAt !== -1) {
+    if (chosen !== null) {
       if (chunks === null) {
         chunks = [];
       }
       chunks.push(input.slice(lastEmit, authorityStart), '[REDACTED]');
-      lastEmit = chosenAt;
-      searchFrom = chosenEnd;
+      lastEmit = chosen.atIdx;
+      searchFrom = chosen.end;
     } else {
-      searchFrom = authorityStart;
+      searchFrom = credLessValid ? credLess.end : authorityStart;
     }
   }
 
