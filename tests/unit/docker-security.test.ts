@@ -4559,6 +4559,98 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
     expect(cleanedEscaped).not.toContain('SECRET_ESC');
   });
 
+  it('redacts JSON-escaped unicode/control sequences in passwords and portless/pathless numeric-prefix or comma-user URIs without mangling adjacent emails', () => {
+    // Round 2 Finding 1 (P0): JSON unicode and whitespace escapes inside passwords must not truncate authority
+    const jsonEscapedPasswordCases: Array<[string, string]> = [
+      [
+        String.raw`ERROR: "postgres://admin:p\u0021w@db:5432/prod"`,
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        String.raw`ERROR: "postgres://admin:p\u003cw\u003ex@db:5432/prod"`,
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        String.raw`ERROR: "postgres://admin:p\u0026w@db:5432/prod"`,
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        String.raw`ERROR: "postgres://admin:p\nw@db:5432/prod"`,
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        String.raw`ERROR: "postgres://admin:p\tw@db:5432/prod"`,
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        String.raw`ERROR: {\"dsn\":\"postgres://admin:p\u003cw@db:5432/prod\"}`,
+        String.raw`ERROR: {\"dsn\":\"postgres://[REDACTED]@db:5432/prod\"}`,
+      ],
+      [
+        String.raw`ERROR: {\"dsn\":\"postgres://admin:p\nw@db:5432/prod\"}`,
+        String.raw`ERROR: {\"dsn\":\"postgres://[REDACTED]@db:5432/prod\"}`,
+      ],
+      [
+        String.raw`ERROR: {"err":"postgres://admin:SECRET@db:5432\nfailed"}`,
+        String.raw`ERROR: {"err":"postgres://[REDACTED]@db:5432\nfailed"}`,
+      ],
+      [
+        String.raw`ERROR: {"err":"postgres://admin:SECRET@db:5432\nbob@company.com"}`,
+        String.raw`ERROR: {"err":"postgres://[REDACTED]@db:5432\nbob@company.com"}`,
+      ],
+      [
+        String.raw`ERROR: {"err":"postgres://admin:SECRET@db:5432\u0020bob@company.com"}`,
+        String.raw`ERROR: {"err":"postgres://[REDACTED]@db:5432\u0020bob@company.com"}`,
+      ],
+      [
+        String.raw`ERROR: {"msg":"https://example.com:8443\nalice@example.com"}`,
+        String.raw`ERROR: {"msg":"https://example.com:8443\nalice@example.com"}`,
+      ],
+      [
+        String.raw`ERROR: {"msg":"https://example.com:8443\u0020alice@example.com"}`,
+        String.raw`ERROR: {"msg":"https://example.com:8443\u0020alice@example.com"}`,
+      ],
+    ];
+    for (const [input, expected] of jsonEscapedPasswordCases) {
+      expect(sanitizeStderr(input, [])).toBe(expected);
+    }
+
+    // Round 2 Finding 2 (P0): portless/pathless numeric-prefix passwords and comma usernames must redact
+    const portlessPathlessRedactionCases: Array<[string, string]> = [
+      ['ERROR: postgres://admin:12345)abc@db', 'ERROR: postgres://[REDACTED]@db'],
+      ['ERROR: (postgres://admin:12345)abc@db)', 'ERROR: (postgres://[REDACTED]@db)'],
+      ['ERROR: postgres://admin:12345]abc@db', 'ERROR: postgres://[REDACTED]@db'],
+      ['ERROR: postgres://admin:12345}abc@db', 'ERROR: postgres://[REDACTED]@db'],
+      ['ERROR: postgres://admin:12345>abc@db', 'ERROR: postgres://[REDACTED]@db'],
+      ['ERROR: postgres://u,1:SECRET@db', 'ERROR: postgres://[REDACTED]@db'],
+      ['ERROR: postgres://u;1:SECRET@db', 'ERROR: postgres://[REDACTED]@db'],
+    ];
+    for (const [input, expected] of portlessPathlessRedactionCases) {
+      expect(sanitizeStderr(input, [])).toBe(expected);
+    }
+
+    // Negative protections: credential-less URIs adjacent to emails must remain completely untouched
+    const adjacentEmailUntouchedCases = [
+      'ERROR: <https://example.com:8443>alice@example.com',
+      'ERROR: <a href=https://example.com:8443>mail:foo@bar.com</a>',
+      'ERROR: (https://example.com:8443)alice@example.com',
+      'ERROR: https://example.com:8443,alice@example.com',
+      'ERROR: https://example.com:8443;alice@example.com',
+      'ERROR: https://example.com:8443]alice@example.com',
+      'ERROR: https://example.com:8443}alice@example.com',
+      'ERROR: https://example.com:8443)alice@example.com',
+      'ERROR: https://example.com:8443>alice@example.com',
+      'ERROR: https://example.com,alice@example.com',
+      'ERROR: https://example.com;alice@example.com',
+      'ERROR: (https://example.com)alice@example.com',
+      'ERROR: [https://example.com]alice@example.com',
+      'ERROR: {https://example.com}alice@example.com',
+    ];
+    for (const input of adjacentEmailUntouchedCases) {
+      expect(sanitizeStderr(input, [])).toBe(input);
+    }
+  });
+
   it('streams .sql.gz containing "mustard_orders" at offset 257 cleanly while rejecting disguised 512-byte tar.gz (BC-R10-03)', async () => {
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-stream-r10-03-'));
     try {

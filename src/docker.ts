@@ -207,8 +207,34 @@ function isBackslashEscapeAt(input: string, pos: number): boolean {
   return false;
 }
 
-function isJsonWhitespaceOrUnicodeEscapeAt(input: string, pos: number): boolean {
+function parseHex4(input: string, pos: number): number {
+  let value = 0;
+  for (let i = 0; i < 4; i++) {
+    const code = input.charCodeAt(pos + i);
+    let digit: number;
+    if (code >= 0x30 && code <= 0x39) {
+      digit = code - 0x30;
+    } else if (code >= 0x41 && code <= 0x46) {
+      digit = code - 0x41 + 10;
+    } else if (code >= 0x61 && code <= 0x66) {
+      digit = code - 0x61 + 10;
+    } else {
+      return -1;
+    }
+    value = (value << 4) | digit;
+  }
+  return value;
+}
+
+// Matches ONLY true JSON whitespace/control escape sequences (`\n`, `\r`, `\t`, or `\uXXXX`
+// decoding to U+0000..U+0020, U+007F, U+2028, or U+2029) at an unescaped backslash position.
+// Printable JSON escapes like `\u0021` (`!`), `\u0026` (`&`), `\u003c` (`<`), `\u003e` (`>`)
+// are never treated as whitespace/control breaks.
+function isJsonControlOrWhitespaceEscapeAt(input: string, pos: number): boolean {
   if (pos + 1 >= input.length || input[pos] !== '\\') {
+    return false;
+  }
+  if (countPrecedingBackslashes(input, pos) % 2 !== 0) {
     return false;
   }
   const next = input[pos + 1]!;
@@ -216,12 +242,11 @@ function isJsonWhitespaceOrUnicodeEscapeAt(input: string, pos: number): boolean 
     return true;
   }
   if (next === 'u' && pos + 5 < input.length) {
-    return (
-      isAsciiHexDigit(input.charCodeAt(pos + 2)) &&
-      isAsciiHexDigit(input.charCodeAt(pos + 3)) &&
-      isAsciiHexDigit(input.charCodeAt(pos + 4)) &&
-      isAsciiHexDigit(input.charCodeAt(pos + 5))
-    );
+    const cp = parseHex4(input, pos + 2);
+    if (cp === -1) {
+      return false;
+    }
+    return cp <= 0x20 || cp === 0x7f || cp === 0x2028 || cp === 0x2029 || isUriWhitespace(cp);
   }
   return false;
 }
@@ -388,6 +413,7 @@ function parseRegNameHost(input: string, start: number, limit: number): number {
 }
 
 interface ParsedHostPort {
+  hostEnd: number;
   end: number;
   hasPort: boolean;
   isIpv6: boolean;
@@ -411,7 +437,7 @@ function parseSingleHostPort(
     if (portEnd === start + 1) {
       return null;
     }
-    return { end: portEnd, hasPort: true, isIpv6: false };
+    return { hostEnd: start, end: portEnd, hasPort: true, isIpv6: false };
   }
   const isIpv6 = input[start] === '[';
   const hostEnd = isIpv6
@@ -429,13 +455,34 @@ function parseSingleHostPort(
       // Allow a trailing prose colon at token end (e.g. `...db.internal: permission denied`),
       // while rejecting non-numeric `user:pass` colons.
       if (hostEnd + 1 >= input.length || isUriWhitespace(input.charCodeAt(hostEnd + 1))) {
-        return { end: hostEnd, hasPort: false, isIpv6 };
+        return { hostEnd, end: hostEnd, hasPort: false, isIpv6 };
       }
       return null;
     }
-    return { end: portEnd, hasPort: true, isIpv6 };
+    return { hostEnd, end: portEnd, hasPort: true, isIpv6 };
   }
-  return { end: hostEnd, hasPort: false, isIpv6 };
+  return { hostEnd, end: hostEnd, hasPort: false, isIpv6 };
+}
+
+function hostLooksLikeNetworkHost(
+  input: string,
+  hostStart: number,
+  hostEnd: number,
+  isIpv6: boolean,
+): boolean {
+  if (isIpv6) {
+    return true;
+  }
+  const hostLen = hostEnd - hostStart;
+  if (hostLen === 9 && input.slice(hostStart, hostEnd).toLowerCase() === 'localhost') {
+    return true;
+  }
+  for (let i = hostStart; i < hostEnd; i++) {
+    if (input[i] === '.') {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isHostTerminator(
@@ -529,7 +576,7 @@ function parseAuthorityHostSpec(
     isIpv6 = isIpv6 || next.isIpv6;
   }
 
-  return { end, hasPort, isIpv6 };
+  return { hostEnd: first.hostEnd, end, hasPort, isIpv6 };
 }
 
 function isKeyAssignAfterSeparator(input: string, sepPos: number, limit: number): boolean {
@@ -577,6 +624,11 @@ function isHardFieldBoundary(
     return true;
   }
   const ch = input[pos]!;
+  // JSON escaped whitespace/control break immediately after a valid host
+  // (e.g. `{"err":"postgres://admin:SECRET@db:5432\nbob@company.com"}`)
+  if (ch === '\\' && isJsonControlOrWhitespaceEscapeAt(input, pos)) {
+    return true;
+  }
   // HTML attribute tag close (e.g. `<a href=https://example.com:8443>mail:foo@bar.com</a>`
   // or `<a href=postgres://u1:s1@h1>bob@company.com/x</a>`)
   if (ch === '>' && opener === '=') {
@@ -618,7 +670,7 @@ function countPrecedingBackslashes(input: string, pos: number): number {
 
 type WrapperSpec =
   | { kind: 'none' }
-  | { kind: 'char'; closer: string; allowBackslashEscape: boolean; allowDoubleSingleQuote: boolean; stopOnJsonEscapes: boolean }
+  | { kind: 'char'; closer: string; allowBackslashEscape: boolean; allowDoubleSingleQuote: boolean }
   | { kind: 'escaped'; quote: '"' | "'" }
   | { kind: 'angle' };
 
@@ -639,7 +691,6 @@ function detectWrapper(input: string, schemeStart: number): { opener: string; wr
         closer: opener,
         allowBackslashEscape: true,
         allowDoubleSingleQuote: opener === "'",
-        stopOnJsonEscapes: opener === '"',
       },
     };
   }
@@ -654,7 +705,6 @@ function detectWrapper(input: string, schemeStart: number): { opener: string; wr
         closer: '`',
         allowBackslashEscape: false,
         allowDoubleSingleQuote: false,
-        stopOnJsonEscapes: false,
       },
     };
   }
@@ -666,7 +716,6 @@ function detectWrapper(input: string, schemeStart: number): { opener: string; wr
         closer: '\u201d',
         allowBackslashEscape: false,
         allowDoubleSingleQuote: false,
-        stopOnJsonEscapes: false,
       },
     };
   }
@@ -678,7 +727,6 @@ function detectWrapper(input: string, schemeStart: number): { opener: string; wr
         closer: '\u2019',
         allowBackslashEscape: false,
         allowDoubleSingleQuote: false,
-        stopOnJsonEscapes: false,
       },
     };
   }
@@ -690,7 +738,6 @@ function detectWrapper(input: string, schemeStart: number): { opener: string; wr
         closer: '\u00bb',
         allowBackslashEscape: false,
         allowDoubleSingleQuote: false,
-        stopOnJsonEscapes: false,
       },
     };
   }
@@ -731,19 +778,14 @@ function scanAuthorityLimit(
     if (wrapper.kind === 'escaped') {
       if (ch === '\\') {
         // Count backslash run to distinguish `\"` (escaped quote delimiter) from `\\\"`
-        // (escaped quote literal inside doubly-escaped JSON) and `\n`/`\r`/`\t`.
+        // (escaped quote literal inside doubly-escaped JSON).
         let bsEnd = i;
         while (bsEnd < len && input[bsEnd] === '\\') {
           bsEnd++;
         }
         const bsCount = bsEnd - i;
-        if (bsCount === 1 && bsEnd < len) {
-          if (input[bsEnd] === wrapper.quote) {
-            return { scanLimit: i, stopKind: 'closer' };
-          }
-          if (wrapper.quote === '"' && isJsonWhitespaceOrUnicodeEscapeAt(input, i)) {
-            return { scanLimit: i, stopKind: 'closer' };
-          }
+        if (bsCount === 1 && bsEnd < len && input[bsEnd] === wrapper.quote) {
+          return { scanLimit: i, stopKind: 'closer' };
         }
         i = bsEnd - 1;
       }
@@ -751,9 +793,6 @@ function scanAuthorityLimit(
     }
 
     if (wrapper.kind === 'char') {
-      if (wrapper.stopOnJsonEscapes && !escaped && ch === '\\' && isJsonWhitespaceOrUnicodeEscapeAt(input, i)) {
-        return { scanLimit: i, stopKind: 'closer' };
-      }
       if (ch === wrapper.closer && !escaped) {
         // Support SQL doubled single quotes (`''`) inside `'...'` without premature termination.
         if (wrapper.allowDoubleSingleQuote && i + 1 < len && input[i + 1] === "'") {
@@ -946,8 +985,9 @@ function redactUrlCredentials(input: string): string {
     }
     if (
       credLessValid &&
-      wrapper.kind === 'none' &&
-      isHardFieldBoundary(input, credLess.end, scanLimit, opener, tokenEndsWithMatchingBracket)
+      (isJsonControlOrWhitespaceEscapeAt(input, credLess.end) ||
+        (wrapper.kind === 'none' &&
+          isHardFieldBoundary(input, credLess.end, scanLimit, opener, tokenEndsWithMatchingBracket)))
     ) {
       searchFrom = credLess.end;
       continue;
@@ -1025,19 +1065,28 @@ function redactUrlCredentials(input: string): string {
       }
     }
 
-    // If an unwrapped URI had a mid-token credential-less match (e.g. `https://example.com:8443,alice@example.com`),
-    // only accept a later `@<host>` when it carries strong URI authority evidence (hard `/`/`?`/`#`,
-    // explicit `:port`, IPv6 literal, or an unquoted quote/angle char inside the password) so
-    // adjacent emails remain untouched while numeric-prefix passwords still redact.
-    if (credLessValid && wrapper.kind === 'none' && chosen !== null) {
+    // If an unwrapped URI had a mid-token credential-less `<network-host>:<port>` match
+    // (e.g. `https://example.com:8443,alice@example.com`, `https://example.com:8443]alice@example.com`),
+    // keep it untouched unless the later `@<host>` carries strong URI authority evidence (hard `/`/`?`/`#`,
+    // explicit `:port`, IPv6 literal, matching closing bracket, or an unquoted quote/`<` in the password).
+    // Portless delimiter usernames (`postgres://u,1:SECRET@db`) and simple non-network usernames with
+    // numeric-prefix passwords (`postgres://admin:12345)abc@db`, `]`, `}`, `>`) always redact cleanly.
+    if (credLessValid && credLess.hasPort && wrapper.kind === 'none' && chosen !== null) {
       const delimCh = input[credLess.end]!;
-      const isUnwrappedQuoteOrAngleInPassword =
-        delimCh === "'" || delimCh === '"' || delimCh === '<';
+      const isUnwrappedQuoteOrOpenAngle = delimCh === "'" || delimCh === '"' || delimCh === '<';
+      const credLessIsNetworkHost = hostLooksLikeNetworkHost(
+        input,
+        authorityStart,
+        credLess.hostEnd,
+        credLess.isIpv6,
+      );
       const hasStrongAuthorityEvidence =
         chosen.reachesHardDelimiter ||
         chosen.hasPort ||
         chosen.isIpv6 ||
-        isUnwrappedQuoteOrAngleInPassword;
+        tokenEndsWithMatchingBracket ||
+        isUnwrappedQuoteOrOpenAngle ||
+        !credLessIsNetworkHost;
       if (!hasStrongAuthorityEvidence) {
         searchFrom = credLess.end;
         continue;
