@@ -4072,6 +4072,585 @@ describe('restore provenance, pg_extension inventory, and zero-PII restore diagn
     ).toBe('ERROR: {"dsn":"postgres://[REDACTED]@h1","email":"bob@company.com"}');
   });
 
+  it('redacts unencoded quotes, angle brackets, and structural delimiters in URI passwords without credential-less or multi-URI regressions', () => {
+    // 1. Unencoded quotes and angle brackets in bare and wrapped URIs
+    const quoteAndAngleCases: Array<[string, string]> = [
+      [
+        "ERROR: postgres://admin:p'w@db:5432/prod",
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:p"w@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:p<w>x@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:p<w@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:p>w@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        `ERROR: 'postgres://admin:p"w@db:5432/prod'`,
+        `ERROR: 'postgres://[REDACTED]@db:5432/prod'`,
+      ],
+      [
+        `ERROR: "postgres://admin:p'w@db:5432/prod"`,
+        `ERROR: "postgres://[REDACTED]@db:5432/prod"`,
+      ],
+      [
+        `ERROR: <postgres://admin:p'w@db:5432/prod>`,
+        `ERROR: <postgres://[REDACTED]@db:5432/prod>`,
+      ],
+      [
+        `ERROR: <postgres://admin:p"w@db:5432/prod>`,
+        `ERROR: <postgres://[REDACTED]@db:5432/prod>`,
+      ],
+      [
+        `ERROR: <postgres://admin:p<w>x@db:5432/prod>`,
+        `ERROR: <postgres://[REDACTED]@db:5432/prod>`,
+      ],
+      [
+        String.raw`ERROR: "postgres://admin:p\"w@db:5432/prod"`,
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        String.raw`ERROR: 'postgres://admin:p\'w@db:5432/prod'`,
+        "ERROR: 'postgres://[REDACTED]@db:5432/prod'",
+      ],
+      [
+        `ERROR: "postgres://admin:123'45@db:5432/prod"`,
+        `ERROR: "postgres://[REDACTED]@db:5432/prod"`,
+      ],
+      [
+        `ERROR: 'postgres://admin:123"45@db:5432/prod'`,
+        `ERROR: 'postgres://[REDACTED]@db:5432/prod'`,
+      ],
+      [
+        `ERROR: <postgres://admin:123'45@db:5432/prod>`,
+        `ERROR: <postgres://[REDACTED]@db:5432/prod>`,
+      ],
+      [
+        `ERROR: postgres://admin:p@ss'w@db:5432/prod`,
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:p@ss,w@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        `ERROR: "postgres://admin:p@ss'w@db:5432"`,
+        'ERROR: "postgres://[REDACTED]@db:5432"',
+      ],
+      [
+        'ERROR: (postgres://admin:p@ss)w@db:5432/prod)',
+        'ERROR: (postgres://[REDACTED]@db:5432/prod)',
+      ],
+    ];
+    for (const [input, expected] of quoteAndAngleCases) {
+      expect(sanitizeStderr(input, [])).toBe(expected);
+    }
+
+    // 2. Credential-less <host>[:digits] URIs followed by JSON/HTML/text/emails MUST remain untouched
+    const credentialLessUntouched = [
+      'ERROR: {"https://example.com:8443":"alice@example.com"}',
+      'ERROR: <a href=https://example.com:8443>mail:foo@bar.com</a>',
+      'ERROR: <https://example.com:8443>alice@example.com',
+      'ERROR: "https://example.com:8443"="alice@example.com"',
+      'ERROR: postgres://db.internal:5432/app user alice@example.com',
+      'ERROR: {"https://[::1]:8443":"alice@example.com"}',
+      'ERROR: {"https://[fe80::1%25eth0]:8443":"alice@example.com"}',
+      'ERROR: {"https://ücher.example:8443":"alice@example.com"}',
+      'ERROR: {"url":"http://localhost:PORT","email":"alice@example.com"}',
+      'ERROR: <http://localhost:PORT>alice@example.com',
+    ];
+    for (const input of credentialLessUntouched) {
+      expect(sanitizeStderr(input, [])).toBe(input);
+    }
+
+    // 3. IPv6 literals, RFC 6874 Zone IDs, IDN hosts, Unix-socket empty hosts, and sentence punctuation
+    const hostVariantCases: Array<[string, string]> = [
+      [
+        'ERROR: postgres://admin:SECRET_IPV6@[::1]:5432/db',
+        'ERROR: postgres://[REDACTED]@[::1]:5432/db',
+      ],
+      [
+        'ERROR: postgres://admin:SECRET_IPV6@[2001:db8::1]:5432/prod',
+        'ERROR: postgres://[REDACTED]@[2001:db8::1]:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:SECRET_IPV6@[::1]/db',
+        'ERROR: postgres://[REDACTED]@[::1]/db',
+      ],
+      [
+        'ERROR: postgres://admin:SECRET_IPV6@[::ffff:127.0.0.1]:5432/db',
+        'ERROR: postgres://[REDACTED]@[::ffff:127.0.0.1]:5432/db',
+      ],
+      [
+        'ERROR: (postgres://admin:SECRET_IPV6@[::1]:5432/db)',
+        'ERROR: (postgres://[REDACTED]@[::1]:5432/db)',
+      ],
+      [
+        'ERROR: postgres://admin:SECRET_ZONE@[fe80::1%25eth0]:5432/prod',
+        'ERROR: postgres://[REDACTED]@[fe80::1%25eth0]:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:SECRET_IDN@ücher.example:5432/prod',
+        'ERROR: postgres://[REDACTED]@ücher.example:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:SECRET_SOCK@/mydb',
+        'ERROR: postgres://[REDACTED]@/mydb',
+      ],
+      [
+        'ERROR: postgres://admin:SECRET_SOCK@?host=/var/run/postgresql',
+        'ERROR: postgres://[REDACTED]@?host=/var/run/postgresql',
+      ],
+      [
+        'ERROR: Failed to connect to postgres://admin:SECRET_DOT@db.internal:5432.',
+        'ERROR: Failed to connect to postgres://[REDACTED]@db.internal:5432.',
+      ],
+      [
+        'ERROR: Connection failed for postgres://admin:SECRET_COLON@db.internal: permission denied',
+        'ERROR: Connection failed for postgres://[REDACTED]@db.internal: permission denied',
+      ],
+      [
+        'ERROR: Connection failed for postgres://admin:SECRET_COLON@db.internal:5432: permission denied',
+        'ERROR: Connection failed for postgres://[REDACTED]@db.internal:5432: permission denied',
+      ],
+      [
+        'ERROR: Connection failed for postgres://admin:SECRET_COLON@[::1]:5432: permission denied',
+        'ERROR: Connection failed for postgres://[REDACTED]@[::1]:5432: permission denied',
+      ],
+      [
+        'ERROR: postgres://admin:123:45@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+    ];
+    for (const [input, expected] of hostVariantCases) {
+      expect(sanitizeStderr(input, [])).toBe(expected);
+    }
+
+    // 4. Unquoted passwords containing structural delimiters `,`, `;`, `)`, `]`, `}`
+    const delimiterPasswordCases: Array<[string, string]> = [
+      ['ERROR: postgres://admin:p,w@db:5432/prod', 'ERROR: postgres://[REDACTED]@db:5432/prod'],
+      ['ERROR: postgres://admin:p;w@db:5432/prod', 'ERROR: postgres://[REDACTED]@db:5432/prod'],
+      ['ERROR: postgres://admin:p)w@db:5432/prod', 'ERROR: postgres://[REDACTED]@db:5432/prod'],
+      ['ERROR: postgres://admin:p]w@db:5432/prod', 'ERROR: postgres://[REDACTED]@db:5432/prod'],
+      ['ERROR: postgres://admin:p}w@db:5432/prod', 'ERROR: postgres://[REDACTED]@db:5432/prod'],
+      [
+        'ERROR: (postgres://admin:p)w@db:5432/prod)',
+        'ERROR: (postgres://[REDACTED]@db:5432/prod)',
+      ],
+    ];
+    for (const [input, expected] of delimiterPasswordCases) {
+      expect(sanitizeStderr(input, [])).toBe(expected);
+    }
+
+    // 5. Compact multi-URI redaction in JSON/CSV/XML/arrays and adjacent non-URI emails
+    const compactMultiUriCases: Array<[string, string]> = [
+      [
+        'ERROR: {"a":"postgres://u1:s1@h1:5432/d1","b":"postgres://u2:s2@h2:5432/d2"}',
+        'ERROR: {"a":"postgres://[REDACTED]@h1:5432/d1","b":"postgres://[REDACTED]@h2:5432/d2"}',
+      ],
+      [
+        "ERROR: ['postgres://u1:s1@h1:5432/d1','postgres://u2:s2@h2:5432/d2']",
+        "ERROR: ['postgres://[REDACTED]@h1:5432/d1','postgres://[REDACTED]@h2:5432/d2']",
+      ],
+      [
+        'ERROR: <uris><u1>postgres://u1:s1@h1:5432/d1</u1><u2>postgres://u2:s2@h2:5432/d2</u2></uris>',
+        'ERROR: <uris><u1>postgres://[REDACTED]@h1:5432/d1</u1><u2>postgres://[REDACTED]@h2:5432/d2</u2></uris>',
+      ],
+      [
+        'ERROR: <uris><u1>postgres://u1:s1@h1:5432</u1><u2>postgres://u2:s2@h2:5432</u2></uris>',
+        'ERROR: <uris><u1>postgres://[REDACTED]@h1:5432</u1><u2>postgres://[REDACTED]@h2:5432</u2></uris>',
+      ],
+      [
+        `ERROR: "postgres://u1:p'1<x>@h1:5432/d1","postgres://u2:p'2>y@h2:5432/d2"`,
+        'ERROR: "postgres://[REDACTED]@h1:5432/d1","postgres://[REDACTED]@h2:5432/d2"',
+      ],
+      [
+        `ERROR: "postgres://u1:p'1<x>@h1","postgres://u2:p'2>y@h2"`,
+        'ERROR: "postgres://[REDACTED]@h1","postgres://[REDACTED]@h2"',
+      ],
+      [
+        `ERROR: 'postgres://u1:p"1<x>@h1','postgres://u2:p"2>y@h2'`,
+        "ERROR: 'postgres://[REDACTED]@h1','postgres://[REDACTED]@h2'",
+      ],
+      [
+        'ERROR: postgres://u1:s1@h1,contact=bob@company.com',
+        'ERROR: postgres://[REDACTED]@h1,contact=bob@company.com',
+      ],
+      [
+        'ERROR: (postgres://u1:s1@h1)bob@company.com',
+        'ERROR: (postgres://[REDACTED]@h1)bob@company.com',
+      ],
+      [
+        'ERROR: <a href=postgres://u1:s1@h1>bob@company.com</a>',
+        'ERROR: <a href=postgres://[REDACTED]@h1>bob@company.com</a>',
+      ],
+      [
+        `ERROR: postgres://u1:p'1@h1:5432,postgres://u2:p"2@h2:5432`,
+        'ERROR: postgres://[REDACTED]@h1:5432,postgres://[REDACTED]@h2:5432',
+      ],
+    ];
+    for (const [input, expected] of compactMultiUriCases) {
+      expect(sanitizeStderr(input, [])).toBe(expected);
+    }
+
+    // 6. Deterministic correctness on large 50 KB adversarial inputs (linear cursor progression)
+    const manySchemes = `ERROR: ${'postgres://a:b@'.repeat(3500)}db:5432/prod`;
+    const cleanedManySchemes = sanitizeStderr(manySchemes, []);
+    expect(cleanedManySchemes).toContain('postgres://[REDACTED]@db:5432/prod');
+    expect(cleanedManySchemes).not.toContain('postgres://a:b@db:5432/prod');
+
+    const manyAtsAndBrackets = `ERROR: postgres://u:p${'@[:'.repeat(16000)}@db.internal:5432/prod`;
+    expect(sanitizeStderr(manyAtsAndBrackets, [])).toBe(
+      'ERROR: postgres://[REDACTED]@db.internal:5432/prod',
+    );
+
+    const manyQuotesAndAngles = `ERROR: postgres://u:p${'\'"<>'.repeat(12500)}@db.internal:5432/prod`;
+    expect(sanitizeStderr(manyQuotesAndAngles, [])).toBe(
+      'ERROR: postgres://[REDACTED]@db.internal:5432/prod',
+    );
+
+    const trailingUriAfterAdversarialPrefix = `ERROR: postgres://${'a:b@['.repeat(10000)} postgres://real:SECRET_TAIL@db:5432/prod`;
+    const cleanedTrailing = sanitizeStderr(trailingUriAfterAdversarialPrefix, []);
+    expect(cleanedTrailing).toContain('postgres://[REDACTED]@db:5432/prod');
+    expect(cleanedTrailing).not.toContain('SECRET_TAIL');
+  });
+
+  it('handles numeric-prefix passwords, multi-host and pathless multi-@ URIs, libpq empty-host+port, log/JSON terminators, and cross-field email boundaries without regressions', () => {
+    // Finding 1 (P0): numeric-prefix passwords and delimiter usernames must NOT be skipped by credential-less pre-guard
+    const numericPrefixAndDelimiterUserCases: Array<[string, string]> = [
+      [
+        'ERROR: postgres://admin:12345,abc@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:12345;abc@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:12345)abc@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:12345}abc@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:12345]abc@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: "postgres://admin:12345,abc@db:5432/prod"',
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        'ERROR: (postgres://admin:12345)abc@db:5432/prod)',
+        'ERROR: (postgres://[REDACTED]@db:5432/prod)',
+      ],
+      [
+        'ERROR: "postgres://u,1:SECRET@db:5432/prod"',
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        'ERROR: postgres://u,1:SECRET@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        "ERROR: postgres://admin:12345'abc@db:5432/prod",
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:12345"abc@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:12345<abc>@db:5432/prod',
+        'ERROR: postgres://[REDACTED]@db:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:12345,abc@db:5432',
+        'ERROR: postgres://[REDACTED]@db:5432',
+      ],
+      [
+        "ERROR: postgres://admin:12345'abc@db:5432",
+        'ERROR: postgres://[REDACTED]@db:5432',
+      ],
+    ];
+    for (const [input, expected] of numericPrefixAndDelimiterUserCases) {
+      expect(sanitizeStderr(input, [])).toBe(expected);
+    }
+
+    // Finding 2 (P0): multi-@ passwords in pathless, parenthesized, and libpq multi-host URIs
+    const multiAtAndMultiHostCases: Array<[string, string]> = [
+      [
+        'ERROR: postgres://admin:p@ss,w@db:5432',
+        'ERROR: postgres://[REDACTED]@db:5432',
+      ],
+      [
+        'ERROR: (postgres://admin:p@ss)w@db:5432)',
+        'ERROR: (postgres://[REDACTED]@db:5432)',
+      ],
+      [
+        'ERROR: postgres://admin:p@ss,w@db1:5432,db2:5432/prod',
+        'ERROR: postgres://[REDACTED]@db1:5432,db2:5432/prod',
+      ],
+      [
+        'ERROR: postgres://admin:p@ss,w@db1:5432,db2:5432',
+        'ERROR: postgres://[REDACTED]@db1:5432,db2:5432',
+      ],
+      [
+        "ERROR: postgres://admin:p@ss'w@db:5432",
+        'ERROR: postgres://[REDACTED]@db:5432',
+      ],
+      [
+        'ERROR: postgres://admin:SECRET@[::1]:5432,[::2]:5432/prod',
+        'ERROR: postgres://[REDACTED]@[::1]:5432,[::2]:5432/prod',
+      ],
+    ];
+    for (const [input, expected] of multiAtAndMultiHostCases) {
+      expect(sanitizeStderr(input, [])).toBe(expected);
+    }
+
+    // Finding 3 (P0): libpq empty-host+port and common log/JSON terminators
+    const libpqAndTerminatorCases: Array<[string, string]> = [
+      [
+        'ERROR: postgres://admin:SECRET@:5432/mydb',
+        'ERROR: postgres://[REDACTED]@:5432/mydb',
+      ],
+      [
+        'ERROR: postgres://admin:SECRET@:5432',
+        'ERROR: postgres://[REDACTED]@:5432',
+      ],
+      [
+        'ERROR: `postgres://admin:SECRET@db:5432`',
+        'ERROR: `postgres://[REDACTED]@db:5432`',
+      ],
+      [
+        String.raw`ERROR: {"err":"postgres://admin:SECRET@db:5432\nfailed"}`,
+        String.raw`ERROR: {"err":"postgres://[REDACTED]@db:5432\nfailed"}`,
+      ],
+      [
+        String.raw`ERROR: {"err":"postgres://admin:SECRET@db:5432\r\nfailed"}`,
+        String.raw`ERROR: {"err":"postgres://[REDACTED]@db:5432\r\nfailed"}`,
+      ],
+      [
+        String.raw`ERROR: {"err":"postgres://admin:SECRET@db:5432\tfailed"}`,
+        String.raw`ERROR: {"err":"postgres://[REDACTED]@db:5432\tfailed"}`,
+      ],
+      [
+        String.raw`ERROR: {"err":"postgres://admin:SECRET@db:5432\\failed"}`,
+        String.raw`ERROR: {"err":"postgres://[REDACTED]@db:5432\\failed"}`,
+      ],
+      [
+        String.raw`ERROR: {"err":"postgres://admin:SECRET@db:5432\u000afailed"}`,
+        String.raw`ERROR: {"err":"postgres://[REDACTED]@db:5432\u000afailed"}`,
+      ],
+      [
+        String.raw`ERROR: {"err":"postgres://admin:SECRET@db:5432\nbob@company.com"}`,
+        String.raw`ERROR: {"err":"postgres://[REDACTED]@db:5432\nbob@company.com"}`,
+      ],
+      [
+        'ERROR: \u201cpostgres://admin:SECRET@db:5432\u201d',
+        'ERROR: \u201cpostgres://[REDACTED]@db:5432\u201d',
+      ],
+      [
+        'ERROR: \u2018postgres://admin:SECRET@db:5432\u2019',
+        'ERROR: \u2018postgres://[REDACTED]@db:5432\u2019',
+      ],
+      [
+        'ERROR: \u00abpostgres://admin:SECRET@db:5432\u00bb',
+        'ERROR: \u00abpostgres://[REDACTED]@db:5432\u00bb',
+      ],
+      [
+        'ERROR: postgres://admin:SECRET@db:5432:ECONNREFUSED',
+        'ERROR: postgres://[REDACTED]@db:5432:ECONNREFUSED',
+      ],
+      [
+        'ERROR: postgres://admin:SECRET@[::1]:5432:ECONNREFUSED',
+        'ERROR: postgres://[REDACTED]@[::1]:5432:ECONNREFUSED',
+      ],
+    ];
+    for (const [input, expected] of libpqAndTerminatorCases) {
+      expect(sanitizeStderr(input, [])).toBe(expected);
+    }
+
+    // Finding 4 (P1): prevent cross-field email swallowing in HTML/escaped-JSON/CSV and avoid premature stop on SQL '' and <...p>w...>
+    const crossFieldAndWrapperCases: Array<[string, string]> = [
+      [
+        'ERROR: <a href=postgres://u1:s1@h1>bob@company.com/x</a>',
+        'ERROR: <a href=postgres://[REDACTED]@h1>bob@company.com/x</a>',
+      ],
+      [
+        String.raw`ERROR: {\"dsn\":\"postgres://admin:p'w@db:5432\",\"url\":\"alice@example.com/foo\"}`,
+        String.raw`ERROR: {\"dsn\":\"postgres://[REDACTED]@db:5432\",\"url\":\"alice@example.com/foo\"}`,
+      ],
+      [
+        String.raw`ERROR: {\"url\":\"https://example.com:8443\",\"email\":\"alice@example.com/foo\"}`,
+        String.raw`ERROR: {\"url\":\"https://example.com:8443\",\"email\":\"alice@example.com/foo\"}`,
+      ],
+      [
+        'ERROR: postgres://u1:s1@h1,contact=bob@company.com?ref=1',
+        'ERROR: postgres://[REDACTED]@h1,contact=bob@company.com?ref=1',
+      ],
+      [
+        'ERROR: postgres://u1:s1@h1;contact=bob@company.com?ref=1',
+        'ERROR: postgres://[REDACTED]@h1;contact=bob@company.com?ref=1',
+      ],
+      [
+        "ERROR: invalid dsn 'postgres://admin:p''w@db:5432/prod'",
+        "ERROR: invalid dsn 'postgres://[REDACTED]@db:5432/prod'",
+      ],
+      [
+        "ERROR: ['postgres://u1:s1@h1:5432/d1','postgres://u2:s2@h2:5432/d2']",
+        "ERROR: ['postgres://[REDACTED]@h1:5432/d1','postgres://[REDACTED]@h2:5432/d2']",
+      ],
+      [
+        'ERROR: <postgres://admin:p>w@db:5432/prod>',
+        'ERROR: <postgres://[REDACTED]@db:5432/prod>',
+      ],
+      [
+        'ERROR: <postgres://admin:p>w@db:5432>',
+        'ERROR: <postgres://[REDACTED]@db:5432>',
+      ],
+      [
+        'ERROR: <https://example.com:8443>alice@example.com',
+        'ERROR: <https://example.com:8443>alice@example.com',
+      ],
+      [
+        'ERROR: <http://localhost:PORT>alice@example.com</p>',
+        'ERROR: <http://localhost:PORT>alice@example.com</p>',
+      ],
+      [
+        'ERROR: (https://example.com:8443)alice@example.com',
+        'ERROR: (https://example.com:8443)alice@example.com',
+      ],
+      [
+        'ERROR: https://example.com:8443,alice@example.com',
+        'ERROR: https://example.com:8443,alice@example.com',
+      ],
+    ];
+    for (const [input, expected] of crossFieldAndWrapperCases) {
+      expect(sanitizeStderr(input, [])).toBe(expected);
+    }
+
+    // Deterministic correctness on 50 KB adversarial bracket, angle, and escaped-quote inputs
+    const repeatedParens = `ERROR: ${'(a://'.repeat(10000)}postgres://u:SECRET_PAREN@db:5432/prod)`;
+    const cleanedParens = sanitizeStderr(repeatedParens, []);
+    expect(cleanedParens).toContain('postgres://[REDACTED]@db:5432/prod)');
+    expect(cleanedParens).not.toContain('SECRET_PAREN');
+
+    const repeatedAngles = `ERROR: ${'<a://a:b>'.repeat(5500)}<postgres://u:SECRET_ANGLE@db:5432/prod>`;
+    const cleanedAngles = sanitizeStderr(repeatedAngles, []);
+    expect(cleanedAngles).toContain('<postgres://[REDACTED]@db:5432/prod>');
+    expect(cleanedAngles).not.toContain('SECRET_ANGLE');
+
+    const repeatedEscapedQuotes = `ERROR: ${String.raw`\"a://a:b\"`.repeat(5000)}${String.raw`\"postgres://u:SECRET_ESC@db:5432\"`}`;
+    const cleanedEscaped = sanitizeStderr(repeatedEscapedQuotes, []);
+    expect(cleanedEscaped).toContain(String.raw`\"postgres://[REDACTED]@db:5432\"`);
+    expect(cleanedEscaped).not.toContain('SECRET_ESC');
+  });
+
+  it('redacts JSON-escaped unicode/control sequences in passwords and portless/pathless numeric-prefix or comma-user URIs without mangling adjacent emails', () => {
+    // Round 2 Finding 1 (P0): JSON unicode and whitespace escapes inside passwords must not truncate authority
+    const jsonEscapedPasswordCases: Array<[string, string]> = [
+      [
+        String.raw`ERROR: "postgres://admin:p\u0021w@db:5432/prod"`,
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        String.raw`ERROR: "postgres://admin:p\u003cw\u003ex@db:5432/prod"`,
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        String.raw`ERROR: "postgres://admin:p\u0026w@db:5432/prod"`,
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        String.raw`ERROR: "postgres://admin:p\nw@db:5432/prod"`,
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        String.raw`ERROR: "postgres://admin:p\tw@db:5432/prod"`,
+        'ERROR: "postgres://[REDACTED]@db:5432/prod"',
+      ],
+      [
+        String.raw`ERROR: {\"dsn\":\"postgres://admin:p\u003cw@db:5432/prod\"}`,
+        String.raw`ERROR: {\"dsn\":\"postgres://[REDACTED]@db:5432/prod\"}`,
+      ],
+      [
+        String.raw`ERROR: {\"dsn\":\"postgres://admin:p\nw@db:5432/prod\"}`,
+        String.raw`ERROR: {\"dsn\":\"postgres://[REDACTED]@db:5432/prod\"}`,
+      ],
+      [
+        String.raw`ERROR: {"err":"postgres://admin:SECRET@db:5432\nfailed"}`,
+        String.raw`ERROR: {"err":"postgres://[REDACTED]@db:5432\nfailed"}`,
+      ],
+      [
+        String.raw`ERROR: {"err":"postgres://admin:SECRET@db:5432\nbob@company.com"}`,
+        String.raw`ERROR: {"err":"postgres://[REDACTED]@db:5432\nbob@company.com"}`,
+      ],
+      [
+        String.raw`ERROR: {"err":"postgres://admin:SECRET@db:5432\u0020bob@company.com"}`,
+        String.raw`ERROR: {"err":"postgres://[REDACTED]@db:5432\u0020bob@company.com"}`,
+      ],
+      [
+        String.raw`ERROR: {"msg":"https://example.com:8443\nalice@example.com"}`,
+        String.raw`ERROR: {"msg":"https://example.com:8443\nalice@example.com"}`,
+      ],
+      [
+        String.raw`ERROR: {"msg":"https://example.com:8443\u0020alice@example.com"}`,
+        String.raw`ERROR: {"msg":"https://example.com:8443\u0020alice@example.com"}`,
+      ],
+    ];
+    for (const [input, expected] of jsonEscapedPasswordCases) {
+      expect(sanitizeStderr(input, [])).toBe(expected);
+    }
+
+    // Round 2 Finding 2 (P0): portless/pathless numeric-prefix passwords and comma usernames must redact
+    const portlessPathlessRedactionCases: Array<[string, string]> = [
+      ['ERROR: postgres://admin:12345)abc@db', 'ERROR: postgres://[REDACTED]@db'],
+      ['ERROR: (postgres://admin:12345)abc@db)', 'ERROR: (postgres://[REDACTED]@db)'],
+      ['ERROR: postgres://admin:12345]abc@db', 'ERROR: postgres://[REDACTED]@db'],
+      ['ERROR: postgres://admin:12345}abc@db', 'ERROR: postgres://[REDACTED]@db'],
+      ['ERROR: postgres://admin:12345>abc@db', 'ERROR: postgres://[REDACTED]@db'],
+      ['ERROR: postgres://u,1:SECRET@db', 'ERROR: postgres://[REDACTED]@db'],
+      ['ERROR: postgres://u;1:SECRET@db', 'ERROR: postgres://[REDACTED]@db'],
+    ];
+    for (const [input, expected] of portlessPathlessRedactionCases) {
+      expect(sanitizeStderr(input, [])).toBe(expected);
+    }
+
+    // Negative protections: credential-less URIs adjacent to emails must remain completely untouched
+    const adjacentEmailUntouchedCases = [
+      'ERROR: <https://example.com:8443>alice@example.com',
+      'ERROR: <a href=https://example.com:8443>mail:foo@bar.com</a>',
+      'ERROR: (https://example.com:8443)alice@example.com',
+      'ERROR: https://example.com:8443,alice@example.com',
+      'ERROR: https://example.com:8443;alice@example.com',
+      'ERROR: https://example.com:8443]alice@example.com',
+      'ERROR: https://example.com:8443}alice@example.com',
+      'ERROR: https://example.com:8443)alice@example.com',
+      'ERROR: https://example.com:8443>alice@example.com',
+      'ERROR: https://example.com,alice@example.com',
+      'ERROR: https://example.com;alice@example.com',
+      'ERROR: (https://example.com)alice@example.com',
+      'ERROR: [https://example.com]alice@example.com',
+      'ERROR: {https://example.com}alice@example.com',
+    ];
+    for (const input of adjacentEmailUntouchedCases) {
+      expect(sanitizeStderr(input, [])).toBe(input);
+    }
+  });
+
   it('streams .sql.gz containing "mustard_orders" at offset 257 cleanly while rejecting disguised 512-byte tar.gz (BC-R10-03)', async () => {
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'backupcert-stream-r10-03-'));
     try {
