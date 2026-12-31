@@ -234,7 +234,7 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
     );
   }
   lines.push(
-    `| Restore Outcome | \`${report.restore.success ? 'SUCCESS' : 'FAILED'}\` (exit code \`${report.restore.exitCode ?? 'n/a'}\`) |`,
+    `| Restore Outcome | \`${report.restore.success ? 'SUCCESS' : 'FAILED'}\` (exit code ${formatMarkdownInlineCode(String(report.restore.exitCode ?? 'n/a'), { inTableCell: true })}) |`,
   );
   lines.push('');
 
@@ -262,7 +262,7 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
   lines.push('## Database Structural Inventory');
   lines.push('');
   lines.push(
-    `Verified **${report.inventory.schemaCount}** schema(s), **${report.inventory.tableCount}** table(s) (**${emptyTableCount}** empty), and **${report.inventory.totalRows}** total row(s). _No raw row contents are captured or stored._`,
+    `Verified **${escapeMarkdownText(String(report.inventory.schemaCount))}** schema(s), **${escapeMarkdownText(String(report.inventory.tableCount))}** table(s) (**${escapeMarkdownText(String(emptyTableCount))}** empty), and **${escapeMarkdownText(String(report.inventory.totalRows))}** total row(s). _No raw row contents are captured or stored._`,
   );
   lines.push('');
   if (report.inventory.tables.length > 0) {
@@ -270,7 +270,7 @@ export function renderMarkdownReport(envelope: SignedReportEnvelope): string {
     lines.push('| --- | --- | ---: | ---: |');
     for (const t of report.inventory.tables) {
       lines.push(
-        `| ${formatMarkdownInlineCode(t.schema, { inTableCell: true })} | ${formatMarkdownInlineCode(t.table, { inTableCell: true })} | ${t.columnCount} | ${t.rowCount} |`,
+        `| ${formatMarkdownInlineCode(t.schema, { inTableCell: true })} | ${formatMarkdownInlineCode(t.table, { inTableCell: true })} | ${escapeMarkdownText(String(t.columnCount))} | ${escapeMarkdownText(String(t.rowCount))} |`,
       );
     }
   } else {

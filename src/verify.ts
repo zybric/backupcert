@@ -123,7 +123,10 @@ export function buildAndSignVerificationReport(input: ReportBuildInput): SignedR
     ? input.extensions.map((ext) => ({
         name: stripUnsafeControlAndBidi(ext.name),
         version: stripUnsafeControlAndBidi(ext.version),
-        schema: ext.schema !== null ? stripUnsafeControlAndBidi(ext.schema) : null,
+        schema:
+          ext.schema !== null && ext.schema !== undefined
+            ? stripUnsafeControlAndBidi(ext.schema)
+            : null,
       }))
     : [];
   const sanitizedAssertions: AssertionResult[] = assertions.map((a) => ({
@@ -131,7 +134,10 @@ export function buildAndSignVerificationReport(input: ReportBuildInput): SignedR
     name: stripUnsafeControlAndBidi(a.name),
     passed: a.passed,
     expected: stripUnsafeControlAndBidi(a.expected),
-    actual: typeof a.actual === 'string' ? stripUnsafeControlAndBidi(a.actual) : a.actual,
+    actual:
+      a.actual === null || typeof a.actual === 'number'
+        ? a.actual
+        : stripUnsafeControlAndBidi(a.actual),
     detail: stripUnsafeControlAndBidi(a.detail),
   }));
   const emptyTableCount = sanitizedTables.filter((t) => t.rowCount === 0).length;
@@ -164,20 +170,24 @@ export function buildAndSignVerificationReport(input: ReportBuildInput): SignedR
     },
     drillId: stripUnsafeControlAndBidi(input.drillId ?? crypto.randomUUID()),
     timestampUtc: stripUnsafeControlAndBidi(input.timestampUtc ?? new Date().toISOString()),
-    label: input.label !== null ? stripUnsafeControlAndBidi(input.label) : null,
+    label:
+      input.label !== null && input.label !== undefined
+        ? stripUnsafeControlAndBidi(input.label)
+        : null,
     status,
     frameworks: input.frameworks.map((fw) => stripUnsafeControlAndBidi(fw)),
     backup: {
       fileName: stripUnsafeControlAndBidi(input.backup.fileName),
       sizeBytes: input.backup.sizeBytes,
-      sha256: input.backup.sha256,
+      sha256: stripUnsafeControlAndBidi(input.backup.sha256),
       detectedFormat: input.backup.detectedFormat,
       formatUsed: input.backup.formatUsed,
     },
     environment: {
       pgImage: stripUnsafeControlAndBidi(input.environment.pgImage),
       postgresVersion:
-        input.environment.postgresVersion !== null
+        input.environment.postgresVersion !== null &&
+        input.environment.postgresVersion !== undefined
           ? stripUnsafeControlAndBidi(input.environment.postgresVersion)
           : null,
       networkMode: 'none',
@@ -196,7 +206,7 @@ export function buildAndSignVerificationReport(input: ReportBuildInput): SignedR
       success: input.restore.success,
       exitCode: input.restore.exitCode,
       errorSummary:
-        input.restore.errorSummary !== null
+        input.restore.errorSummary !== null && input.restore.errorSummary !== undefined
           ? stripUnsafeControlAndBidi(input.restore.errorSummary, { preserveNewlines: true })
           : null,
       tool: input.restore.tool ?? defaultSpec.tool,

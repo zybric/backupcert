@@ -1364,7 +1364,9 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
       errors.push('Embedded publicKeyFingerprintSha256 does not match embedded publicKeyPem');
     }
   } catch (err) {
-    errors.push(`Invalid embedded publicKeyPem: ${stripUnsafeControlAndBidi((err as Error).message)}`);
+    errors.push(
+      `Invalid embedded publicKeyPem: ${stripUnsafeControlAndBidi(err instanceof Error ? err.message : err)}`,
+    );
   }
 
   // Verify complete BackupCertReport runtime schema, networkMode === 'none', and PASS invariants.
@@ -1410,7 +1412,9 @@ export function verifySignedReport(envelope: unknown, pinnedPublicKeyPem?: strin
       errors.push('Payload SHA-256 mismatch: report content has been modified');
     }
   } catch (err) {
-    errors.push(`Failed to canonicalize report: ${stripUnsafeControlAndBidi((err as Error).message)}`);
+    errors.push(
+      `Failed to canonicalize report: ${stripUnsafeControlAndBidi(err instanceof Error ? err.message : err)}`,
+    );
   }
 
   const sigBytes = STRICT_CANONICAL_BASE64_RE.test(sigValueBase64)
