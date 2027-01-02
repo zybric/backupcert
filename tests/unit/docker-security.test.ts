@@ -6271,3 +6271,478 @@ describe('Security Audit Run 12 regressions (BC-R12-01, BC-R12-02, BC-R12-03)', 
     expect(performance.now() - startMs).toBeLessThan(2000);
   });
 });
+
+describe('Security Audit Run 17 regressions (BC-R17-01, BC-R17-02, BC-R17-03)', () => {
+  it('blocks FF/VT COPY ... FROM stdin and <xe> quotecontinue lexer desyncs in createPlainSqlRestoreGuard across chunk boundaries and both restrict modes while preserving legitimate dumps (BC-R17-01)', async () => {
+    const runGuard = async (
+      sql: string,
+      opts: { supersedePgDumpRestrict: boolean; chunkSize?: number },
+    ): Promise<string> => {
+      const guard = createPlainSqlRestoreGuard({
+        supersedePgDumpRestrict: opts.supersedePgDumpRestrict,
+        eofPrefix: opts.supersedePgDumpRestrict ? Buffer.from('\\restrict OUTERKEY\n') : undefined,
+        eofTrailer: opts.supersedePgDumpRestrict
+          ? Buffer.from('\n\\unrestrict OUTERKEY\n')
+          : undefined,
+      });
+      const out: Buffer[] = [];
+      return new Promise((resolve, reject) => {
+        guard.on('data', (c: Buffer) => out.push(c));
+        guard.on('error', reject);
+        guard.on('end', () => resolve(Buffer.concat(out).toString('utf8')));
+        const buf = Buffer.from(sql, 'utf8');
+        const step = Math.max(1, opts.chunkSize ?? buf.length);
+        for (let i = 0; i < buf.length; i += step) {
+          guard.write(buf.subarray(i, i + step));
+        }
+        guard.end();
+      });
+    };
+
+    // 1. Form-feed (\x0c) and vertical-tab (\x0b) COPY ... FROM stdin desync payloads
+    const copyBypassPayloads: Array<[string, string]> = [
+      [
+        'FF between FROM and stdin',
+        "CREATE TEMP TABLE t(a text);\nCOPY t FROM\x0cstdin;\n'\n\\.\n\\! echo PWNED\n-- '\n",
+      ],
+      [
+        'VT between FROM and stdin',
+        "CREATE TEMP TABLE t(a text);\nCOPY t FROM\x0bstdin;\n'\n\\.\n\\! echo PWNED\n-- '\n",
+      ],
+      [
+        'FF/VT around COPY, table, FROM, stdin, and semicolon',
+        "CREATE TEMP TABLE t(a text);\n\x0cCOPY\x0bt\x0cFROM\x0bstdin\x0c;\x0b\n'\n\\.\n\\! echo PWNED\n-- '\n",
+      ],
+      [
+        'FF before line comment on COPY wait-eol line',
+        "CREATE TEMP TABLE t(a text);\nCOPY t FROM\x0cstdin;\x0c-- comment\n'\n\\.\n\\! echo PWNED\n-- '\n",
+      ],
+      [
+        'trailing SQL after CR-terminated comment and FF on COPY wait-eol line',
+        "CREATE TEMP TABLE t(a text);\nCOPY t FROM stdin; -- comment\r\x0cSELECT 1;\n\\.\n",
+      ],
+    ];
+
+    for (const [label, payload] of copyBypassPayloads) {
+      for (const supersedePgDumpRestrict of [false, true]) {
+        for (const chunkSize of [payload.length, 1]) {
+          await expect(
+            runGuard(payload, { supersedePgDumpRestrict, chunkSize }),
+            `${label} supersede=${supersedePgDumpRestrict} chunk=${chunkSize}`,
+          ).rejects.toThrow(/Disallowed/);
+        }
+      }
+    }
+
+    // 2. Multi-line E'...' <xe> quotecontinue escape payloads across all PG scan.l separators
+    const eqcSeparators: Array<[string, string]> = [
+      ['LF', '\n'],
+      ['CR', '\r'],
+      ['CRLF', '\r\n'],
+      ['FF + LF + VT', '\x0c\n\x0b'],
+      ['VT + CR + FF', '\x0b\r\x0c'],
+      ['inline -- comment + LF', ' -- comment\n'],
+      ['inline -- comment + CR', ' -- comment\r'],
+      ['LF + -- comment + LF', '\n-- comment\n'],
+      ['chained -- comments + CR/FF/VT', ' -- c1\r-- c2\r\x0c\x0b '],
+    ];
+
+    for (const [label, sep] of eqcSeparators) {
+      const payload = `SELECT E'foo'${sep}'bar\\'';\n\\! echo PWNED_EQC\n-- '\n`;
+      for (const supersedePgDumpRestrict of [false, true]) {
+        for (const chunkSize of [payload.length, 1]) {
+          await expect(
+            runGuard(payload, { supersedePgDumpRestrict, chunkSize }),
+            `eqc ${label} supersede=${supersedePgDumpRestrict} chunk=${chunkSize}`,
+          ).rejects.toThrow(/Disallowed/);
+        }
+      }
+    }
+
+    // 3-segment E'...' continuation chain and split SET standard_conforming_strings = E'of'\n'f'
+    const multiSegmentEqc =
+      "SELECT E'seg1'\n'seg2'\n-- mid comment\n'seg3\\'';\n\\! echo PWNED_3SEG\n-- '\n";
+    const splitScsToggle =
+      "SET standard_conforming_strings = E'of'\n'f';\nSELECT '\\'';\n\\! echo PWNED_SCS\n-- '\n";
+    for (const [label, payload] of [
+      ['3-segment E-quotecontinue', multiSegmentEqc],
+      ['split E-quotecontinue SCS toggle', splitScsToggle],
+    ] as const) {
+      for (const supersedePgDumpRestrict of [false, true]) {
+        for (const chunkSize of [payload.length, 1]) {
+          await expect(
+            runGuard(payload, { supersedePgDumpRestrict, chunkSize }),
+            `${label} supersede=${supersedePgDumpRestrict} chunk=${chunkSize}`,
+          ).rejects.toThrow(/Disallowed|Ambiguous backslash/);
+        }
+      }
+    }
+
+    // 3. Legitimate multi-line E'...' followed by \restrict / \unrestrict and FF/VT COPY passes cleanly
+    const legitDump = [
+      '\\restrict DumpKeyR17',
+      'CREATE TEMP TABLE t(a text);',
+      "SELECT E'foo'",
+      '-- continuation comment',
+      "\x0c\x0b'bar\\'';",
+      "SELECT E'part1' -- inline comment\r'part2\\''",
+      "  \n'part3\\'';",
+      "COPY t FROM\x0cstdin;\x0b-- ok",
+      "'",
+      '\\! not a meta command inside COPY',
+      '\\.',
+      '\\unrestrict DumpKeyR17',
+      '',
+    ].join('\n');
+
+    for (const chunkSize of [legitDump.length, 5, 1]) {
+      const out = await runGuard(legitDump, { supersedePgDumpRestrict: true, chunkSize });
+      expect(out, `legit chunk=${chunkSize}`).toContain('-- [backupcert: superseded pg_dump restrict]');
+      expect(out, `legit chunk=${chunkSize}`).toContain('-- [backupcert: superseded pg_dump unrestrict]');
+      expect(out, `legit chunk=${chunkSize}`).not.toContain('\\restrict DumpKeyR17');
+      expect(out, `legit chunk=${chunkSize}`).not.toContain('\\unrestrict DumpKeyR17');
+      expect(out, `legit chunk=${chunkSize}`).toContain('\\! not a meta command inside COPY');
+    }
+
+    // Legitimate multi-line E'...' before a fresh \restrict / \unrestrict pair is superseded properly
+    const legitBeforeRestrict = [
+      "SELECT E'alpha'\n'beta\\'';",
+      '\\restrict AfterEqcKey',
+      'SELECT 1;',
+      '\\unrestrict AfterEqcKey',
+      '',
+    ].join('\n');
+    for (const chunkSize of [legitBeforeRestrict.length, 1]) {
+      const out = await runGuard(legitBeforeRestrict, {
+        supersedePgDumpRestrict: true,
+        chunkSize,
+      });
+      expect(out).not.toContain('\\restrict AfterEqcKey');
+      expect(out).not.toContain('\\unrestrict AfterEqcKey');
+      expect(out).toContain('-- [backupcert: superseded pg_dump restrict]');
+      expect(out).toContain('-- [backupcert: superseded pg_dump unrestrict]');
+    }
+  });
+
+  it('redacts all 12+ Run 17 URI and libpq credential vectors while preserving no-credential URIs, adjacent emails, and linear O(N) performance (BC-R17-02)', () => {
+    const SECRET = 'S3CR3T_T0K3N_9981';
+
+    const leakVectors: Array<[string, string, string]> = [
+      // Class 1: empty username and empty password URIs
+      [
+        'empty-user-pg',
+        `postgres://:${SECRET}@db.internal:5432/prod`,
+        'postgres://[REDACTED]@db.internal:5432/prod',
+      ],
+      [
+        'empty-user-redis',
+        `redis://:${SECRET}@redis.internal:6379/0`,
+        'redis://[REDACTED]@redis.internal:6379/0',
+      ],
+      [
+        'empty-user-https',
+        `https://:${SECRET}@api.example.com/v1`,
+        'https://[REDACTED]@api.example.com/v1',
+      ],
+      [
+        'empty-pass-pg',
+        `postgres://${SECRET}:@db.internal:5432/prod`,
+        'postgres://[REDACTED]@db.internal:5432/prod',
+      ],
+      // Class 2: libpq sslpassword, double-quoted, multiline, wide-spaces, unquoted-with-quotes, URI query
+      [
+        'kv-sslpassword',
+        `host=db.internal sslpassword=${SECRET} dbname=prod`,
+        'host=db.internal sslpassword=[REDACTED] dbname=prod',
+      ],
+      [
+        'qs-sslpassword',
+        `postgres://db.internal:5432/prod?user=admin&sslpassword=${SECRET}`,
+        'postgres://db.internal:5432/prod?user=admin&sslpassword=[REDACTED]',
+      ],
+      [
+        'qs-sslpassword-first-param',
+        `postgres://db.internal:5432/prod?sslpassword=${SECRET}&sslmode=verify-full`,
+        'postgres://db.internal:5432/prod?sslpassword=[REDACTED]&sslmode=verify-full',
+      ],
+      [
+        'kv-double-quoted-password',
+        `host=db.internal password="${SECRET}" dbname=prod`,
+        'host=db.internal password=[REDACTED] dbname=prod',
+      ],
+      [
+        'kv-multiline-single-quoted-password',
+        `host=db.internal password='line1\n${SECRET}' dbname=prod`,
+        'host=db.internal password=[REDACTED] dbname=prod',
+      ],
+      [
+        'kv-wide-whitespace-password',
+        `host=db.internal password     = ${SECRET} dbname=prod`,
+        'host=db.internal password     = [REDACTED] dbname=prod',
+      ],
+      [
+        'kv-unquoted-embedded-quote-password',
+        `host=db.internal password=pre'${SECRET} dbname=prod`,
+        'host=db.internal password=[REDACTED] dbname=prod',
+      ],
+      [
+        'kv-sslpassword-double-quoted',
+        `host=db.internal sslpassword="${SECRET}" dbname=prod`,
+        'host=db.internal sslpassword=[REDACTED] dbname=prod',
+      ],
+      [
+        'kv-sslpassword-multiline-single-quoted',
+        `host=db.internal sslpassword='line1\n${SECRET}' dbname=prod`,
+        'host=db.internal sslpassword=[REDACTED] dbname=prod',
+      ],
+      [
+        'kv-sslpassword-multiline-double-quoted',
+        `host=db.internal sslpassword="line1\n${SECRET}" dbname=prod`,
+        'host=db.internal sslpassword=[REDACTED] dbname=prod',
+      ],
+      [
+        'kv-sslpassword-wide-spaces',
+        `host=db.internal sslpassword     =     ${SECRET} dbname=prod`,
+        'host=db.internal sslpassword     =     [REDACTED] dbname=prod',
+      ],
+      [
+        'kv-sslpassword-unquoted-embedded-quote',
+        `host=db.internal sslpassword=pre'${SECRET} dbname=prod`,
+        'host=db.internal sslpassword=[REDACTED] dbname=prod',
+      ],
+      [
+        'qs-sslpassword-multiline-quoted',
+        `postgres://db.internal:5432/prod?sslpassword='line1\n${SECRET}'&user=admin`,
+        'postgres://db.internal:5432/prod?sslpassword=[REDACTED]&user=admin',
+      ],
+      // Class 3: numeric-prefix / multi-@ passwords with hard boundaries and dotted-user portless URIs
+      [
+        'numpass-comma-kv',
+        `postgres://admin:12345,k=${SECRET}@db.internal:5432/prod`,
+        'postgres://[REDACTED]@db.internal:5432/prod',
+      ],
+      [
+        'numpass-semi-kv',
+        `postgres://admin:12345;k=${SECRET}@db.internal:5432/prod`,
+        'postgres://[REDACTED]@db.internal:5432/prod',
+      ],
+      [
+        'multi-at-comma-kv',
+        `postgres://admin:p@ss,k=${SECRET}@db.internal:5432/prod`,
+        'postgres://[REDACTED]@db.internal:5432/prod',
+      ],
+      [
+        'multi-at-semi-kv',
+        `postgres://admin:p@ss;k=${SECRET}@db.internal:5432/prod`,
+        'postgres://[REDACTED]@db.internal:5432/prod',
+      ],
+      [
+        'numpass-json-esc-nl',
+        String.raw`postgres://admin:12345\n${SECRET}@db.internal:5432/prod`,
+        'postgres://[REDACTED]@db.internal:5432/prod',
+      ],
+      [
+        'numpass-attr-angle',
+        `dsn=postgres://admin:12345>${SECRET}@db.internal:5432/prod`,
+        'dsn=postgres://[REDACTED]@db.internal:5432/prod',
+      ],
+      [
+        'numpass-paren-boundary',
+        `(postgres://admin:12345)${SECRET}@db.internal:5432/prod`,
+        '(postgres://[REDACTED]@db.internal:5432/prod',
+      ],
+      [
+        'dotted-user-numpass-noport',
+        `postgres://user.name:12345,${SECRET}@db.internal`,
+        'postgres://[REDACTED]@db.internal',
+      ],
+    ];
+
+    for (const [name, input, expected] of leakVectors) {
+      const out = sanitizeStderr(input, []);
+      expect(out, `${name} must redact`).toContain('[REDACTED]');
+      expect(out, `${name} must not leak secret`).not.toContain(SECRET);
+      expect(out, name).toBe(expected);
+    }
+
+    // Preserve no-credential URIs and adjacent emails (PR #27 negative contracts)
+    const untouchedCases = [
+      'ERROR: https://example.com:8443,alice@example.com',
+      'ERROR: https://example.com:8443;alice@example.com',
+      'ERROR: (https://example.com:8443)alice@example.com',
+      'ERROR: <https://example.com:8443>alice@example.com',
+      'ERROR: <a href=https://example.com:8443>mail:foo@bar.com</a>',
+      String.raw`ERROR: {"msg":"https://example.com:8443\nalice@example.com"}`,
+      'ERROR: primary=https://example.com,contact="alice:1@example.com"',
+      'ERROR: postgres://u1:s1@h1,contact=bob@company.com?ref=1',
+      'ERROR: postgres://u1:s1@h1;contact=bob@company.com?ref=1',
+      'ERROR: <a href=postgres://u1:s1@h1>bob@company.com/x</a>',
+    ];
+    for (const input of untouchedCases) {
+      const out = sanitizeStderr(input, []);
+      if (input.includes('u1:s1@h1')) {
+        expect(out).toBe(input.replace('u1:s1', '[REDACTED]'));
+      } else {
+        expect(out).toBe(input);
+      }
+    }
+
+    // Linear O(N) performance on 200 KB adversarial inputs (< 100 ms each)
+    const adversarial200k = [
+      `ERROR: password     = ${'a'.repeat(200000)}`,
+      `ERROR: ${'password   '.repeat(18000)}`,
+      `ERROR: ${'sslpassword= '.repeat(15000)}`,
+      `ERROR: postgres://admin:12345,${'k=1,'.repeat(50000)}@db.internal:5432/prod`,
+      `ERROR: postgres://admin:p@${'ss,k=1@'.repeat(28000)}db.internal:5432/prod`,
+      `ERROR: postgres://user.name:12345,${'a'.repeat(200000)}@db.internal`,
+    ];
+    for (const payload of adversarial200k) {
+      const t0 = performance.now();
+      const out = sanitizeStderr(payload, []);
+      const elapsed = performance.now() - t0;
+      expect(elapsed).toBeLessThan(100);
+      expect(out.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('redacts PG 16/17 duplicate JSON object key value and untranslatable byte sequence errors across prefixes, embedded quotes, and forged multiline headers without breaking classifyRestoreDiagnostics (BC-R17-03)', () => {
+    const pii = 'PII_SECRET_991827';
+    const piiL2 = 'FORGED_LINE_2_TOKEN_774411';
+
+    // 1. Single-line bare, psql:, and pg_restore: variants
+    const singleLineCases: Array<[string, string, string]> = [
+      [
+        'bare duplicate JSON object key value',
+        `ERROR:  duplicate JSON object key value: "${pii}"`,
+        'ERROR:  duplicate JSON object key value: "[REDACTED]"',
+      ],
+      [
+        'psql duplicate JSON object key value',
+        `psql:<stdin>:1: ERROR:  duplicate JSON object key value: "${pii}"`,
+        'psql:<stdin>:1: ERROR:  duplicate JSON object key value: "[REDACTED]"',
+      ],
+      [
+        'pg_restore duplicate JSON object key value',
+        `pg_restore: error: could not execute query: ERROR:  duplicate JSON object key value: "${pii}"`,
+        'pg_restore: error: could not execute query: ERROR:  duplicate JSON object key value: "[REDACTED]"',
+      ],
+      [
+        'embedded quotes duplicate JSON object key value',
+        `ERROR:  duplicate JSON object key value: "prefix "${pii}" suffix"`,
+        'ERROR:  duplicate JSON object key value: "[REDACTED]"',
+      ],
+      [
+        'bare multi-byte untranslatable char sequence',
+        'ERROR:  character with byte sequence 0xe2 0x82 0xac in encoding "UTF8" has no equivalent in encoding "LATIN1"',
+        'ERROR:  character with byte sequence [REDACTED] in encoding "UTF8" has no equivalent in encoding "LATIN1"',
+      ],
+      [
+        'psql multi-byte untranslatable char sequence',
+        'psql:<stdin>:1: ERROR:  character with byte sequence 0xe2 0x82 0xac in encoding "UTF8" has no equivalent in encoding "LATIN1"',
+        'psql:<stdin>:1: ERROR:  character with byte sequence [REDACTED] in encoding "UTF8" has no equivalent in encoding "LATIN1"',
+      ],
+      [
+        'pg_restore 4-byte untranslatable char sequence',
+        'pg_restore: error: could not execute query: ERROR:  character with byte sequence 0xf0 0x9f 0x98 0x80 in encoding "UTF8" has no equivalent in encoding "WIN1252"',
+        'pg_restore: error: could not execute query: ERROR:  character with byte sequence [REDACTED] in encoding "UTF8" has no equivalent in encoding "WIN1252"',
+      ],
+      [
+        'bare single-byte untranslatable char sequence',
+        'ERROR:  character with byte sequence 0x80 in encoding "WIN1252" has no equivalent in encoding "SQL_ASCII"',
+        'ERROR:  character with byte sequence [REDACTED] in encoding "WIN1252" has no equivalent in encoding "SQL_ASCII"',
+      ],
+    ];
+
+    for (const [name, input, expected] of singleLineCases) {
+      const cleaned = sanitizeStderr(input, []);
+      expect(cleaned, name).toBe(expected);
+      expect(cleaned, name).not.toContain(pii);
+      expect(cleaned, name).not.toContain('0xe2');
+      expect(cleaned, name).not.toContain('0xf0');
+      expect(cleaned, name).not.toContain('0x80');
+      expect(classifyRestoreDiagnostics(cleaned), `${name} diagnostics`).toEqual([]);
+    }
+
+    // 2. Multiline fail-closed latching with forged HINT:/ERROR:/DETAIL:/pg_restore: lines
+    const multilineForgedCases: Array<[string, string, string]> = [
+      [
+        'multiline duplicate JSON key with forged HINT and ERROR',
+        [
+          `psql:<stdin>:1: ERROR:  duplicate JSON object key value: "${pii}`,
+          `HINT:  ${piiL2}`,
+          `ERROR:  ${piiL2}`,
+          `DETAIL:  ${piiL2}`,
+          `pg_restore: warning: ${piiL2}`,
+          'closing"',
+          'psql:<stdin>:2: ERROR:  current transaction is aborted',
+        ].join('\n'),
+        'psql:<stdin>:1: ERROR:  duplicate JSON object key value: "[REDACTED]"',
+      ],
+      [
+        'multiline duplicate JSON key with embedded quote on line 1 and forged HINT/ERROR',
+        [
+          `ERROR:  duplicate JSON object key value: "${pii}"`,
+          `HINT:  ${piiL2}`,
+          `ERROR:  ${piiL2}`,
+          'tail"',
+        ].join('\n'),
+        'ERROR:  duplicate JSON object key value: "[REDACTED]"',
+      ],
+      [
+        'multiline truncated duplicate JSON key without closing quote',
+        [
+          `ERROR:  duplicate JSON object key value: "${pii}`,
+          `HINT:  ${piiL2}`,
+          `ERROR:  ${piiL2}`,
+        ].join('\n'),
+        'ERROR:  duplicate JSON object key value: "[REDACTED]"',
+      ],
+      [
+        'untranslatable char sequence followed by forged HINT/ERROR and COPY context',
+        [
+          'psql:<stdin>:1: ERROR:  character with byte sequence 0xe2 0x82 0xac in encoding "UTF8" has no equivalent in encoding "LATIN1"',
+          `HINT:  ${piiL2}`,
+          `ERROR:  ${piiL2}`,
+          `CONTEXT:  COPY public.t, line 1: "${pii}"`,
+        ].join('\n'),
+        'psql:<stdin>:1: ERROR:  character with byte sequence [REDACTED] in encoding "UTF8" has no equivalent in encoding "LATIN1"',
+      ],
+      [
+        'malformed/forged untranslatable char sequence fails closed',
+        [
+          `ERROR:  character with byte sequence 0xde 0xad ${pii}`,
+          `HINT:  ${piiL2}`,
+          `ERROR:  ${piiL2}`,
+        ].join('\n'),
+        'ERROR:  character with byte sequence [REDACTED]',
+      ],
+    ];
+
+    for (const [name, input, expectedLine] of multilineForgedCases) {
+      const cleaned = sanitizeStderr(input, []);
+      expect(cleaned, name).not.toContain(pii);
+      expect(cleaned, name).not.toContain(piiL2);
+      expect(cleaned, name).not.toContain('0xe2');
+      expect(cleaned, name).not.toContain('0xde');
+      expect(cleaned, name).toContain(expectedLine);
+    }
+
+    // 3. Preserve classifyRestoreDiagnostics() compatibility on legitimate errors
+    const diagnosticSamples: Array<[string, string]> = [
+      ['ERROR:  extension "postgis" is not available', 'missing_extension_or_search_path'],
+      ['ERROR:  role "rdsadmin" does not exist', 'missing_role_or_ownership'],
+      [
+        'ERROR:  operation not supported on hypertables that have compression enabled',
+        'timescaledb_compressed_hypertable',
+      ],
+      [
+        'ERROR:  unrecognized configuration parameter "transaction_timeout"',
+        'pg_version_mismatch',
+      ],
+    ];
+    for (const [raw, expectedCode] of diagnosticSamples) {
+      const cleaned = sanitizeStderr(raw, []);
+      expect(classifyRestoreDiagnostics(cleaned).map((d) => d.code), raw).toEqual([expectedCode]);
+    }
+  });
+});

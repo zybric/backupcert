@@ -124,10 +124,222 @@ const MAX_HEADER_SCAN_CHARS = 512;
 const MAX_BODY_PREFIX_CHARS = 384;
 const MAX_DETAIL_SUFFIX_TAIL_CHARS = 384;
 
-// Linear O(N) regex for libpq key-value connection string password credentials
-// (both single-quoted values with `\'`/`\\` escapes and unquoted values).
-const LIBPQ_PASSWORD_KV_RE =
-  /(\bpassword[ \t]{0,4}=[ \t]{0,4})('(?:\\[\s\S]|[^'\\\r\n])*'?|[^\s'"\r\n]+)/gi;
+function isAsciiWordChar(code: number): boolean {
+  return isAsciiAlpha(code) || isAsciiDigit(code) || code === 0x5f;
+}
+
+function isLibpqHorizSpace(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0b || code === 0x0c;
+}
+
+// Strictly linear O(N) scanner for libpq conninfo and URI query `password=` / `sslpassword=`
+// parameters. Handles arbitrary horizontal whitespace around `=`, single- and double-quoted
+// values (including multiline values and backslash escapes), JSON-escaped quoted values,
+// unquoted values containing quotes or `\ `, and URI query `?`/`&` parameters.
+function redactLibpqPasswordParams(input: string): string {
+  const lower = input.toLowerCase();
+  const len = input.length;
+  let searchFrom = 0;
+  let lastEmit = 0;
+  let chunks: string[] | null = null;
+
+  while (searchFrom < len) {
+    const idx = lower.indexOf('password', searchFrom);
+    if (idx === -1) {
+      break;
+    }
+    const afterWord = idx + 8;
+    const hasSslPrefix = idx >= 3 && lower.slice(idx - 3, idx) === 'ssl';
+    const keyStart = hasSslPrefix ? idx - 3 : idx;
+    if (keyStart > 0 && isAsciiWordChar(input.charCodeAt(keyStart - 1))) {
+      searchFrom = afterWord;
+      continue;
+    }
+
+    let p = afterWord;
+    while (p < len && isLibpqHorizSpace(input.charCodeAt(p))) {
+      p++;
+    }
+    if (p >= len || input[p] !== '=') {
+      searchFrom = p;
+      continue;
+    }
+    p++; // consume '='
+    while (p < len && isLibpqHorizSpace(input.charCodeAt(p))) {
+      p++;
+    }
+    const valueStart = p;
+    if (valueStart >= len) {
+      break;
+    }
+
+    const prevCh = keyStart > 0 ? input[keyStart - 1]! : '';
+    const isQueryParam = prevCh === '?' || prevCh === '&';
+    const firstCh = input[valueStart]!;
+
+    if (
+      firstCh === '\n' ||
+      firstCh === '\r' ||
+      (isQueryParam && (firstCh === '&' || firstCh === '#'))
+    ) {
+      searchFrom = valueStart;
+      continue;
+    }
+
+    const isOuterEmptyQuoteBoundary =
+      (firstCh === '"' || firstCh === "'") &&
+      (valueStart + 1 >= len ||
+        isUriWhitespace(input.charCodeAt(valueStart + 1)) ||
+        input[valueStart + 1] === '}' ||
+        input[valueStart + 1] === ']' ||
+        input[valueStart + 1] === ')' ||
+        (input[valueStart + 1] === ',' &&
+          valueStart + 2 < len &&
+          (input[valueStart + 2] === '"' || input[valueStart + 2] === "'")));
+    if (isOuterEmptyQuoteBoundary) {
+      searchFrom = valueStart + 1;
+      continue;
+    }
+
+    let valueEnd = valueStart;
+    if (firstCh === "'" || firstCh === '"') {
+      valueEnd = valueStart + 1;
+      while (valueEnd < len) {
+        const ch = input[valueEnd]!;
+        if (ch === '\\') {
+          valueEnd = Math.min(len, valueEnd + 2);
+          continue;
+        }
+        if (ch === firstCh) {
+          valueEnd++;
+          break;
+        }
+        valueEnd++;
+      }
+    } else if (isQueryParam) {
+      while (valueEnd < len) {
+        const ch = input[valueEnd]!;
+        const code = input.charCodeAt(valueEnd);
+        if (ch === '&' || ch === '#' || isUriWhitespace(code)) {
+          break;
+        }
+        if (ch === '\\' && isJsonControlOrWhitespaceEscapeAt(input, valueEnd)) {
+          break;
+        }
+        if (ch === '"' || ch === "'" || ch === '>' || ch === ')' || ch === ']' || ch === '}') {
+          const nextIdx = valueEnd + 1;
+          if (
+            nextIdx >= len ||
+            isUriWhitespace(input.charCodeAt(nextIdx)) ||
+            input[nextIdx] === '}' ||
+            input[nextIdx] === ']' ||
+            input[nextIdx] === ')' ||
+            input[nextIdx] === '>' ||
+            (input[nextIdx] === ',' &&
+              nextIdx + 1 < len &&
+              (input[nextIdx + 1] === '"' || input[nextIdx + 1] === "'"))
+          ) {
+            break;
+          }
+        }
+        valueEnd++;
+      }
+    } else if (
+      firstCh === '\\' &&
+      valueStart + 1 < len &&
+      (input[valueStart + 1] === '"' || input[valueStart + 1] === "'")
+    ) {
+      const quote = input[valueStart + 1]!;
+      valueEnd = valueStart + 2;
+      while (valueEnd < len) {
+        const ch = input[valueEnd]!;
+        if (ch === '\\') {
+          if (valueEnd + 1 < len && input[valueEnd + 1] === quote) {
+            valueEnd += 2;
+            break;
+          }
+          valueEnd = Math.min(len, valueEnd + 2);
+          continue;
+        }
+        if (ch === quote) {
+          break;
+        }
+        valueEnd++;
+      }
+    } else {
+      while (valueEnd < len) {
+        const ch = input[valueEnd]!;
+        const code = input.charCodeAt(valueEnd);
+        if (isUriWhitespace(code)) {
+          break;
+        }
+        if (ch === '\\') {
+          if (valueEnd + 1 < len && input[valueEnd + 1] !== '\n' && input[valueEnd + 1] !== '\r') {
+            valueEnd += 2;
+            continue;
+          }
+          valueEnd++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          const nextIdx = valueEnd + 1;
+          if (
+            nextIdx >= len ||
+            isUriWhitespace(input.charCodeAt(nextIdx)) ||
+            input[nextIdx] === '}' ||
+            input[nextIdx] === ']' ||
+            input[nextIdx] === ')' ||
+            (input[nextIdx] === ',' &&
+              nextIdx + 1 < len &&
+              (input[nextIdx + 1] === '"' || input[nextIdx + 1] === "'"))
+          ) {
+            break;
+          }
+        }
+        valueEnd++;
+      }
+    }
+
+    if (valueEnd === valueStart) {
+      searchFrom = valueStart + 1;
+      continue;
+    }
+
+    if (chunks === null) {
+      chunks = [];
+    }
+    chunks.push(input.slice(lastEmit, valueStart), '[REDACTED]');
+    lastEmit = valueEnd;
+    searchFrom = valueEnd;
+  }
+
+  if (chunks === null) {
+    return input;
+  }
+  chunks.push(input.slice(lastEmit));
+  return chunks.join('');
+}
+
+const WEB_URI_SCHEMES = new Set(['http', 'https', 'ws', 'wss']);
+
+function isValidTcpPort(input: string, portStart: number, portEnd: number): boolean {
+  const portLen = portEnd - portStart;
+  if (portLen < 1 || portLen > 5) {
+    return false;
+  }
+  if (portLen > 1 && input[portStart] === '0') {
+    return false;
+  }
+  let value = 0;
+  for (let i = portStart; i < portEnd; i++) {
+    const code = input.charCodeAt(i);
+    if (!isAsciiDigit(code)) {
+      return false;
+    }
+    value = value * 10 + (code - 0x30);
+  }
+  return value >= 1 && value <= 65535;
+}
 
 function isAsciiAlpha(code: number): boolean {
   return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
@@ -829,6 +1041,8 @@ function scanAtCandidates(
   let firstColonIdx = -1;
   let firstCandidate: AtCandidate | null = null;
   let endCandidate: AtCandidate | null = null;
+  let hardBoundaryCandidate: AtCandidate | null = null;
+  let strongPostBoundaryCandidate: AtCandidate | null = null;
 
   for (let i = authorityStart; i < scanLimit; i++) {
     const ch = input[i]!;
@@ -839,7 +1053,10 @@ function scanAtCandidates(
     if (ch !== '@') {
       continue;
     }
-    if (firstColonIdx <= authorityStart || firstColonIdx >= i - 1) {
+    // Require a `:` in userinfo and at least one credential character (supports both
+    // empty-username `://:SECRET@host` and empty-password `://SECRET:@host` URIs, while
+    // skipping bare `://user@host` without `:` and empty `://:@host`).
+    if (firstColonIdx === -1 || i - authorityStart <= 1) {
       continue;
     }
 
@@ -899,6 +1116,21 @@ function scanAtCandidates(
       reachesHardDelimiter,
     };
 
+    if (hardBoundaryCandidate !== null) {
+      // Only override an earlier hard-boundary candidate when it lacked explicit `:port`/IPv6
+      // authority evidence and a later candidate in the same authority carries `:port` or IPv6
+      // (e.g. `postgres://admin:p@ss,k=SECRET@db.internal:5432/prod`), while preventing
+      // adjacent emails (`postgres://u1:s1@h1,contact=bob@company.com?ref=1`) from being swallowed.
+      if (
+        !hardBoundaryCandidate.hasPort &&
+        !hardBoundaryCandidate.isIpv6 &&
+        (hasPort || isIpv6)
+      ) {
+        strongPostBoundaryCandidate = candidate;
+      }
+      continue;
+    }
+
     if (firstCandidate === null) {
       firstCandidate = candidate;
     }
@@ -906,16 +1138,19 @@ function scanAtCandidates(
       endCandidate = candidate;
     }
 
-    // Hard field/tag/bracket boundary immediately after a valid `@<host>` definitively closes
-    // this URI so a subsequent `@` in an adjacent field can never swallow across it.
+    // Hard field/tag/bracket boundary immediately after a valid `@<host>` normally closes
+    // this URI so a subsequent `@` in an adjacent field cannot swallow across it.
     if (
       candidateEnd < scanLimit &&
       isHardFieldBoundary(input, candidateEnd, scanLimit, opener, tokenEndsWithMatchingBracket)
     ) {
-      return candidate;
+      hardBoundaryCandidate = candidate;
     }
   }
 
+  if (hardBoundaryCandidate !== null) {
+    return strongPostBoundaryCandidate ?? hardBoundaryCandidate;
+  }
   return endCandidate ?? firstCandidate;
 }
 
@@ -973,21 +1208,27 @@ function redactUrlCredentials(input: string): string {
 
     // Check credential-less `<host>[:digits]` at `authorityStart`.
     // Only short-circuit immediately when it reaches a true URI/wrapper boundary (`scanLimit`)
-    // or a definitive field/tag boundary so numeric-prefix passwords (e.g. `admin:12345,abc@db:5432/prod`)
-    // and delimiter usernames (`"postgres://u,1:SECRET@db:5432/prod"`) are never skipped.
+    // (except angle-bracketed non-network hosts like `<postgres://admin:12345>SECRET@db:5432/prod>`
+    // which may continue to an outer `>`). Because `[authorityStart, scanLimit]` intervals across
+    // distinct `://` occurrences are pairwise disjoint, scanning candidates before deciding on
+    // mid-token boundaries remains strictly linear O(N).
     const credLess = parseSingleHostPort(input, authorityStart, scanLimit, false);
     const credLessValid =
       credLess !== null && isHostTerminator(input, credLess.end, credLess.hasPort, false);
+    const credLessIsNetworkHost =
+      credLessValid &&
+      hostLooksLikeNetworkHost(input, authorityStart, credLess.hostEnd, credLess.isIpv6);
 
-    if (credLessValid && credLess.end === scanLimit) {
-      searchFrom = credLess.end;
-      continue;
-    }
     if (
       credLessValid &&
-      (isJsonControlOrWhitespaceEscapeAt(input, credLess.end) ||
-        (wrapper.kind === 'none' &&
-          isHardFieldBoundary(input, credLess.end, scanLimit, opener, tokenEndsWithMatchingBracket)))
+      credLess.end === scanLimit &&
+      !(
+        wrapper.kind === 'angle' &&
+        stopKind === 'closer' &&
+        scanLimit < len &&
+        input[scanLimit] === '>' &&
+        !credLessIsNetworkHost
+      )
     ) {
       searchFrom = credLess.end;
       continue;
@@ -1065,31 +1306,54 @@ function redactUrlCredentials(input: string): string {
       }
     }
 
-    // If an unwrapped URI had a mid-token credential-less `<network-host>:<port>` match
-    // (e.g. `https://example.com:8443,alice@example.com`, `https://example.com:8443]alice@example.com`),
-    // keep it untouched unless the later `@<host>` carries strong URI authority evidence (hard `/`/`?`/`#`,
-    // explicit `:port`, IPv6 literal, matching closing bracket, or an unquoted quote/`<` in the password).
-    // Portless delimiter usernames (`postgres://u,1:SECRET@db`) and simple non-network usernames with
-    // numeric-prefix passwords (`postgres://admin:12345)abc@db`, `]`, `}`, `>`) always redact cleanly.
-    if (credLessValid && credLess.hasPort && wrapper.kind === 'none' && chosen !== null) {
-      const delimCh = input[credLess.end]!;
-      const isUnwrappedQuoteOrOpenAngle = delimCh === "'" || delimCh === '"' || delimCh === '<';
-      const credLessIsNetworkHost = hostLooksLikeNetworkHost(
-        input,
-        authorityStart,
-        credLess.hostEnd,
-        credLess.isIpv6,
-      );
-      const hasStrongAuthorityEvidence =
-        chosen.reachesHardDelimiter ||
-        chosen.hasPort ||
-        chosen.isIpv6 ||
-        tokenEndsWithMatchingBracket ||
-        isUnwrappedQuoteOrOpenAngle ||
-        !credLessIsNetworkHost;
-      if (!hasStrongAuthorityEvidence) {
-        searchFrom = credLess.end;
-        continue;
+    // Disambiguate a mid-token credential-less `<host>[:digits]` prefix from a credentialed URI
+    // whose password begins with digits (`postgres://admin:12345,k=SECRET@db:5432/prod`,
+    // `postgres://admin:12345\nSECRET@db:5432/prod`, `postgres://user.name:12345,SECRET@db.internal`)
+    // while keeping credential-less web URIs adjacent to emails untouched
+    // (`https://example.com:8443,alice@example.com`, `{"msg":"https://example.com:8443\nalice@example.com"}`).
+    if (credLessValid && chosen !== null) {
+      const schemeLower = input.slice(schemeStart, colonSlashIdx).toLowerCase();
+      const isWebScheme = WEB_URI_SCHEMES.has(schemeLower);
+      const credLessHasValidTcpPort =
+        credLess.hasPort && isValidTcpPort(input, credLess.hostEnd + 1, credLess.end);
+      const credLessAtJsonOrHardBoundary =
+        ((wrapper.kind !== 'none' || isWebScheme) &&
+          isJsonControlOrWhitespaceEscapeAt(input, credLess.end)) ||
+        (wrapper.kind === 'none' &&
+          isHardFieldBoundary(
+            input,
+            credLess.end,
+            scanLimit,
+            opener,
+            tokenEndsWithMatchingBracket,
+          ));
+
+      if (credLessAtJsonOrHardBoundary) {
+        const strongLaterAuthority =
+          chosen.hasPort ||
+          chosen.isIpv6 ||
+          !credLessIsNetworkHost ||
+          (credLess.hasPort && !credLessHasValidTcpPort);
+        if (!strongLaterAuthority) {
+          searchFrom = credLess.end;
+          continue;
+        }
+      } else if (credLess.hasPort && wrapper.kind === 'none') {
+        const delimCh = input[credLess.end]!;
+        const isUnwrappedQuoteOrOpenAngle = delimCh === "'" || delimCh === '"' || delimCh === '<';
+        const hasStrongAuthorityEvidence =
+          chosen.reachesHardDelimiter ||
+          chosen.hasPort ||
+          chosen.isIpv6 ||
+          tokenEndsWithMatchingBracket ||
+          isUnwrappedQuoteOrOpenAngle ||
+          !credLessIsNetworkHost ||
+          !credLessHasValidTcpPort ||
+          !isWebScheme;
+        if (!hasStrongAuthorityEvidence) {
+          searchFrom = credLess.end;
+          continue;
+        }
       }
     }
 
@@ -1123,7 +1387,7 @@ function redactSecretsAndUrlCredentials(input: string, secrets: string[]): strin
     out = redactUrlCredentials(out);
   }
   if (out.toLowerCase().includes('password')) {
-    out = out.replace(LIBPQ_PASSWORD_KV_RE, '$1[REDACTED]');
+    out = redactLibpqPasswordParams(out);
   }
   return out;
 }
@@ -1165,6 +1429,7 @@ const PG_TRAILING_QUOTED_PREFIX_RES: readonly RegExp[] = [
   /^wrong\s{1,4}position\s{1,4}info\s{1,4}in\s{1,4}tsvector:\s{0,8}"/i,
   /^path\s{1,4}element\s{1,4}at\s{1,4}position\s{1,4}\d{1,12}\s{1,4}is\s{1,4}not\s{1,4}an\s{1,4}integer:\s{0,8}"/i,
   /^JSON\s{1,4}object\s{1,4}does\s{1,4}not\s{1,4}contain\s{1,4}key\s{1,4}"/i,
+  /^duplicate\s{1,4}JSON\s{1,4}object\s{1,4}key\s{1,4}value:\s{0,8}"/i,
   /^(?:datetime|date|time(?:_tz)?|timestamp(?:_tz)?)\s{1,4}format\s{1,4}is\s{1,4}not\s{1,4}recognized:\s{0,8}"/i,
   /^invalid\s{1,4}datetime\s{1,4}format\s{1,4}separator:\s{0,8}"/i,
   /^specifying\s{1,4}both\s{1,4}host\s{1,4}name\s{1,4}and\s{1,4}CIDR\s{1,4}mask\s{1,4}is\s{1,4}invalid:\s{0,8}"/i,
@@ -1195,6 +1460,13 @@ const PG_TRAILING_UNQUOTED_PREFIX_RES: readonly RegExp[] = [
   /^invalid\s{1,4}byte\s{1,4}sequence\s{1,4}for\s{1,4}encoding\s{1,4}"[^"\n]{1,64}":\s{0,8}/i,
   /^invalid\s{1,4}normalization\s{1,4}form:\s{0,8}/i,
 ];
+
+// Anchored bounded patterns for PostgreSQL untranslatable character byte-sequence errors
+// (`character with byte sequence 0x... in encoding "<src>" has no equivalent in encoding "<dst>"`).
+const PG_UNTRANSLATABLE_CHAR_PREFIX_RE =
+  /^character\s{1,4}with\s{1,4}byte\s{1,4}sequence\s{1,4}/i;
+const PG_UNTRANSLATABLE_CHAR_FULL_RE =
+  /^(character\s{1,4}with\s{1,4}byte\s{1,4}sequence\s{1,4})(?:0x[0-9a-fA-F]{1,8}(?:\s{1,4}0x[0-9a-fA-F]{1,8}){0,15})(\s{1,4}in\s{1,4}encoding\s{1,4}"[A-Za-z0-9_.-]{1,64}"\s{1,4}has\s{1,4}no\s{1,4}equivalent\s{1,4}in\s{1,4}encoding\s{1,4}"[A-Za-z0-9_.-]{1,64}"\.?)\s*$/i;
 
 // Anchored prefixes for PostgreSQL messages where a quoted user literal precedes a fixed clause.
 // Suffix matching uses linear lastIndexOf() plus strict end-of-line suffix validation so multiline values
@@ -2576,6 +2848,27 @@ function redactDiagnosticBody(
     }
   }
 
+  // Redact PostgreSQL untranslatable character byte sequence errors while preserving encodings.
+  const untranslatablePrefix = PG_UNTRANSLATABLE_CHAR_PREFIX_RE.exec(bodyHead);
+  if (untranslatablePrefix) {
+    const fullMatch =
+      body.length <= MAX_BODY_PREFIX_CHARS ? PG_UNTRANSLATABLE_CHAR_FULL_RE.exec(body) : null;
+    if (fullMatch) {
+      return {
+        line: `${prefix}${fullMatch[1]}[REDACTED]${fullMatch[2]}`,
+        enterRedactedBlock: true,
+        blockKind: 'fail-closed-detail',
+        awaitingClose: null,
+      };
+    }
+    return {
+      line: `${prefix}${untranslatablePrefix[0]}[REDACTED]`,
+      enterRedactedBlock: true,
+      blockKind: 'fail-closed-detail',
+      awaitingClose: null,
+    };
+  }
+
   // Redact PostgreSQL mid-sentence quoted value literals linearly via lastIndexOf().
   // Strictly validate the trailing suffix so multiline values containing embedded needles redact to EOL.
   for (let patternIndex = 0; patternIndex < PG_INLINE_QUOTED_PATTERNS.length; patternIndex++) {
@@ -3436,6 +3729,10 @@ const MAX_DOLLAR_TAG_CHARS = 128;
 const PG_DUMP_RESTRICT_LINE_RE = /^\\restrict[ \t]+([A-Za-z0-9]{1,128})[ \t]*$/;
 const PG_DUMP_UNRESTRICT_LINE_RE = /^\\unrestrict[ \t]+([A-Za-z0-9]{1,128})[ \t]*$/;
 
+function isPgHorizSpaceChar(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v';
+}
+
 function isSqlIdentStartChar(ch: string): boolean {
   const code = ch.charCodeAt(0);
   return (
@@ -3543,6 +3840,10 @@ export function createPlainSqlRestoreGuard(options: {
   let singleQuoteTrailingBackslashes = 0;
   let pendingQuoteBackslash = false;
   let pendingSingleQuoteClose = false;
+  let quoteContinueState: 'none' | 'need_newline' | 'ready' = 'none';
+  let quoteContinueIsEscape = false;
+  let quoteContinueScsBuf: string | null = null;
+  let quoteContinueSetConfigBuf: string | null = null;
   let pendingDoubleQuoteClose = false;
   let doubleQuoteIdentBuf = '';
   let capturingDoubleQuoteIdent = false;
@@ -3595,10 +3896,30 @@ export function createPlainSqlRestoreGuard(options: {
     setConfigCapturingQuote = false;
     scsCapturingQuote = false;
     scsQuoteBuf = '';
+    quoteContinueState = 'none';
+    quoteContinueIsEscape = false;
+    quoteContinueScsBuf = null;
+    quoteContinueSetConfigBuf = null;
     doubleQuoteIdentBuf = '';
     capturingDoubleQuoteIdent = false;
     dollarArgBuf = '';
     capturingDollarArg = false;
+  };
+
+  const clearQuoteContinue = () => {
+    if (quoteContinueScsBuf !== null) {
+      const parsed = parseBooleanSqlSetting(quoteContinueScsBuf);
+      if (parsed !== null) {
+        pendingScsValue = parsed;
+      }
+      quoteContinueScsBuf = null;
+    }
+    if (quoteContinueSetConfigBuf !== null) {
+      applyCapturedSetConfigArg(quoteContinueSetConfigBuf);
+      quoteContinueSetConfigBuf = null;
+    }
+    quoteContinueState = 'none';
+    quoteContinueIsEscape = false;
   };
 
   const resolveNonStdinCopySource = () => {
@@ -3836,7 +4157,7 @@ export function createPlainSqlRestoreGuard(options: {
             'Disallowed trailing SQL or tokens on the same line after COPY ... FROM stdin; in plain SQL backup stream',
           );
         }
-        if (ch === ' ' || ch === '\t' || ch === '\r') {
+        if (isPgHorizSpaceChar(ch) || ch === '\r') {
           continue;
         }
         if (ch === '-') {
@@ -3864,6 +4185,9 @@ export function createPlainSqlRestoreGuard(options: {
           atLineStart = ch === '\n';
           inUnquotedIdent = false;
           inNumericLiteral = false;
+          if (quoteContinueState === 'need_newline') {
+            quoteContinueState = 'ready';
+          }
         }
         continue;
       }
@@ -3970,18 +4294,21 @@ export function createPlainSqlRestoreGuard(options: {
             singleQuoteTrailingBackslashes = 0;
             continue;
           }
+          quoteContinueState = 'need_newline';
+          quoteContinueIsEscape = explicitEscapeString;
           if (scsCapturingQuote) {
-            const parsed = parseBooleanSqlSetting(scsQuoteBuf);
-            if (parsed !== null) {
-              pendingScsValue = parsed;
-            }
+            quoteContinueScsBuf = scsQuoteBuf;
             scsCapturingQuote = false;
             scsQuoteBuf = '';
+          } else {
+            quoteContinueScsBuf = null;
           }
           if (setConfigCapturingQuote) {
-            applyCapturedSetConfigArg(setConfigArgBuf);
+            quoteContinueSetConfigBuf = setConfigArgBuf;
             setConfigCapturingQuote = false;
             setConfigArgBuf = '';
+          } else {
+            quoteContinueSetConfigBuf = null;
           }
           state = 'normal';
           explicitEscapeString = false;
@@ -4086,6 +4413,7 @@ export function createPlainSqlRestoreGuard(options: {
           atLineStart = false;
           continue;
         }
+        clearQuoteContinue();
         hasPendingSqlStatement = true;
         resolveNonStdinCopySource();
         i--;
@@ -4138,6 +4466,7 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (ch === '\\') {
         finishWord();
+        clearQuoteContinue();
         if (i > segStart) {
           outParts.push(text.slice(segStart, i));
         }
@@ -4153,10 +4482,23 @@ export function createPlainSqlRestoreGuard(options: {
         atLineStart = true;
         inUnquotedIdent = false;
         inNumericLiteral = false;
+        if (quoteContinueState === 'need_newline') {
+          quoteContinueState = 'ready';
+        }
         continue;
       }
 
-      if (ch === ' ' || ch === '\t' || ch === '\r') {
+      if (ch === '\r') {
+        finishWord();
+        inUnquotedIdent = false;
+        inNumericLiteral = false;
+        if (quoteContinueState === 'need_newline') {
+          quoteContinueState = 'ready';
+        }
+        continue;
+      }
+
+      if (isPgHorizSpaceChar(ch)) {
         finishWord();
         inUnquotedIdent = false;
         inNumericLiteral = false;
@@ -4174,6 +4516,7 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (ch === '/') {
         finishWord();
+        clearQuoteContinue();
         pendingSlash = true;
         atLineStart = false;
         inUnquotedIdent = false;
@@ -4183,10 +4526,22 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (ch === "'") {
         finishWord();
+        const continuingQuote = quoteContinueState === 'ready';
+        const continuingEscapeString = continuingQuote && quoteContinueIsEscape;
+        const resumedScsBuf = continuingQuote ? quoteContinueScsBuf : null;
+        const resumedSetConfigBuf = continuingQuote ? quoteContinueSetConfigBuf : null;
+        if (continuingQuote) {
+          quoteContinueState = 'none';
+          quoteContinueIsEscape = false;
+          quoteContinueScsBuf = null;
+          quoteContinueSetConfigBuf = null;
+        } else {
+          clearQuoteContinue();
+        }
         state = 'single_quote';
         hasPendingSqlStatement = true;
-        explicitEscapeString = false;
-        singleQuoteEscape = !standardConformingStrings;
+        explicitEscapeString = continuingEscapeString;
+        singleQuoteEscape = continuingEscapeString || !standardConformingStrings;
         singleQuoteTrailingBackslashes = 0;
         pendingQuoteBackslash = false;
         pendingSingleQuoteClose = false;
@@ -4194,7 +4549,13 @@ export function createPlainSqlRestoreGuard(options: {
         atLineStart = false;
         inUnquotedIdent = false;
         inNumericLiteral = false;
-        if (sawScsIdent) {
+        if (resumedScsBuf !== null) {
+          scsCapturingQuote = true;
+          scsQuoteBuf = resumedScsBuf;
+        } else if (resumedSetConfigBuf !== null) {
+          setConfigCapturingQuote = true;
+          setConfigArgBuf = resumedSetConfigBuf;
+        } else if (sawScsIdent) {
           scsCapturingQuote = true;
           scsQuoteBuf = '';
           sawScsIdent = false;
@@ -4207,6 +4568,7 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (ch === '"') {
         finishWord();
+        clearQuoteContinue();
         state = 'double_quote';
         hasPendingSqlStatement = true;
         pendingDoubleQuoteClose = false;
@@ -4223,6 +4585,7 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (ch === '$' && !inUnquotedIdent) {
         finishWord();
+        clearQuoteContinue();
         pendingDollar = '$';
         atLineStart = false;
         inNumericLiteral = false;
@@ -4231,6 +4594,7 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (ch === '(') {
         finishWord();
+        clearQuoteContinue();
         hasPendingSqlStatement = true;
         resolveNonStdinCopySource();
         if (setConfigStage === 1) {
@@ -4245,6 +4609,7 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (ch === ')') {
         finishWord();
+        clearQuoteContinue();
         hasPendingSqlStatement = true;
         resolveNonStdinCopySource();
         if (parenDepth > 0) {
@@ -4261,6 +4626,7 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (ch === ';') {
         finishWord();
+        clearQuoteContinue();
         if (pendingScsValue !== null) {
           standardConformingStrings = pendingScsValue;
         }
@@ -4277,6 +4643,7 @@ export function createPlainSqlRestoreGuard(options: {
       }
 
       if (isSqlIdentPartChar(ch)) {
+        clearQuoteContinue();
         hasPendingSqlStatement = true;
         const code = ch.charCodeAt(0);
         const isAsciiDigit = code >= 0x30 && code <= 0x39;
@@ -4307,6 +4674,7 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (ch === '.') {
         finishWord();
+        clearQuoteContinue();
         hasPendingSqlStatement = true;
         resolveNonStdinCopySource();
         atLineStart = false;
@@ -4317,6 +4685,7 @@ export function createPlainSqlRestoreGuard(options: {
       }
 
       finishWord();
+      clearQuoteContinue();
       hasPendingSqlStatement = true;
       resolveNonStdinCopySource();
       atLineStart = false;
