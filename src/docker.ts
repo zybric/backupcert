@@ -143,6 +143,102 @@ function redactLibpqPasswordParams(input: string): string {
   let lastEmit = 0;
   let chunks: string[] | null = null;
 
+  // Cached per-line unescaped quote totals and monotonic cursor so outer closing-quote
+  // disambiguation remains strictly O(N) across repeated `password=` / `sslpassword=` matches.
+  let cachedLineStart = -1;
+  let cachedLineEnd = -1;
+  let lineTotalSingle = 0;
+  let lineTotalDouble = 0;
+  let quoteCursorPos = 0;
+  let cursorSingleBefore = 0;
+  let cursorDoubleBefore = 0;
+  let cursorBsRun = 0;
+
+  const isCountedSingleQuoteAt = (pos: number, lineStart: number, lineEnd: number): boolean => {
+    if (
+      pos > lineStart &&
+      pos + 1 < lineEnd &&
+      isAsciiAlpha(input.charCodeAt(pos - 1)) &&
+      isAsciiAlpha(input.charCodeAt(pos + 1))
+    ) {
+      return false;
+    }
+    return true;
+  };
+
+  const isOuterClosingQuoteForEmptyValue = (pos: number, quote: '"' | "'"): boolean => {
+    const nextIdx = pos + 1;
+    const hasStructuralFollow =
+      nextIdx >= len ||
+      isUriWhitespace(input.charCodeAt(nextIdx)) ||
+      input[nextIdx] === '}' ||
+      input[nextIdx] === ']' ||
+      input[nextIdx] === ')' ||
+      (input[nextIdx] === ',' &&
+        nextIdx + 1 < len &&
+        (input[nextIdx + 1] === '"' || input[nextIdx + 1] === "'"));
+    if (!hasStructuralFollow) {
+      return false;
+    }
+
+    if (pos < cachedLineStart || pos >= cachedLineEnd) {
+      const prevNl = pos > 0 ? input.lastIndexOf('\n', pos - 1) : -1;
+      cachedLineStart = prevNl === -1 ? 0 : prevNl + 1;
+      const nextNl = input.indexOf('\n', pos);
+      cachedLineEnd = nextNl === -1 ? len : nextNl;
+      lineTotalSingle = 0;
+      lineTotalDouble = 0;
+      let bsRun = 0;
+      for (let i = cachedLineStart; i < cachedLineEnd; i++) {
+        const c = input[i]!;
+        if (c === '\\') {
+          bsRun++;
+          continue;
+        }
+        if (bsRun % 2 === 0) {
+          if (c === '"') {
+            lineTotalDouble++;
+          } else if (c === "'" && isCountedSingleQuoteAt(i, cachedLineStart, cachedLineEnd)) {
+            lineTotalSingle++;
+          }
+        }
+        bsRun = 0;
+      }
+      quoteCursorPos = cachedLineStart;
+      cursorSingleBefore = 0;
+      cursorDoubleBefore = 0;
+      cursorBsRun = 0;
+    }
+
+    while (quoteCursorPos < pos) {
+      const c = input[quoteCursorPos]!;
+      if (c === '\\') {
+        cursorBsRun++;
+      } else {
+        if (cursorBsRun % 2 === 0) {
+          if (c === '"') {
+            cursorDoubleBefore++;
+          } else if (
+            c === "'" &&
+            isCountedSingleQuoteAt(quoteCursorPos, cachedLineStart, cachedLineEnd)
+          ) {
+            cursorSingleBefore++;
+          }
+        }
+        cursorBsRun = 0;
+      }
+      quoteCursorPos++;
+    }
+
+    const beforeCount = quote === '"' ? cursorDoubleBefore : cursorSingleBefore;
+    const totalCount = quote === '"' ? lineTotalDouble : lineTotalSingle;
+    const afterCount = totalCount - beforeCount - 1;
+    // Only treat `quote` at `pos` as an outer closing quote for an empty value when an
+    // unmatched opening quote of the same kind preceded it on the same line AND the remaining
+    // quotes of that kind on the line are balanced (even), failing closed on any ambiguity.
+    return beforeCount % 2 === 1 && afterCount >= 0 && afterCount % 2 === 0;
+  };
+
   while (searchFrom < len) {
     const idx = lower.indexOf('password', searchFrom);
     if (idx === -1) {
@@ -186,17 +282,10 @@ function redactLibpqPasswordParams(input: string): string {
       continue;
     }
 
-    const isOuterEmptyQuoteBoundary =
+    if (
       (firstCh === '"' || firstCh === "'") &&
-      (valueStart + 1 >= len ||
-        isUriWhitespace(input.charCodeAt(valueStart + 1)) ||
-        input[valueStart + 1] === '}' ||
-        input[valueStart + 1] === ']' ||
-        input[valueStart + 1] === ')' ||
-        (input[valueStart + 1] === ',' &&
-          valueStart + 2 < len &&
-          (input[valueStart + 2] === '"' || input[valueStart + 2] === "'")));
-    if (isOuterEmptyQuoteBoundary) {
+      isOuterClosingQuoteForEmptyValue(valueStart, firstCh)
+    ) {
       searchFrom = valueStart + 1;
       continue;
     }
@@ -217,15 +306,25 @@ function redactLibpqPasswordParams(input: string): string {
         valueEnd++;
       }
     } else if (isQueryParam) {
+      let trailingBackslashes = 0;
       while (valueEnd < len) {
         const ch = input[valueEnd]!;
         const code = input.charCodeAt(valueEnd);
         if (ch === '&' || ch === '#' || isUriWhitespace(code)) {
           break;
         }
-        if (ch === '\\' && isJsonControlOrWhitespaceEscapeAt(input, valueEnd)) {
-          break;
+        if (ch === '\\') {
+          if (
+            trailingBackslashes % 2 === 0 &&
+            isJsonControlOrWhitespaceEscapeBodyAt(input, valueEnd)
+          ) {
+            break;
+          }
+          trailingBackslashes++;
+          valueEnd++;
+          continue;
         }
+        trailingBackslashes = 0;
         if (ch === '"' || ch === "'" || ch === '>' || ch === ')' || ch === ']' || ch === '}') {
           const nextIdx = valueEnd + 1;
           if (
@@ -254,11 +353,24 @@ function redactLibpqPasswordParams(input: string): string {
       while (valueEnd < len) {
         const ch = input[valueEnd]!;
         if (ch === '\\') {
-          if (valueEnd + 1 < len && input[valueEnd + 1] === quote) {
-            valueEnd += 2;
+          // Count the full consecutive backslash run so embedded escaped quotes (`\\\"`,
+          // `\\\\\"`, etc.) never prematurely terminate redaction; only a single `\<quote>`
+          // closes the JSON-escaped value, while even runs leave a following quote unescaped
+          // (outer JSON closing quote).
+          let bsEnd = valueEnd;
+          while (bsEnd < len && input[bsEnd] === '\\') {
+            bsEnd++;
+          }
+          const bsCount = bsEnd - valueEnd;
+          if (bsCount === 1 && bsEnd < len && input[bsEnd] === quote) {
+            valueEnd = bsEnd + 1;
             break;
           }
-          valueEnd = Math.min(len, valueEnd + 2);
+          if (bsCount % 2 === 1 && bsEnd < len && input[bsEnd] === quote) {
+            valueEnd = bsEnd + 1;
+            continue;
+          }
+          valueEnd = bsEnd;
           continue;
         }
         if (ch === quote) {
@@ -438,15 +550,11 @@ function parseHex4(input: string, pos: number): number {
   return value;
 }
 
-// Matches ONLY true JSON whitespace/control escape sequences (`\n`, `\r`, `\t`, or `\uXXXX`
-// decoding to U+0000..U+0020, U+007F, U+2028, or U+2029) at an unescaped backslash position.
-// Printable JSON escapes like `\u0021` (`!`), `\u0026` (`&`), `\u003c` (`<`), `\u003e` (`>`)
-// are never treated as whitespace/control breaks.
-function isJsonControlOrWhitespaceEscapeAt(input: string, pos: number): boolean {
-  if (pos + 1 >= input.length || input[pos] !== '\\') {
-    return false;
-  }
-  if (countPrecedingBackslashes(input, pos) % 2 !== 0) {
+// O(1) check for the body of a JSON whitespace/control escape (`\n`, `\r`, `\t`, or `\uXXXX`
+// decoding to U+0000..U+0020, U+007F, U+2028, or U+2029) when the caller has already verified
+// that the backslash at `pos` is unescaped.
+function isJsonControlOrWhitespaceEscapeBodyAt(input: string, pos: number): boolean {
+  if (pos + 1 >= input.length) {
     return false;
   }
   const next = input[pos + 1]!;
@@ -461,6 +569,20 @@ function isJsonControlOrWhitespaceEscapeAt(input: string, pos: number): boolean 
     return cp <= 0x20 || cp === 0x7f || cp === 0x2028 || cp === 0x2029 || isUriWhitespace(cp);
   }
   return false;
+}
+
+// Matches ONLY true JSON whitespace/control escape sequences (`\n`, `\r`, `\t`, or `\uXXXX`
+// decoding to U+0000..U+0020, U+007F, U+2028, or U+2029) at an unescaped backslash position.
+// Printable JSON escapes like `\u0021` (`!`), `\u0026` (`&`), `\u003c` (`<`), `\u003e` (`>`)
+// are never treated as whitespace/control breaks.
+function isJsonControlOrWhitespaceEscapeAt(input: string, pos: number): boolean {
+  if (pos + 1 >= input.length || input[pos] !== '\\') {
+    return false;
+  }
+  if (countPrecedingBackslashes(input, pos) % 2 !== 0) {
+    return false;
+  }
+  return isJsonControlOrWhitespaceEscapeBodyAt(input, pos);
 }
 
 function findUriSchemeStart(input: string, colonSlashIdx: number, minStart: number): number {
@@ -3836,12 +3958,17 @@ export function createPlainSqlRestoreGuard(options: {
   // Quote / comment trackers
   let standardConformingStrings = true;
   let explicitEscapeString = false;
+  let crossNewlineEscapeContinuation = false;
   let singleQuoteEscape = false;
   let singleQuoteTrailingBackslashes = 0;
   let pendingQuoteBackslash = false;
   let pendingSingleQuoteClose = false;
-  let quoteContinueState: 'none' | 'need_newline' | 'ready' = 'none';
+  // Distinguishes same-\n-line literal `\r` continuations (where psql's `<xqs>` stays in `<xe>`)
+  // from cross-`\n` continuations (where psql's `gets_fromFile()` splits lines so psql parses
+  // the continuation as `<xq>` while the PostgreSQL server parses it as `<xe>`).
+  let quoteContinueState: 'none' | 'need_newline' | 'ready_same_line' | 'ready_cross_line' = 'none';
   let quoteContinueIsEscape = false;
+  let quoteContinueFromCrossLineEscape = false;
   let quoteContinueScsBuf: string | null = null;
   let quoteContinueSetConfigBuf: string | null = null;
   let pendingDoubleQuoteClose = false;
@@ -3898,6 +4025,8 @@ export function createPlainSqlRestoreGuard(options: {
     scsQuoteBuf = '';
     quoteContinueState = 'none';
     quoteContinueIsEscape = false;
+    quoteContinueFromCrossLineEscape = false;
+    crossNewlineEscapeContinuation = false;
     quoteContinueScsBuf = null;
     quoteContinueSetConfigBuf = null;
     doubleQuoteIdentBuf = '';
@@ -3920,6 +4049,7 @@ export function createPlainSqlRestoreGuard(options: {
     }
     quoteContinueState = 'none';
     quoteContinueIsEscape = false;
+    quoteContinueFromCrossLineEscape = false;
   };
 
   const resolveNonStdinCopySource = () => {
@@ -4185,8 +4315,14 @@ export function createPlainSqlRestoreGuard(options: {
           atLineStart = ch === '\n';
           inUnquotedIdent = false;
           inNumericLiteral = false;
-          if (quoteContinueState === 'need_newline') {
-            quoteContinueState = 'ready';
+          if (ch === '\n') {
+            if (quoteContinueState === 'need_newline' || quoteContinueState === 'ready_same_line') {
+              quoteContinueState = 'ready_cross_line';
+            }
+          } else if (quoteContinueState === 'need_newline') {
+            quoteContinueState = quoteContinueFromCrossLineEscape
+              ? 'ready_cross_line'
+              : 'ready_same_line';
           }
         }
         continue;
@@ -4295,7 +4431,8 @@ export function createPlainSqlRestoreGuard(options: {
             continue;
           }
           quoteContinueState = 'need_newline';
-          quoteContinueIsEscape = explicitEscapeString;
+          quoteContinueIsEscape = explicitEscapeString || crossNewlineEscapeContinuation;
+          quoteContinueFromCrossLineEscape = crossNewlineEscapeContinuation;
           if (scsCapturingQuote) {
             quoteContinueScsBuf = scsQuoteBuf;
             scsCapturingQuote = false;
@@ -4312,6 +4449,7 @@ export function createPlainSqlRestoreGuard(options: {
           }
           state = 'normal';
           explicitEscapeString = false;
+          crossNewlineEscapeContinuation = false;
           singleQuoteTrailingBackslashes = 0;
           inUnquotedIdent = false;
           inNumericLiteral = false;
@@ -4327,12 +4465,14 @@ export function createPlainSqlRestoreGuard(options: {
             pendingSingleQuoteClose = true;
             continue;
           }
-        } else if (!options.supersedePgDumpRestrict) {
-          // Structural invariant in fallback mode (without native psql \restrict):
-          // standard_conforming_strings=on vs off can ONLY diverge on an odd run of
-          // backslashes immediately before `'` inside a non-E single-quoted literal.
-          // Fail closed so dynamic GUC mutations (RESET ALL, set_config, DO, etc.)
-          // can never desync the guard from psql.
+        } else if (crossNewlineEscapeContinuation || !options.supersedePgDumpRestrict) {
+          // Structural fail-closed invariant:
+          // - On cross-`\n` `E'...'` continuations, psql's line-buffered scanner parses the
+          //   continuation segment as `<xq>` while the PostgreSQL server parses it as `<xe>`,
+          //   so any odd run of backslashes immediately before `'` diverges in BOTH restrict modes.
+          // - In fallback mode (`!supersedePgDumpRestrict`), `standard_conforming_strings=on` vs
+          //   `off` can only diverge on an odd run of backslashes immediately before `'` inside a
+          //   non-E single-quoted literal.
           if (ch === '\\') {
             singleQuoteTrailingBackslashes++;
             if (scsCapturingQuote && scsQuoteBuf.length < 40) scsQuoteBuf += ch;
@@ -4342,7 +4482,9 @@ export function createPlainSqlRestoreGuard(options: {
           if (ch === "'") {
             if (singleQuoteTrailingBackslashes % 2 === 1) {
               return new Error(
-                'Ambiguous backslash before quote in non-E single-quoted literal rejected in fallback plain SQL restore mode',
+                crossNewlineEscapeContinuation
+                  ? 'Ambiguous backslash before quote in cross-newline escape string continuation rejected in plain SQL backup stream'
+                  : 'Ambiguous backslash before quote in non-E single-quoted literal rejected in fallback plain SQL restore mode',
               );
             }
             singleQuoteTrailingBackslashes = 0;
@@ -4443,6 +4585,7 @@ export function createPlainSqlRestoreGuard(options: {
           state = 'single_quote';
           hasPendingSqlStatement = true;
           explicitEscapeString = true;
+          crossNewlineEscapeContinuation = false;
           singleQuoteEscape = true;
           singleQuoteTrailingBackslashes = 0;
           pendingQuoteBackslash = false;
@@ -4482,8 +4625,8 @@ export function createPlainSqlRestoreGuard(options: {
         atLineStart = true;
         inUnquotedIdent = false;
         inNumericLiteral = false;
-        if (quoteContinueState === 'need_newline') {
-          quoteContinueState = 'ready';
+        if (quoteContinueState === 'need_newline' || quoteContinueState === 'ready_same_line') {
+          quoteContinueState = 'ready_cross_line';
         }
         continue;
       }
@@ -4493,7 +4636,9 @@ export function createPlainSqlRestoreGuard(options: {
         inUnquotedIdent = false;
         inNumericLiteral = false;
         if (quoteContinueState === 'need_newline') {
-          quoteContinueState = 'ready';
+          quoteContinueState = quoteContinueFromCrossLineEscape
+            ? 'ready_cross_line'
+            : 'ready_same_line';
         }
         continue;
       }
@@ -4526,13 +4671,17 @@ export function createPlainSqlRestoreGuard(options: {
 
       if (ch === "'") {
         finishWord();
-        const continuingQuote = quoteContinueState === 'ready';
-        const continuingEscapeString = continuingQuote && quoteContinueIsEscape;
+        const continuingSameLineQuote = quoteContinueState === 'ready_same_line';
+        const continuingCrossLineQuote = quoteContinueState === 'ready_cross_line';
+        const continuingQuote = continuingSameLineQuote || continuingCrossLineQuote;
+        const continuingSameLineEscape = continuingSameLineQuote && quoteContinueIsEscape;
+        const continuingCrossLineEscape = continuingCrossLineQuote && quoteContinueIsEscape;
         const resumedScsBuf = continuingQuote ? quoteContinueScsBuf : null;
         const resumedSetConfigBuf = continuingQuote ? quoteContinueSetConfigBuf : null;
         if (continuingQuote) {
           quoteContinueState = 'none';
           quoteContinueIsEscape = false;
+          quoteContinueFromCrossLineEscape = false;
           quoteContinueScsBuf = null;
           quoteContinueSetConfigBuf = null;
         } else {
@@ -4540,8 +4689,9 @@ export function createPlainSqlRestoreGuard(options: {
         }
         state = 'single_quote';
         hasPendingSqlStatement = true;
-        explicitEscapeString = continuingEscapeString;
-        singleQuoteEscape = continuingEscapeString || !standardConformingStrings;
+        explicitEscapeString = continuingSameLineEscape;
+        crossNewlineEscapeContinuation = continuingCrossLineEscape;
+        singleQuoteEscape = continuingSameLineEscape || !standardConformingStrings;
         singleQuoteTrailingBackslashes = 0;
         pendingQuoteBackslash = false;
         pendingSingleQuoteClose = false;

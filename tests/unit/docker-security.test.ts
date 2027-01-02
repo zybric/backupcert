@@ -6334,11 +6334,18 @@ describe('Security Audit Run 17 regressions (BC-R17-01, BC-R17-02, BC-R17-03)', 
       }
     }
 
-    // 2. Multi-line E'...' <xe> quotecontinue escape payloads across all PG scan.l separators
+    // 2. Multi-line E'...' <xe> quotecontinue escape payloads across all PG scan.l separators:
+    //    - Both EQC (`'bar\'';\n\!`) and B1 (`'bar\'\n\!...\n';`) forms must be rejected in BOTH
+    //      supersedePgDumpRestrict modes and across 1-byte chunk boundaries.
     const eqcSeparators: Array<[string, string]> = [
       ['LF', '\n'],
       ['CR', '\r'],
       ['CRLF', '\r\n'],
+      ['LF + LF', '\n\n'],
+      ['LF + CR', '\n\r'],
+      ['FF + LF', '\x0c\n'],
+      ['VT + LF', '\x0b\n'],
+      ['LF + VT', '\n\x0b'],
       ['FF + LF + VT', '\x0c\n\x0b'],
       ['VT + CR + FF', '\x0b\r\x0c'],
       ['inline -- comment + LF', ' -- comment\n'],
@@ -6354,19 +6361,53 @@ describe('Security Audit Run 17 regressions (BC-R17-01, BC-R17-02, BC-R17-03)', 
           await expect(
             runGuard(payload, { supersedePgDumpRestrict, chunkSize }),
             `eqc ${label} supersede=${supersedePgDumpRestrict} chunk=${chunkSize}`,
-          ).rejects.toThrow(/Disallowed/);
+          ).rejects.toThrow(/Disallowed|Ambiguous backslash/);
         }
       }
     }
 
-    // 3-segment E'...' continuation chain and split SET standard_conforming_strings = E'of'\n'f'
+    // Round 1 P0 PoC B1: cross-\n E'...' continuation where psql (<xq>) closes at `\'` and
+    // executes `\!` at top-level while the PG server (<xe>) would keep the string open.
+    const crossNewlineSeparators: Array<[string, string]> = [
+      ['LF', '\n'],
+      ['CRLF', '\r\n'],
+      ['LF + LF', '\n\n'],
+      ['LF + CR', '\n\r'],
+      ['LF + --c + LF', '\n-- c\n'],
+      ['CR + --c + LF', '\r-- c\n'],
+      ['FF + LF', '\x0c\n'],
+      ['VT + LF', '\x0b\n'],
+      ['LF + VT', '\n\x0b'],
+      ['same-line CR then cross-LF 3-seg', "\r'mid'\n"],
+      ['cross-LF then same-line CR 3-seg', "\n'mid'\r"],
+    ];
+
+    for (const [label, sep] of crossNewlineSeparators) {
+      const payload = `SELECT E'foo'${sep}'bar\\\n\\! echo PWNED_B1\n';\n`.replace(
+        "'bar\\\n",
+        "'bar\\'\n",
+      );
+      for (const supersedePgDumpRestrict of [false, true]) {
+        for (const chunkSize of [payload.length, 1]) {
+          await expect(
+            runGuard(payload, { supersedePgDumpRestrict, chunkSize }),
+            `b1 ${label} supersede=${supersedePgDumpRestrict} chunk=${chunkSize}`,
+          ).rejects.toThrow(/Ambiguous backslash|Disallowed/);
+        }
+      }
+    }
+
+    // 3-segment E'...' continuation chain, split SET standard_conforming_strings, and split set_config
     const multiSegmentEqc =
       "SELECT E'seg1'\n'seg2'\n-- mid comment\n'seg3\\'';\n\\! echo PWNED_3SEG\n-- '\n";
     const splitScsToggle =
       "SET standard_conforming_strings = E'of'\n'f';\nSELECT '\\'';\n\\! echo PWNED_SCS\n-- '\n";
+    const splitSetConfigToggle =
+      "SELECT pg_catalog.set_config('standard_'\n'conforming_strings', 'o'\n'ff', false);\nSELECT '\\'';\n\\! echo PWNED_SCFG\n-- '\n";
     for (const [label, payload] of [
       ['3-segment E-quotecontinue', multiSegmentEqc],
       ['split E-quotecontinue SCS toggle', splitScsToggle],
+      ['split set_config SCS toggle', splitSetConfigToggle],
     ] as const) {
       for (const supersedePgDumpRestrict of [false, true]) {
         for (const chunkSize of [payload.length, 1]) {
@@ -6378,15 +6419,16 @@ describe('Security Audit Run 17 regressions (BC-R17-01, BC-R17-02, BC-R17-03)', 
       }
     }
 
-    // 3. Legitimate multi-line E'...' followed by \restrict / \unrestrict and FF/VT COPY passes cleanly
+    // 3. Legitimate multi-line E'...' (without diverging odd-backslash quotes), same-line \r
+    //    continuations, and FF/VT COPY followed by \restrict / \unrestrict pass cleanly
     const legitDump = [
       '\\restrict DumpKeyR17',
       'CREATE TEMP TABLE t(a text);',
       "SELECT E'foo'",
       '-- continuation comment',
-      "\x0c\x0b'bar\\'';",
+      "\x0c\x0b'bar\\\\';",
       "SELECT E'part1' -- inline comment\r'part2\\''",
-      "  \n'part3\\'';",
+      "  \n'part3';",
       "COPY t FROM\x0cstdin;\x0b-- ok",
       "'",
       '\\! not a meta command inside COPY',
@@ -6406,7 +6448,8 @@ describe('Security Audit Run 17 regressions (BC-R17-01, BC-R17-02, BC-R17-03)', 
 
     // Legitimate multi-line E'...' before a fresh \restrict / \unrestrict pair is superseded properly
     const legitBeforeRestrict = [
-      "SELECT E'alpha'\n'beta\\'';",
+      "SELECT E'alpha'\n'beta';",
+      "SELECT E'same'\r'line\\'';",
       '\\restrict AfterEqcKey',
       'SELECT 1;',
       '\\unrestrict AfterEqcKey',
@@ -6515,6 +6558,62 @@ describe('Security Audit Run 17 regressions (BC-R17-01, BC-R17-02, BC-R17-03)', 
         `postgres://db.internal:5432/prod?sslpassword='line1\n${SECRET}'&user=admin`,
         'postgres://db.internal:5432/prod?sslpassword=[REDACTED]&user=admin',
       ],
+      // Round 1 P1 #3: leading whitespace/bracket quoted credentials & JSON-escaped embedded quotes
+      [
+        'kv-single-quoted-leading-space',
+        `host=db.internal password=' ${SECRET}' dbname=prod`,
+        'host=db.internal password=[REDACTED] dbname=prod',
+      ],
+      [
+        'kv-single-quoted-leading-brace',
+        `host=db.internal password='}${SECRET}' dbname=prod`,
+        'host=db.internal password=[REDACTED] dbname=prod',
+      ],
+      [
+        'kv-single-quoted-leading-newline',
+        `host=db.internal password='\n${SECRET}' dbname=prod`,
+        'host=db.internal password=[REDACTED] dbname=prod',
+      ],
+      [
+        'kv-single-quoted-leading-comma-quote',
+        `host=db.internal password=',"${SECRET}' dbname=prod`,
+        'host=db.internal password=[REDACTED] dbname=prod',
+      ],
+      [
+        'kv-double-quoted-leading-space',
+        `host=db.internal password=" ${SECRET}" dbname=prod`,
+        'host=db.internal password=[REDACTED] dbname=prod',
+      ],
+      [
+        'kv-sslpassword-leading-space',
+        `host=db.internal sslpassword=' ${SECRET}' dbname=prod`,
+        'host=db.internal sslpassword=[REDACTED] dbname=prod',
+      ],
+      [
+        'qs-password-leading-space-quoted',
+        `postgres://db.internal:5432/prod?password=' ${SECRET}'&user=admin`,
+        'postgres://db.internal:5432/prod?password=[REDACTED]&user=admin',
+      ],
+      [
+        'kv-after-contraction-leading-space',
+        `can't connect: host=db.internal password=' ${SECRET}' dbname=prod`,
+        "can't connect: host=db.internal password=[REDACTED] dbname=prod",
+      ],
+      [
+        'json-escaped-embedded-quote-3bs',
+        String.raw`{"dsn":"host=db password=\"a\\\"${SECRET}\" dbname=prod"}`,
+        '{"dsn":"host=db password=[REDACTED] dbname=prod"}',
+      ],
+      [
+        'json-escaped-embedded-quote-5bs',
+        String.raw`{"dsn":"host=db password=\"a\\\\\"${SECRET}\" dbname=prod"}`,
+        '{"dsn":"host=db password=[REDACTED] dbname=prod"}',
+      ],
+      [
+        'json-escaped-outer-close-6bs',
+        String.raw`{"dsn":"host=db password=\"${SECRET}\\\\\\""}`.replace('""}', '"}'),
+        '{"dsn":"host=db password=[REDACTED]"}',
+      ],
       // Class 3: numeric-prefix / multi-@ passwords with hard boundaries and dotted-user portless URIs
       [
         'numpass-comma-kv',
@@ -6577,6 +6676,9 @@ describe('Security Audit Run 17 regressions (BC-R17-01, BC-R17-02, BC-R17-03)', 
       'ERROR: postgres://u1:s1@h1,contact=bob@company.com?ref=1',
       'ERROR: postgres://u1:s1@h1;contact=bob@company.com?ref=1',
       'ERROR: <a href=postgres://u1:s1@h1>bob@company.com/x</a>',
+      '{"dsn":"host=db password=","other":"ok"}',
+      '"host=db password=" ok',
+      "'host=db password=' ok",
     ];
     for (const input of untouchedCases) {
       const out = sanitizeStderr(input, []);
@@ -6587,11 +6689,17 @@ describe('Security Audit Run 17 regressions (BC-R17-01, BC-R17-02, BC-R17-03)', 
       }
     }
 
-    // Linear O(N) performance on 200 KB adversarial inputs (< 100 ms each)
+    // Linear O(N) performance on 80-200 KB adversarial inputs (< 100 ms each),
+    // including Round 1 P1 #2 URI query backslash DoS and repeated `password=' ` inputs.
     const adversarial200k = [
       `ERROR: password     = ${'a'.repeat(200000)}`,
       `ERROR: ${'password   '.repeat(18000)}`,
       `ERROR: ${'sslpassword= '.repeat(15000)}`,
+      `ERROR: ${"password=' ".repeat(18000)}`,
+      `?password=${'\\'.repeat(80000)}`,
+      `?password=${'\\'.repeat(200000)}`,
+      `postgres://h/d?sslpassword=${'\\'.repeat(80000)}`,
+      `postgres://h/d?sslpassword=${'\\'.repeat(200000)}`,
       `ERROR: postgres://admin:12345,${'k=1,'.repeat(50000)}@db.internal:5432/prod`,
       `ERROR: postgres://admin:p@${'ss,k=1@'.repeat(28000)}db.internal:5432/prod`,
       `ERROR: postgres://user.name:12345,${'a'.repeat(200000)}@db.internal`,
