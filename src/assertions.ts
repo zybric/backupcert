@@ -1,3 +1,13 @@
+import {
+  isAsciiDigit,
+  isAsciiHexDigit,
+  isPgDolqCont,
+  isPgHorizSpace,
+  isPgIdentCont,
+  isPgIdentStart,
+  isPgNewline,
+  isSqlWhitespace,
+} from './pg-lex-utils.js';
 import { stripUnsafeControlAndBidi } from './sanitize.js';
 import {
   AssertionResult,
@@ -104,18 +114,6 @@ export function parseSqlAssertion(raw: string): SqlAssertionSpec {
 
 const ALLOWED_READ_ONLY_SQL_STARTERS = new Set(['SELECT', 'WITH', 'VALUES', 'TABLE']);
 
-function isPgHorizSpace(code: number): boolean {
-  return code === 0x20 || code === 0x09 || code === 0x0c || code === 0x0b;
-}
-
-function isPgNewline(code: number): boolean {
-  return code === 0x0a || code === 0x0d;
-}
-
-function isSqlWhitespace(code: number): boolean {
-  return isPgHorizSpace(code) || isPgNewline(code);
-}
-
 /**
  * Matches PostgreSQL `scan.l` `{quotecontinue}` (`{whitespace_with_newline}'`)
  * immediately after a closing `'`:
@@ -161,35 +159,6 @@ function findPgQuoteContinue(sql: string, afterCloseIdx: number): number {
     return k;
   }
   return -1;
-}
-
-function isPgIdentStart(code: number): boolean {
-  return (
-    (code >= 0x41 && code <= 0x5a) ||
-    (code >= 0x61 && code <= 0x7a) ||
-    code === 0x5f ||
-    code >= 0x80
-  );
-}
-
-function isPgIdentCont(code: number): boolean {
-  return isPgIdentStart(code) || (code >= 0x30 && code <= 0x39) || code === 0x24;
-}
-
-function isPgDolqCont(code: number): boolean {
-  return isPgIdentStart(code) || (code >= 0x30 && code <= 0x39);
-}
-
-function isAsciiDigit(code: number): boolean {
-  return code >= 0x30 && code <= 0x39;
-}
-
-function isAsciiHexDigit(code: number): boolean {
-  return (
-    isAsciiDigit(code) ||
-    (code >= 0x41 && code <= 0x46) ||
-    (code >= 0x61 && code <= 0x66)
-  );
 }
 
 function scanStandardSingleQuotedString(sql: string, quoteIdx: number): number {
